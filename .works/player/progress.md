@@ -117,6 +117,9 @@
   music named MP4 8.7, 10,000 names 8.5, music after a video 8.8, 1080p 45.9, 4K 85.7, 1080p on the
   processor 69.2. Start 24 ms median, 32 ms worst. Decoding on the processor is as fast as with the
   DLLs, and 80 sample files in as many formats decode to the same pictures and sound.
+- All parts joined (18.4 MB file, `drive.ps1` 280 of 280, `update.ps1` 90 of 90): empty 4.6 MB, MP3 6.6, FLAC 6.0,
+  big cover 6.7, music named MP4 9.1, 10,000 names 8.2, music after a video 8.8, 1080p 46.0, 4K 97.8, 1080p on
+  the processor 69.2. Start 22 to 25 ms median, 33 ms worst.
 - 4K jumps by 12 MB from run to run, from 86 to 112, with the DLLs too (77 to 102): the graphics driver keeps up to three
   upload blocks of that size and frees them when it likes.
 - Self-test, 25 s with 20 seeks, largest difference: 1080p 6 to 37 ms, 4K 21 to 29 ms.
