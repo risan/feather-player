@@ -32,7 +32,7 @@ it by trimming the working set: the pages come back and playback can stutter.
 ## Decisions
 - Rust, with a C layer in `native/` for FFmpeg: this PC has no libclang for bindings, and a small C API
   keeps FFmpeg's structs out of Rust. (agent)
-- FFmpeg 9.1, LGPL, as DLLs next to the program. Trim our own build in slice 5. (agent)
+- FFmpeg 9.1, LGPL, our own static build inside the program. (agent)
 - Drawing with the D3D11 video processor and Direct2D on one device. No UI toolkit: it costs more
   memory than the whole goal. (agent)
 - WASAPI shared mode. The sound clock leads and the picture follows. (agent)
