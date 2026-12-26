@@ -9,6 +9,7 @@ jobs=$4
 
 # Every decoder, demuxer, parser and bitstream filter stays, so that Feather plays what a full FFmpeg
 # plays. No GPL and no nonfree parts.
+# -d1trimfile keeps the folders of this PC out of the names of source files, which end up in the program.
 # Without S_IFIFO, which Microsoft's headers call _S_IFIFO, FFmpeg takes a pipe for a file that can seek.
 "$source/configure" \
     --prefix="$prefix" \
@@ -36,7 +37,7 @@ jobs=$4
     --enable-lzma \
     --enable-libdav1d \
     --pkg-config="$PKG_CONFIG" \
-    --extra-cflags="-MT -Gy -Gw -DS_IFIFO=_S_IFIFO -I$installed/include" \
+    --extra-cflags="-d1trimfile:$(cygpath -m "$PWD")/ -MT -Gy -Gw -DS_IFIFO=_S_IFIFO -I$installed/include" \
     --extra-ldflags="-libpath:$installed/lib"
 
 # This text ends up in the program, and it names folders of this PC.

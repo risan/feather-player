@@ -27,7 +27,8 @@ CI runs the format, the lints and the tests that need no films.
 ## Release
 1. Raise the version in `Cargo.toml` and `Cargo.lock`, `CHANGELOG.md` and `site/public/index.html`, and
    merge that with green checks.
-2. On a quiet PC, on that commit: build, then every test and script above.
+2. On a quiet PC, on that commit: `scripts\build-release.ps1`, then every test and script above. A plain
+   `cargo build --release` puts the folders of this PC into the program, and `sign.ps1` refuses it.
 3. `scripts\sign.ps1 -Key <secret key>` signs the program and collects the files of the release.
 4. Make a draft release with the tag `v1.2.3` on that commit and attach all of these files. The FFmpeg
    source and the notices belong to it: its license asks for them. Publish it only when it is complete,

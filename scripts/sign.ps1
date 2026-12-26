@@ -23,6 +23,9 @@ if ($text -match '(?i)vcruntime\d+(_\d+)?\.dll') { throw 'This build needs the V
 if (-not $text.Contains($public)) { throw 'This build does not have the public key of src/update.rs.' }
 if ($text -notmatch "feather-player/$([regex]::Escape($version))(?!\d)") { throw "This is not a release build of version $version." }
 
+# The name of whoever built it is nobody's business.
+if ($text -match '(?i)[a-z]:[\\/]Users[\\/]') { throw 'This build names a folder of a user. Build it with scripts/build-release.ps1.' }
+
 rsign sign -W -s $Key -x $signature -c 'Feather Player release' -t "feather-player $version" $path | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Signing failed.' }
 
