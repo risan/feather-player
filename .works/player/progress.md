@@ -5,8 +5,9 @@
   after a seek are fixed.
 - Slice 2 (`feat/controls`) is built: everything in `controls.md` that is not marked (3). The 33
   findings of its external review are fixed.
-- Slice 3 (`feat/tracks`) is built: `tracks.md` and the items marked (3). Its external review has not
-  run. Slice 4 is not started.
+- Slice 3 (`feat/tracks`) is built: `tracks.md` and the items marked (3). On top of it, `feat/memory`
+  keeps music off the graphics driver. One external review covered both: 19 of its 23 findings are
+  fixed and 4 rejected. Slice 4 is not started.
 
 ## Build and check (Windows toolchain, from PowerShell)
 - A fresh clone: `scripts\get-ffmpeg.ps1`, then `cargo build --release`.
@@ -55,6 +56,8 @@
 - A media key that is posted as `WM_KEYDOWN` does not become `WM_APPCOMMAND`. Wren maps the keys.
 - `drive.ps1` asks what the latest present drew (`Renderer::drawn`), not what the window wanted.
 - The self test must not ask whether its file is a folder: asking opens a named pipe.
+- The real pointer rests somewhere on the screen. A menu that opens under it takes its highlight from
+  it, so `Right-Click` moves the window away first.
 - A click that opens a dialog must be posted: the dialog runs inside the click, so a sent one does
   not return.
 - A window size only counts as the user's own after `WM_SIZING`, so `drive.ps1` sends that message.
@@ -75,26 +78,20 @@
   decoder). `src/tracks.rs`: names of tracks and which one is on. `src/memory.rs`: what is remembered,
   and the thread that writes it. Subtitle files are read on threads of their own.
 
-## Measured on 2026-12-26 (RTX 5070 Ti, 143 Hz, 125 % scaling, private working set), slice 2
-- Start to a visible window: 27 ms median, 32 ms worst.
-- Memory: empty 15.1 MB, MP3 18.9, FLAC 18.4, MP3 with a 3500 px cover 19.0, a folder of 10,000 names
-  19.6, music after a video 28.1, 1080p 44.5, 4K 87 to 99, 1080p on the processor 70.6.
-- Self-test, 60 s with 20 seeks, largest difference: 1080p 7.1 ms, 4K 11.8 ms.
-- `drive.ps1`: 179 of 179. Its last part runs the self-test for 30 s with the list scrolling and the
-  controls fading, also at 1.5x and 2x. One run at 1080p had a first picture after a seek at 35 ms of
-  the 40: it is now held to the latest moment that it can have been shown, not to a guess.
+## Measured on 2026-12-26 (RTX 5070 Ti, 143 Hz, 125 % scaling, private working set)
+- Start to a visible window: 22 to 27 ms median, 27 to 37 ms worst.
+- Memory, with 50 remembered files: empty 4.4 MB, MP3 7.9, FLAC 7.3, MP3 with a 3500 px cover 7.9, music
+  named MP4 10.6, a folder of 10,000 names 9.8, music after a video 10.5, 1080p 49.7, 4K 89.5, 1080p on
+  the processor 72.8. Before `feat/memory`: empty 15.2, MP3 18.6, music after a video 29.5.
+- Self-test, 25 s with 20 seeks, largest difference: 1080p 6 to 37 ms, 4K 21 to 29 ms.
+- With a decoder that takes 45 ms more for each picture of 33 ms (`--slow 45`), the picture is at most
+  190 to 330 ms late. It gets there where the file has few pictures that nothing else needs.
 - Seen once, right after a build, and not again: a seek that took 15 s, with the sound running dry.
   Read through the waits that could do it (locks, queue limits, held sound): each one ends within
   about a second, so no cause is known. The 1.2 s of p99 and the 103 underruns of that run point at
   the whole PC being busy.
-
-## Measured on 2026-12-26, slice 3
-- Start to a visible window: 27 ms median, 41 ms worst.
-- Memory, with 50 remembered files: empty 15.2 MB, MP3 18.6, FLAC 18.2, MP3 with a big cover 18.7, a
-  folder of 10,000 names 19.7, music after a video 29.5, 1080p 51.8, 4K 94.3, 1080p on the processor
-  76.5.
-- With a decoder that takes 45 ms more for each picture of 33 ms (`--slow 45`), the picture is at most
-  190 to 330 ms late. It gets there where the file has few pictures that nothing else needs.
+- Seen once: the close button did not end Wren within 5 s in `drive.ps1`. 169 closes after that worked.
+  A failed check now says whether the window is still there or only the process.
 
 ## Left open
 - For slice 5: `src/languages.txt` was made from the iso-codes package (LGPL 2.1 or later). Name it in
