@@ -6,7 +6,7 @@ button that does nothing is worse than no button.
 ## Frame
 - Feather draws its own title bar and keeps the Windows behaviour: resize edges, shadow, rounded corners,
   snap layouts on the maximize button, system menu (Alt Space, right click), double click to maximize.
-- The bar shows the file name. The taskbar shows `name - Feather`.
+- The bar shows the file name. The taskbar shows `name - Feather Player`.
 - A fresh window is small (576 x 220 DIP), which a first music file keeps. A first video makes it fit
   the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Feather
   leaves the size alone. The smallest size is 360 x 200 DIP.
