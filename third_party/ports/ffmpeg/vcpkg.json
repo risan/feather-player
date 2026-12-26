@@ -1,0 +1,17 @@
+{
+  "name": "ffmpeg",
+  "version": "9.1.0.60",
+  "description": "The parts of FFmpeg that Feather Player uses",
+  "homepage": "https://ffmpeg.org",
+  "license": "LGPL-2.1-or-later",
+  "supports": "windows & x64 & static",
+  "dependencies": [
+    {
+      "name": "bzip2",
+      "default-features": false
+    },
+    "dav1d",
+    "liblzma",
+    "zlib"
+  ]
+}
