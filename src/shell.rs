@@ -1,4 +1,4 @@
-//! What Wren asks of the Windows shell: the open dialog, dropped files, the right click menu and
+//! What Feather asks of the Windows shell: the open dialog, dropped files, the right click menu and
 //! showing a file in Explorer.
 
 use std::ffi::OsString;

@@ -4,11 +4,11 @@ of the contract for slice 2. Slice 3 adds what is marked (3); until then it is n
 button that does nothing is worse than no button.
 
 ## Frame
-- Wren draws its own title bar and keeps the Windows behaviour: resize edges, shadow, rounded corners,
+- Feather draws its own title bar and keeps the Windows behaviour: resize edges, shadow, rounded corners,
   snap layouts on the maximize button, system menu (Alt Space, right click), double click to maximize.
-- The bar shows the file name. The taskbar shows `name - Wren`.
+- The bar shows the file name. The taskbar shows `name - Feather`.
 - A fresh window is small (576 x 220 DIP), which a first music file keeps. A first video makes it fit
-  the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Wren
+  the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Feather
   leaves the size alone. The smallest size is 360 x 200 DIP.
 
 ## Showing and hiding (video)
@@ -55,7 +55,7 @@ Tab move the focus with a visible ring; Space or Enter presses it; arrows move i
 the bars. Without focus the arrows mean seek and volume.
 
 ## Files in the folder
-- The files of the same folder that Wren can open, sorted like Explorer (`StrCmpLogicalW`). Only names:
+- The files of the same folder that Feather can open, sorted like Explorer (`StrCmpLogicalW`). Only names:
   lengths would mean opening every file. Read on a thread, because a network folder can be slow.
 - The list takes 250 DIP beside the picture. In full screen, or below 700 DIP, it lies over it.
 - A music window has no picture to stand beside, and is too low to lie over. It grows 220 DIP for a
@@ -69,8 +69,8 @@ the bars. Without focus the arrows mean seek and volume.
 - The step at the end goes by the name of the file, so that nothing has to be opened to find it. An MKV
   or MP4 with only sound plays when it is chosen, and this step skips it.
 - A file that is gone or broken shows its message, and next and previous still work. The message says
-  in plain words what is wrong: damaged, not found, not allowed or a kind that Wren does not play.
-- A folder without files that Wren plays, or one that cannot be read, is said in the top left for 4 s.
+  in plain words what is wrong: damaged, not found, not allowed or a kind that Feather does not play.
+- A folder without files that Feather plays, or one that cannot be read, is said in the top left for 4 s.
 - Several dropped files play in Explorer order and are the list. A dropped folder opens its files.
 
 ## Music

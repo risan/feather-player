@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn only_files_that_can_open_are_listed() {
-        let folder = std::env::temp_dir().join(format!("wren-list-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("feather-list-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("inside.mp3")).unwrap();
 
         for file in ["b.MKV", "a.mp3", "notes.txt", "list.m3u8"] {

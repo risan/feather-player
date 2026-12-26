@@ -1,5 +1,5 @@
 # Drives the release window with keyboard and mouse messages, and checks what happens (AC5, AC6).
-# Needs a release build and the files of scripts/make-media.sh. Every message goes to Wren's own
+# Needs a release build and the files of scripts/make-media.sh. Every message goes to Feather's own
 # window: the real mouse is not moved, nothing is typed into other programs, and the window never
 # takes the focus. All sound in these files is silent. Keep the mouse away from the window.
 # With -Shots <folder>, pictures of the window are written there.
@@ -7,19 +7,19 @@ param([string] $Shots = '')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot
-$wren = Join-Path $root 'target\release\wren.exe'
+$feather = Join-Path $root 'target\release\feather-player.exe'
 $trips = Join-Path $root 'media\drive\Trips'
 $songs = Join-Path $root 'media\drive\Songs'
 $film = Join-Path $root 'media\drive\Film\Evening ferry.mkv'
 $words = Join-Path $root 'media\drive\Other\extra words.srt'
 $long = Join-Path $root 'media\drive\Long\Long crossing.mkv'
 
-# Wren remembers things in a folder of this script's own, never in the user's. Each window that this
+# Feather remembers things in a folder of this script's own, never in the user's. Each window that this
 # script starts gets it.
 $data = Join-Path $root 'target\drive-data'
 $remembered = Join-Path $data 'memory.txt'
 # The user's own file, which must not be touched. Only its time is looked at.
-$own = Join-Path $env:LOCALAPPDATA 'Wren\memory.txt'
+$own = Join-Path $env:LOCALAPPDATA 'Feather Player\memory.txt'
 function Own-Time { if (Test-Path $own) { (Get-Item $own).LastWriteTimeUtc.Ticks } else { 'none' } }
 $ownBefore = Own-Time
 
@@ -60,7 +60,7 @@ public static class PipeFile {
     }
 }
 
-public sealed class Wren : IDisposable {
+public sealed class Feather : IDisposable {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct StartupInfo {
         public int cb; public string reserved, desktop, title;
@@ -127,13 +127,13 @@ public sealed class Wren : IDisposable {
     FileStream output;
     public IntPtr Window;
     public static string Data;
-    readonly uint query = RegisterWindowMessageW("Wren.Query");
+    readonly uint query = RegisterWindowMessageW("FeatherPlayer.Query");
 
-    static Wren() { SetProcessDpiAwarenessContext((IntPtr)(-4)); }
+    static Feather() { SetProcessDpiAwarenessContext((IntPtr)(-4)); }
 
     // Started without the focus, as a window that opens behind the user's work. Its output goes
     // to the file `log`, if one is given.
-    public Wren(string program, string arguments, string log) {
+    public Feather(string program, string arguments, string log) {
         var startup = new StartupInfo { cb = Marshal.SizeOf(typeof(StartupInfo)), flags = 1, showWindow = 4 };
         var command = new StringBuilder("\"" + program + "\" " + arguments);
         bool logged = !string.IsNullOrEmpty(log);
@@ -145,9 +145,9 @@ public sealed class Wren : IDisposable {
             startup.output = handle;
             startup.error = handle;
         }
-        // Wren remembers in this folder and never in the user's. The caller's own setting comes back.
-        string before = Environment.GetEnvironmentVariable("WREN_DATA");
-        Environment.SetEnvironmentVariable("WREN_DATA", Data);
+        // Feather remembers in this folder and never in the user's. The caller's own setting comes back.
+        string before = Environment.GetEnvironmentVariable("FEATHER_DATA");
+        Environment.SetEnvironmentVariable("FEATHER_DATA", Data);
         try {
             if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, logged, 0, IntPtr.Zero, null,
                     ref startup, out info)) {
@@ -155,10 +155,10 @@ public sealed class Wren : IDisposable {
             }
         }
         finally {
-            Environment.SetEnvironmentVariable("WREN_DATA", before);
+            Environment.SetEnvironmentVariable("FEATHER_DATA", before);
         }
         var watch = Stopwatch.StartNew();
-        while ((Window = Find("Wren")) == IntPtr.Zero) {
+        while ((Window = Find("FeatherPlayer")) == IntPtr.Zero) {
             if (watch.ElapsedMilliseconds > 10000) { Dispose(); throw new Exception("no window"); }
             Thread.Sleep(10);
         }
@@ -341,7 +341,7 @@ public sealed class Wren : IDisposable {
     }
 }
 "@
-[Wren]::Data = $data
+[Feather]::Data = $data
 
 $script:failures = @()
 $script:checks = 0
@@ -354,7 +354,7 @@ function Check([string] $name, [bool] $passed, [string] $found = '') {
     else {
         $script:failures += $name
         # The real mouse over a menu, or a click elsewhere, disturbs some checks.
-        $used = [Wren]::SinceInput()
+        $used = [Feather]::SinceInput()
         $who = if ($used -lt 10) { " (somebody used the PC $([math]::Round($used, 1)) s ago)" }
         Write-Host "  FAIL  $name $found$who"
     }
@@ -469,16 +469,16 @@ function Step-Aside($player) {
 }
 # Each window starts with nothing remembered, unless it is told to keep what the last one left.
 # -InPlace leaves the window where it opens, even under the real pointer.
-function Start-Wren([string] $arguments, [string] $log = '', [switch] $Keep, [switch] $InPlace) {
+function Start-Feather([string] $arguments, [string] $log = '', [switch] $Keep, [switch] $InPlace) {
     if (-not $Keep) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
-    $player = [Wren]::new($wren, $arguments, $log)
+    $player = [Feather]::new($feather, $arguments, $log)
     if (-not $InPlace) { Step-Aside $player }
     return $player
 }
 function Loaded([string] $module) {
     @(Get-Process -Id $w.Id | ForEach-Object Modules | Where-Object ModuleName -like "$module*").Count -gt 0
 }
-function Title-Is([string] $name) { $w.Title() -eq "$name - Wren" }
+function Title-Is([string] $name) { $w.Title() -eq "$name - Feather Player" }
 # Words that the latest present drew, and not what was asked for.
 function Drawn-Text([int] $which) {
     $text = New-Object System.Text.StringBuilder
@@ -523,10 +523,10 @@ function Choose([string] $line, [switch] $Subtitle, [switch] $Posted) {
 # Tells a window that never closed from a process that does not end.
 function How-It-Is([int] $code) {
     if ($code -ne -1) { return "exit code $code" }
-    if ($w.Find('Wren') -ne [IntPtr]::Zero) { return "the window is there, '$($w.Title())'" }
+    if ($w.Find('FeatherPlayer') -ne [IntPtr]::Zero) { return "the window is there, '$($w.Title())'" }
     "the window is gone, $((Get-Process -Id $w.Id).Threads.Count) threads are left"
 }
-function Close-Wren {
+function Close-Feather {
     Caption Close 20
     Check 'it closes' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
     $w.Dispose()
@@ -560,7 +560,7 @@ function Colours($points) {
 $walk = 'Hill walk 1.mkv'
 
 Write-Host 'Command line, a video'
-$w = Start-Wren "`"$trips\$walk`""
+$w = Start-Feather "`"$trips\$walk`""
 try {
     Check 'the video opens' (Wait-For { (Kind) -eq 'video' -and (Plays $walk) -and (Position) -gt 0.2 }) (Kind)
     Check 'the title names it' (Title-Is $walk) $w.Title()
@@ -979,23 +979,23 @@ try {
     Check 'Ctrl O opens the dialog' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
     $dialog = $w.Find('#32770')
     Check 'the dialog leaves the focus alone' (-not $w.HasFocus())
-    $box = [Wren]::FileNameBox($dialog)
+    $box = [Feather]::FileNameBox($dialog)
     Check 'the dialog has its file name box' ($box -ne [IntPtr]::Zero)
-    [Wren]::SetText($box, "$trips\Hill walk 2.mp4")
+    [Feather]::SetText($box, "$trips\Hill walk 2.mp4")
     $w.PostTo($dialog, 0x0111, 1, 0)
     Check 'the chosen file plays' (Wait-For { Title-Is 'Hill walk 2.mp4' } 8) $w.Title()
     if ($w.Find('#32770') -ne [IntPtr]::Zero) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) }
 
     Write-Host 'Close'
     Caption Close 20
-    Check 'the close button ends Wren' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
+    Check 'the close button ends Feather' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
 }
 finally {
     $w.Dispose()
 }
 
 Write-Host 'Empty window, drop and music'
-$w = Start-Wren ''
+$w = Start-Feather ''
 try {
     Check 'the empty window' ((Kind) -eq 'empty' -and (Get-Part Open) -and -not (Get-Part Play))
     $client = $w.Client()
@@ -1012,7 +1012,7 @@ try {
     $w.Dispose()
 }
 
-$w = Start-Wren ''
+$w = Start-Feather ''
 try {
     # The dialog runs inside the handling of the click, so it is posted and not waited for.
     $button = Get-Part Open
@@ -1106,7 +1106,7 @@ finally {
 Write-Host 'A bare name in another case'
 $before = [Environment]::CurrentDirectory
 [Environment]::CurrentDirectory = $trips
-$w = Start-Wren '"HILL WALK 2.MP4"'
+$w = Start-Feather '"HILL WALK 2.MP4"'
 [Environment]::CurrentDirectory = $before
 try {
     Check 'finds its folder, and is listed once' (Wait-For { (Count) -eq 4 -and (Current) -eq 1 }) "$(Count), $(Current)"
@@ -1116,7 +1116,7 @@ finally {
 }
 
 Write-Host 'A file without a length'
-$w = Start-Wren "`"$root\media\drive\Odd\no length.mkv`""
+$w = Start-Feather "`"$root\media\drive\Odd\no length.mkv`""
 try {
     $null = Wait-For { Plays 'no length.mkv' } 8
     Check 'has no length' ($w.Query(10, 0) -eq 0) $w.Query(10, 0)
@@ -1133,9 +1133,9 @@ finally {
 }
 
 Write-Host 'A file that cannot jump'
-$name = "wren-drive-$PID.mkv"
+$name = "feather-drive-$PID.mkv"
 [PipeFile]::Serve($name, "$trips\$walk")
-$w = Start-Wren "\\.\pipe\$name"
+$w = Start-Feather "\\.\pipe\$name"
 try {
     $null = Wait-For { (Running) -and (Seen) -gt 1 } 8
     $at = Position
@@ -1150,7 +1150,7 @@ finally {
 
 Write-Host 'Subtitles beside and inside a film (AC6)'
 $name = 'Evening ferry.mkv'
-$w = Start-Wren "`"$film`""
+$w = Start-Feather "`"$film`""
 try {
     Check 'a file beside the video is on at the start' (Wait-For { (Plays $name) -and (Subtitle) -match '^Deutsch \d$' } 8) (Subtitle)
     Hide-Controls
@@ -1252,7 +1252,7 @@ try {
     Choose "Open a file$([char] 0x2026)" -Subtitle -Posted
     Check 'Open a file asks for one' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
     $dialog = $w.Find('#32770')
-    [Wren]::SetText([Wren]::FileNameBox($dialog), $words)
+    [Feather]::SetText([Feather]::FileNameBox($dialog), $words)
     $w.PostTo($dialog, 0x0111, 1, 0)
     Check 'and shows it' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
     if ($w.Find('#32770') -ne [IntPtr]::Zero) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) }
@@ -1278,8 +1278,8 @@ try {
     Write-Host 'What was chosen for a film is remembered'
     Choose 'French' -Subtitle
     $null = Wait-For { (Subtitle) -match '^French' }
-    Close-Wren
-    $w = Start-Wren "`"$film`"" -Keep
+    Close-Feather
+    $w = Start-Feather "`"$film`"" -Keep
     Check 'the subtitle track is the same' (Wait-For { (Plays $name) -and (Subtitle) -match '^French \d$' } 8) (Subtitle)
     Key T
     Check 'and the sound track' (Wait-For { (Menu-Lines) -contains 'German, Commentary *' }) (Menu-Text)
@@ -1289,8 +1289,8 @@ try {
     Check 'and its subtitles are not moved' (Wait-For { (Label-Text) -eq 'Subtitles +0.1 s' }) (Label-Text)
     $w.Drop(@($words))
     $null = Wait-For { (Subtitle) -match '^Extra' }
-    Close-Wren
-    $w = Start-Wren "`"$film`"" -Keep
+    Close-Feather
+    $w = Start-Feather "`"$film`"" -Keep
     Check 'a subtitle file from another folder is remembered too' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
     Check 'the focus was never taken' (-not $w.HasFocus())
 }
@@ -1299,7 +1299,7 @@ finally {
 }
 
 Write-Host 'Position, volume and window are remembered'
-$w = Start-Wren "`"$long`""
+$w = Start-Feather "`"$long`""
 try {
     $null = Wait-For { Plays 'Long crossing.mkv' } 8
     Key Down
@@ -1314,8 +1314,8 @@ try {
     $at = Position
     $size = $w.Client()
     $corner = $w.ToScreen(0, 0)
-    Close-Wren
-    $w = Start-Wren "`"$long`"" -Keep -InPlace
+    Close-Feather
+    $w = Start-Feather "`"$long`"" -Keep -InPlace
     $client = $w.Client()
     $now = $w.ToScreen(0, 0)
     Step-Aside $w
@@ -1331,8 +1331,8 @@ try {
     Check 'Home goes to the start' (Wait-For { Seen-Between 0 3 }) (Seen)
     Click-Part Seek 0.97
     $null = Wait-For { Seen-Between 395 420 }
-    Close-Wren
-    $w = Start-Wren "`"$long`"" -Keep
+    Close-Feather
+    $w = Start-Feather "`"$long`"" -Keep
     $null = Wait-For { (Plays 'Long crossing.mkv') -and (Position) -gt 1 } 8
     Check 'a place near the end is forgotten' ((Position) -lt 6 -and (Label-Text) -notmatch 'Resumed') "$(Position) $(Label-Text)"
 }
@@ -1341,11 +1341,11 @@ finally {
 }
 
 # A window that the user did not size is small again, without a file.
-$w = Start-Wren ''
+$w = Start-Feather ''
 try {
     $w.Resize((Px 700), (Px 420))
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     $client = $w.Client()
     Check 'a size that the user did not give is not remembered' ($client.right -eq (Px 576) -and $client.bottom -eq (Px 220)) "$($client.right)x$($client.bottom)"
 }
@@ -1357,19 +1357,19 @@ Write-Host 'Recent files'
 $gone = Join-Path $root 'target\drive-gone'
 New-Item -ItemType Directory -Force $gone | Out-Null
 Copy-Item "$trips\Hill walk 2.mp4" "$gone\Gone soon.mp4"
-$w = Start-Wren "`"$long`""
+$w = Start-Feather "`"$long`""
 try {
     $null = Wait-For { Plays 'Long crossing.mkv' } 8
     Click-Part Seek 0.25
     $null = Wait-For { Seen-Between 90 120 }
-    Close-Wren
+    Close-Feather
     foreach ($file in @($film, "$gone\Gone soon.mp4", "$songs\02 Quiet Harbour.flac")) {
-        $w = Start-Wren "`"$file`"" -Keep
+        $w = Start-Feather "`"$file`"" -Keep
         $null = Wait-For { (Running) -and (Position) -gt 0.3 } 8
-        Close-Wren
+        Close-Feather
     }
     Remove-Item "$gone\Gone soon.mp4"
-    $w = Start-Wren '' -Keep
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     $lines = @((Recent-Text) -split "`n")
     $wanted = '^02 Quiet Harbour\.flac\|04:07~Gone soon\.mp4\|00:20~Evening ferry\.mkv\|01:30~Long crossing\.mkv\|0[12]:\d\d of 07:00$'
@@ -1382,15 +1382,15 @@ try {
     Check 'and Down to the next' ($w.Query(8, 0) -eq 1001) ($w.Query(8, 0))
     Key Return
     Check 'Enter on a file that is gone says so' (Wait-For { (Told) -and (Message) } 8)
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     Check 'and its row has gone' ((Recent-Text) -notmatch 'Gone soon' -and (Recent-Text) -match 'Quiet Harbour') (Recent-Text)
     $row = Get-Part 1001
     Click ($row.x + 20) ($row.y + $row.height / 2)
     Check 'a click opens the file' (Wait-For { Plays $name } 8) $w.Title()
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -match '^Evening ferry' }
     $row = Get-Part 1002
     Right-Click ($row.x + 20) ($row.y + $row.height / 2)
@@ -1400,8 +1400,8 @@ try {
     Right-Click ($row.x + 20) ($row.y + $row.height / 2)
     Menu-Keys @('Down', 'Down', 'Return')
     Check 'Clear the list takes all' (Wait-For { (Recent-Text) -eq '' -and -not (Get-Part 1000) }) (Recent-Text)
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     Start-Sleep -Milliseconds 300
     Check 'and they stay gone' (-not (Get-Part 1000) -and (Recent-Text) -eq '') (Recent-Text)
 }
@@ -1411,27 +1411,27 @@ finally {
 }
 
 Write-Host 'Two windows, and a damaged memory'
-$w = Start-Wren "`"$film`""
+$w = Start-Feather "`"$film`""
 try {
     $null = Wait-For { Plays $name } 8
-    $other = Start-Wren "`"$long`"" -Keep
+    $other = Start-Feather "`"$long`"" -Keep
     try {
         $first = $w
         $w = $other
         $null = Wait-For { Plays 'Long crossing.mkv' } 8
-        Close-Wren
+        Close-Feather
         $w = $first
-        Close-Wren
+        Close-Feather
     }
     finally {
         $other.Dispose()
     }
-    $w = Start-Wren '' -Keep
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     Check 'two windows keep the files of both' ((Recent-Text) -match 'Evening ferry' -and (Recent-Text) -match 'Long crossing') (Recent-Text)
-    Close-Wren
+    Close-Feather
     [IO.File]::WriteAllBytes($remembered, [byte[]] (1..4096 | ForEach-Object { 255 }))
-    $w = Start-Wren '' -Keep
+    $w = Start-Feather '' -Keep
     Start-Sleep -Milliseconds 500
     Check 'a damaged memory is a fresh start, without a message' ((Kind) -eq 'empty' -and -not (Message) -and (Recent-Text) -eq '') "$(Kind) $(Recent-Text)"
 }
@@ -1441,7 +1441,7 @@ finally {
 
 Write-Host 'Turned pictures'
 foreach ($turn in 90, 180, 270) {
-    $w = Start-Wren "`"$root\media\turn_$turn.mp4`""
+    $w = Start-Feather "`"$root\media\turn_$turn.mp4`""
     try {
         $null = Wait-For { (Plays "turn_$turn.mp4") -and (Position) -gt 0.5 } 8
         Key Space
@@ -1463,7 +1463,7 @@ foreach ($turn in 90, 180, 270) {
 }
 
 Write-Host 'Interlaced'
-$w = Start-Wren "`"$root\media\interlaced.mkv`""
+$w = Start-Feather "`"$root\media\interlaced.mkv`""
 try {
     Check 'the interlaced file plays' (Wait-For { (Plays 'interlaced.mkv') -and (Position) -gt 0.5 } 8)
     Hide-Controls
@@ -1487,11 +1487,11 @@ $turns = Join-Path $root 'target\drive-turns'
 New-Item -ItemType Directory -Force $turns | Out-Null
 Copy-Item "$trips\Hill walk 1.mkv" "$turns\Named like music.mka"
 Copy-Item "$songs\02 Quiet Harbour.flac" "$turns\Named like a film.mkv"
-$w = Start-Wren "`"$trips\Hill walk 1.mkv`""
+$w = Start-Feather "`"$trips\Hill walk 1.mkv`""
 $null = Wait-For { Plays 'Hill walk 1.mkv' } 8
 $usual = $w.Client()
 $w.Dispose()
-$w = Start-Wren "`"$turns\Named like music.mka`""
+$w = Start-Feather "`"$turns\Named like music.mka`""
 try {
     Check 'a film with the name of music shows its picture' (Wait-For { (Plays 'Named like music.mka') -and (Kind) -eq 'video' } 8) "$(Kind) $(Seen)"
     $client = $w.Client()
@@ -1512,7 +1512,7 @@ try {
     $at = Position
     Check 'and goes on' (Wait-For { (Running) -and (Position) -gt $at + 1 } 4) (Position)
     Shot 'music-named-film'
-    Close-Wren
+    Close-Feather
 }
 finally {
     $w.Dispose()
@@ -1524,7 +1524,7 @@ foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080
         @('sync_4k10.mkv', ' --speed 2'))) {
     $file, $extra = $run
     $log = Join-Path $root "target\drive-$file$($extra -replace '[ -]', '').txt"
-    $w = Start-Wren "--self-test `"$root\media\$file`" --seconds 30 --seeks 20$extra" $log
+    $w = Start-Feather "--self-test `"$root\media\$file`" --seconds 30 --seeks 20$extra" $log
     try {
         $null = Wait-For { @(Get-Content $log) -match '^open ' } 25
         # Low enough that the files of the folder do not all fit.

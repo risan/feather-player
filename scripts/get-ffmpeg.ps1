@@ -1,4 +1,4 @@
-# Downloads the FFmpeg that Wren is built with into third_party/ffmpeg.
+# Downloads the FFmpeg that Feather is built with into third_party/ffmpeg.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -11,7 +11,7 @@ if (Test-Path $target) {
     exit 0
 }
 
-$work = Join-Path $env:TEMP ('wren-ffmpeg-' + [guid]::NewGuid())
+$work = Join-Path $env:TEMP ('feather-ffmpeg-' + [guid]::NewGuid())
 New-Item -ItemType Directory $work | Out-Null
 
 try {

@@ -496,8 +496,8 @@ impl App {
         self.refresh();
     }
 
-    /// The caption buttons are drawn by Wren, so it presses them too. The capture makes sure that
-    /// the release reaches Wren wherever it happens.
+    /// The caption buttons are drawn by Feather, so it presses them too. The capture makes sure that
+    /// the release reaches Feather wherever it happens.
     pub(super) fn title_down(&self, code: WPARAM) -> Option<LRESULT> {
         let part = caption(code)?;
         self.hold(Grab::Button, Some(part));

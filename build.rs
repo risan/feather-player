@@ -47,7 +47,7 @@ fn main() {
     // A test that decodes nothing imports nothing from FFmpeg.
     println!("cargo:rustc-link-arg=/IGNORE:4199");
 
-    // The DLLs go next to wren.exe, and into OUT_DIR, which Cargo puts on the PATH of its tests.
+    // The DLLs go next to feather-player.exe, and into OUT_DIR, which Cargo puts on the PATH of its tests.
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let profile = out
         .ancestors()

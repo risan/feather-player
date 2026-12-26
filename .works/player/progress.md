@@ -13,15 +13,15 @@
 - A fresh clone: `scripts\get-ffmpeg.ps1`, then `cargo build --release`.
 - Test files: `./scripts/make-media.sh` in WSL (about 3 minutes, `media/` is git-ignored).
 - `cargo test --locked -- --test-threads=2`. `tests/damaged.rs` opens windows for about 40 s.
-- `wren --self-test media\sync_1080p.mkv --seconds 60 --seeks 20`. Exit 0 pass, 1 fail, 2 cannot play.
+- `feather-player --self-test media\sync_1080p.mkv --seconds 60 --seeks 20`. Exit 0 pass, 1 fail, 2 cannot play.
   It passes only with picture, sound, a sound card, the full time and pictures the display reported.
   Music or a video without sound therefore ends with 1; `reasons=` says why. `--speed 1.5` tests
   another speed; the 40 ms are then measured in the viewer's time.
 - `scripts\measure.ps1` needs a release build.
-- `scripts\drive.ps1` needs a release build and takes about 10 minutes. It posts messages to Wren's own
-  window and asks it for its state with the window message `Wren.Query`. Keep the mouse away from the
+- `scripts\drive.ps1` needs a release build and takes about 10 minutes. It posts messages to Feather's own
+  window and asks it for its state with the window message `FeatherPlayer.Query`. Keep the mouse away from the
   window. `-Shots <folder>` writes pictures of the window.
-- Wren remembers in `%LOCALAPPDATA%\Wren\memory.txt`. `WREN_DATA` (a full path) names another folder;
+- Feather remembers in `%LOCALAPPDATA%\Feather Player\memory.txt`. `FEATHER_DATA` (a full path) names another folder;
   set to anything else, nothing is remembered. `drive.ps1` and `measure.ps1` set it to a folder under
   `target`, and the self test remembers nothing. Set it too when you try a build by hand.
 
@@ -33,12 +33,12 @@
 - `build.rs` treats C warnings as errors: an undeclared FFmpeg function returns a cut pointer and
   crashes (seen with `av_asprintf`).
 - AV1 needs FFmpeg's own `av1` decoder for D3D11VA. The default one for AV1 is libdav1d, on the processor.
-- Whether the card takes a file is only known after one decoded picture, so `wren_open_video` probes.
+- Whether the card takes a file is only known after one decoded picture, so `feather_open_video` probes.
 - The graphics driver takes 10 MB as soon as a device is made for it. So `Gpu::new(false)` draws music
   and the empty window with WARP, Windows' own renderer on the processor (0.4 to 0.8 % of one core).
   The name of the file picks the device. A wrong name is put right once the file is open: `give_card`
   opens it again with the card, `drop_card` only changes the renderer.
-- WARP refuses to be made with `VIDEO_SUPPORT`. Asked for it, Wren did not start on a PC without a card.
+- WARP refuses to be made with `VIDEO_SUPPORT`. Asked for it, Feather did not start on a PC without a card.
 - A window takes a new swap chain only once the old one is really released: clear and flush the context.
 - After a video the driver gives its memory back within about 10 s, not at once. `measure.ps1` waits.
 - An `io_open` callback on the outer demuxer does not reach the concat demuxer, which opens its own
@@ -53,7 +53,7 @@
 - `TrackMouseEvent` says at once that the mouse left, unless the real pointer is over the window.
   Posted mouse moves therefore need a posted `WM_MOUSELEAVE` to leave again. A posted move over the
   title bar does not last either, so `drive.ps1` cannot prove that the controls stay there.
-- A media key that is posted as `WM_KEYDOWN` does not become `WM_APPCOMMAND`. Wren maps the keys.
+- A media key that is posted as `WM_KEYDOWN` does not become `WM_APPCOMMAND`. Feather maps the keys.
 - `drive.ps1` asks what the latest present drew (`Renderer::drawn`), not what the window wanted.
 - The self test must not ask whether its file is a folder: asking opens a named pipe.
 - The real pointer rests somewhere on the screen. A menu that opens under it takes its highlight from
@@ -90,7 +90,7 @@
   Read through the waits that could do it (locks, queue limits, held sound): each one ends within
   about a second, so no cause is known. The 1.2 s of p99 and the 103 underruns of that run point at
   the whole PC being busy.
-- Seen once: the close button did not end Wren within 5 s in `drive.ps1`. 169 closes after that worked.
+- Seen once: the close button did not end Feather within 5 s in `drive.ps1`. 169 closes after that worked.
   A failed check now says whether the window is still there or only the process.
 
 ## Left open

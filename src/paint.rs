@@ -860,7 +860,7 @@ impl Painter {
         // SAFETY: see `fill`.
         unsafe { self.brush.SetOpacity(opacity) };
         let name = match view.name.as_str() {
-            "" => "Wren",
+            "" => "Feather Player",
             name => name,
         };
         let colour = if layout.solid_title { TITLE } else { WHITE };

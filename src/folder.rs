@@ -29,7 +29,7 @@ fn folder(path: &Path) -> Answer {
     match playlist::read_folder(path) {
         Ok(files) if files.is_empty() => Answer::Nothing("This folder has no video or music files"),
         Ok(files) => Answer::Play(files),
-        Err(_) => Answer::Nothing("Wren cannot open this folder"),
+        Err(_) => Answer::Nothing("Feather Player cannot open this folder"),
     }
 }
 
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn a_folder_is_told_apart_from_a_file_and_from_one_that_cannot_be_read() {
-        let folder = std::env::temp_dir().join(format!("wren-reader-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("feather-reader-{}", std::process::id()));
         let inside = folder.join("Album.mp3");
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::write(inside.join("1.mp3"), "").unwrap();

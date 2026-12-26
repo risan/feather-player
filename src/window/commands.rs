@@ -27,7 +27,7 @@ fn speed_index(speed: f64) -> usize {
 }
 
 impl App {
-    /// Returns false for a key that means nothing to Wren.
+    /// Returns false for a key that means nothing to Feather.
     pub(super) fn key(&self, key: VIRTUAL_KEY, control: bool, shift: bool, repeated: bool) -> bool {
         let (focused, arrows) = {
             let ui = self.ui.borrow();

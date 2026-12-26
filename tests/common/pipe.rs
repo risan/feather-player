@@ -65,7 +65,7 @@ impl Pipe {
         static NUMBER: AtomicUsize = AtomicUsize::new(0);
 
         let path = PathBuf::from(format!(
-            r"\\.\pipe\wren-test-{}-{}{ending}",
+            r"\\.\pipe\feather-test-{}-{}{ending}",
             std::process::id(),
             NUMBER.fetch_add(1, Ordering::Relaxed)
         ));

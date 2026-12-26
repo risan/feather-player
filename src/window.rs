@@ -516,7 +516,7 @@ impl App {
         let first = self.fresh.replace(false);
         self.sizing.set(first.then(|| self.sessions.get()));
 
-        let title = HSTRING::from(format!("{} - Wren", playlist::name(path)));
+        let title = HSTRING::from(format!("{} - Feather Player", playlist::name(path)));
         // SAFETY: the window is live and the text outlives the call.
         unsafe { SetWindowTextW(self.window, &title).ok() };
 
@@ -546,7 +546,7 @@ impl App {
         ));
 
         // SAFETY: the window is live and the texts outlive the call.
-        unsafe { MessageBoxW(Some(self.window), &text, w!("Wren"), MB_ICONERROR) };
+        unsafe { MessageBoxW(Some(self.window), &text, w!("Feather Player"), MB_ICONERROR) };
     }
 
     fn close(&self) {
@@ -803,7 +803,11 @@ impl App {
         if again {
             // SAFETY: the window is live.
             unsafe {
-                SetWindowTextW(self.window, w!("The graphics device stopped - Wren")).ok();
+                SetWindowTextW(
+                    self.window,
+                    w!("The graphics device stopped - Feather Player"),
+                )
+                .ok();
             }
 
             // Nothing plays any more, so a test would wait for ever.
@@ -955,7 +959,7 @@ impl App {
                 let held_media_key =
                     repeated && (VK_MEDIA_NEXT_TRACK.0..=VK_MEDIA_PLAY_PAUSE.0).contains(&key.0);
 
-                // Windows acts on the keys that Wren does not know.
+                // Windows acts on the keys that Feather does not know.
                 if !self.key(key, held(VK_CONTROL), held(VK_SHIFT), repeated) && !held_media_key {
                     return None;
                 }
@@ -1076,15 +1080,15 @@ fn create_window() -> Result<HWND> {
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            lpszClassName: w!("Wren"),
+            lpszClassName: w!("FeatherPlayer"),
             ..Default::default()
         };
         RegisterClassW(&class);
 
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("Wren"),
-            w!("Wren"),
+            w!("FeatherPlayer"),
+            w!("Feather Player"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1106,7 +1110,7 @@ pub fn run(options: Options) -> Result<i32> {
     let folder = (!testing)
         .then(|| {
             memory::folder(
-                std::env::var_os("WREN_DATA"),
+                std::env::var_os("FEATHER_DATA"),
                 std::env::var_os("LOCALAPPDATA"),
             )
         })
@@ -1118,7 +1122,7 @@ pub fn run(options: Options) -> Result<i32> {
     let place = memory.place;
     let sized = place.is_some_and(|place| place.sized);
     // SAFETY: the name is a static string.
-    let query = unsafe { RegisterWindowMessageW(w!("Wren.Query")) };
+    let query = unsafe { RegisterWindowMessageW(w!("FeatherPlayer.Query")) };
     let handle = window.0 as isize;
     let app = Box::new(App {
         window,

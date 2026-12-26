@@ -3,14 +3,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use feather_player::selftest::SelfTest;
+use feather_player::window::{self, Options};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
-use wren::selftest::SelfTest;
-use wren::window::{self, Options};
 
-const USAGE: &str =
-    "usage: wren [file] | wren --self-test <file> --seconds N [--seeks N] [--speed X] [--slow MS]";
+const USAGE: &str = "usage: feather-player [file] | feather-player --self-test <file> --seconds N [--seeks N] [--speed X] [--slow MS]";
 
 fn options(arguments: &[String]) -> Option<Options> {
     let mut options = Options {
