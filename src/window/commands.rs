@@ -789,19 +789,21 @@ impl App {
             ui.tooltip = None;
         }
         self.refresh();
-        // Runs its own message loop until it is closed, so nothing is borrowed here.
+        let file = self.sessions.get();
+        // Runs its own message loop until it is closed, so nothing is borrowed here, and the file
+        // may change.
         let chosen = shell::context_menu(self.window, point.x, point.y, &state);
         self.ui.borrow_mut().context = false;
 
         match chosen {
             Some(Chosen::Command(command)) => self.command(command),
-            Some(Chosen::Track(action)) => self.choose(action),
+            Some(Chosen::Track(action)) if self.sessions.get() == file => self.choose(action),
             Some(Chosen::ShowInExplorer) => {
                 if let Some(path) = self.playlist.borrow().current() {
                     shell::show_in_explorer(path);
                 }
             }
-            None => {}
+            Some(Chosen::Track(_)) | None => {}
         }
 
         self.refresh();
