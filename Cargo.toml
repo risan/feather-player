@@ -50,6 +50,7 @@ windows = { version = "0.101", features = ["Win32_System_IO", "Win32_System_Pipe
 
 [build-dependencies]
 cc = "1.16"
+winresource = "0.1"
 
 [profile.release]
 lto = true

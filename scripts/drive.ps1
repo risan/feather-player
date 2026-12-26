@@ -36,7 +36,6 @@ try {
     $high = [math]::Max([int][math]::Round(720 * $fit), (Px 200))
     Check 'the window takes the size of the picture' ([math]::Abs($client.right - $wide) -le 1 -and [math]::Abs($client.bottom - $high) -le 1) "$($client.right)x$($client.bottom), not ${wide}x$high"
     Check 'the focus stays where it was' (-not $w.HasFocus())
-    Check 'the speed filter is not loaded at normal speed' (-not (Loaded 'avfilter'))
     Step-Aside $w
 
     Write-Host 'Controls hide and come back'
@@ -184,7 +183,6 @@ try {
     Write-Host 'Speed'
     Send-Char ']'
     Check '] is faster' ((Speed) -eq 125) (Speed)
-    Check 'the speed filter is loaded now' (Wait-For { Loaded 'avfilter' })
     Send-Char '['
     Send-Char '['
     Check '[ is slower' ((Speed) -eq 75) (Speed)

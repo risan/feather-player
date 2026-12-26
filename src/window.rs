@@ -1103,6 +1103,11 @@ fn create_window() -> Result<HWND> {
             lpfnWndProc: Some(window_procedure),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // The one that build.rs puts into the program.
+            hIcon: LoadIconW(
+                Some(instance),
+                windows::core::PCWSTR(std::ptr::without_provenance(1)),
+            )?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             lpszClassName: w!("FeatherPlayer"),
             ..Default::default()

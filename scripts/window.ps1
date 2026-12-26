@@ -488,9 +488,6 @@ function Start-Feather([string] $arguments, [string] $log = '', [switch] $Keep, 
     if (-not $InPlace) { Step-Aside $player }
     return $player
 }
-function Loaded([string] $module) {
-    @(Get-Process -Id $w.Id | ForEach-Object Modules | Where-Object ModuleName -like "$module*").Count -gt 0
-}
 function Title-Is([string] $name) { $w.Title() -eq "$name - Feather Player" }
 # Words that the latest present drew, and not what was asked for.
 function Drawn-Text([int] $which) {

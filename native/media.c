@@ -210,11 +210,7 @@ static void clear_subtitles(FeatherMedia *m) {
 }
 
 static void drop_tempo(FeatherMedia *m) {
-    // Any call into avfilter loads it, so there must be a graph.
-    if (m->tempo) {
-        avfilter_graph_free(&m->tempo);
-    }
-
+    avfilter_graph_free(&m->tempo);
     m->tempo_ended = 0;
     m->has_held = 0;
 }

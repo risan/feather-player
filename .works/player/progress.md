@@ -12,7 +12,8 @@
 - Slice 3 of `../release/brief.md` (`feat/update`) is built: updates. Not reviewed by another model yet.
 
 ## Build and check (Windows toolchain, from PowerShell)
-- A fresh clone: `scripts\get-ffmpeg.ps1`, then `cargo build --release`.
+- A fresh clone: `scripts\build-ffmpeg.ps1` (about 7 minutes with 6 compilers), then `cargo build --release`.
+  The libraries are in `third_party/ffmpeg-static`. Another worktree can copy that folder.
 - Test files: `./scripts/make-media.sh` in WSL (about 3 minutes, `media/` is git-ignored).
 - `cargo test --locked -- --test-threads=2`. `tests/damaged.rs` opens windows for about 40 s.
 - `feather-player --self-test media\sync_1080p.mkv --seconds 60 --seeks 20`. Exit 0 pass, 1 fail, 2 cannot play.
@@ -35,10 +36,12 @@
   `target`, and the self test remembers nothing. Set it too when you try a build by hand.
 
 ## Facts that cost time
-- Cargo 1.100 puts test programs in `target\<profile>\build\<pkg>\<hash>\out`. `build.rs` copies the
-  DLLs into OUT_DIR, which Cargo puts on the tests' PATH.
-- The `.lib` files of the BtbN download cannot be delay loaded. `build.rs` makes its own from the
-  `.def` files with `lib.exe`. Delay loading keeps FFmpeg out of the start and of the empty window.
+- FFmpeg is linked in statically. `third_party/README.md` tells how it is built, `tests/formats.rs`
+  what our build leaves out. A test that calls FFmpeg itself needs `use feather_player as _;`, or the
+  libraries are not linked.
+- Microsoft's headers have no `S_IFIFO`. Without the one in `build.sh`, FFmpeg takes a pipe for a file that
+  can seek.
+- MSYS2 has a `link.exe` that is not the linker, so `portfile.cmake` puts the compiler's folder first.
 - `build.rs` treats C warnings as errors: an undeclared FFmpeg function returns a cut pointer and
   crashes (seen with `av_asprintf`).
 - AV1 needs FFmpeg's own `av1` decoder for D3D11VA. The default one for AV1 is libdav1d, on the processor.
@@ -106,6 +109,12 @@
   the processor 72.8. Before `feat/memory`: empty 15.2, MP3 18.6, music after a video 29.5.
 - A check for updates leaves 0.1 to 0.4 MB in an empty window, and the update itself 0.3 MB more. The
   updater made the program 0.2 MB larger.
+- With FFmpeg linked in statically (one file of 18.1 MB): empty 4.4 MB, MP3 6.4, FLAC 5.9, big cover 6.5,
+  music named MP4 9.4, 10,000 names 8.4, music after a video 8.7, 1080p 45 to 49, 4K 88 to 112, 1080p on
+  the processor 71.6. Start 28 to 30 ms median, 38 ms worst, on a busy PC. Decoding on the processor is
+  as fast as with the DLLs, and 80 sample files in as many formats decode to the same pictures and sound.
+- 4K jumps by 12 MB from run to run, with the DLLs too (77 to 102): the graphics driver keeps up to three
+  upload blocks of that size and frees them when it likes.
 - Self-test, 25 s with 20 seeks, largest difference: 1080p 6 to 37 ms, 4K 21 to 29 ms.
 - With a decoder that takes 45 ms more for each picture of 33 ms (`--slow 45`), the picture is at most
   190 to 330 ms late. It gets there where the file has few pictures that nothing else needs.

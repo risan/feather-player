@@ -81,4 +81,4 @@ The program is `target\release\feather-player.exe`. [AGENTS.md](AGENTS.md) says 
 
 ## License
 
-[MIT](LICENSE). The program contains [FFmpeg](https://ffmpeg.org) under the LGPL and other parts that [THIRD-PARTY.md](THIRD-PARTY.md) names. You may replace FFmpeg with your own build of it: change the sources that `scripts/build-ffmpeg.ps1` uses and build again.
+[MIT](LICENSE). The program contains [FFmpeg](https://ffmpeg.org) under the LGPL and other parts that [THIRD-PARTY.txt](THIRD-PARTY.txt) names. You may use your own version of FFmpeg in it: [third_party/README.md](third_party/README.md) says how.
