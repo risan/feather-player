@@ -91,7 +91,7 @@ fn a_file_that_cannot_go_back_is_read_from_its_start() {
 fn a_refused_file_that_cannot_rewind_is_opened_again() {
     let data = std::fs::read(common::media("h264_10bit.mkv")).unwrap();
     let pipe = Pipe::serve(data, AT_ONCE, ".mkv");
-    let gpu = Gpu::new().expect("a D3D11 device");
+    let gpu = Gpu::new(true).expect("a D3D11 device");
     let (mut media, _) = Media::open(&pipe.path, &Stop::default()).unwrap();
 
     assert_eq!(media.open_video(Some(&gpu.device)), Some(false));

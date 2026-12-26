@@ -1552,7 +1552,7 @@ mod tests {
 
     impl Canvas {
         fn new() -> Canvas {
-            let gpu = Gpu::new().unwrap();
+            let gpu = Gpu::new(false).unwrap();
             let painter = Painter::new(&gpu).unwrap();
             let description = D3D11_TEXTURE2D_DESC {
                 Width: SIZE.0,

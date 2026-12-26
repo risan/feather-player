@@ -8,7 +8,7 @@ use wren::media::{Media, Next, Pixels, Sought, SoundFormat, Stop};
 use wren::video::Gpu;
 
 fn decode(name: &str, on_the_card: bool, ten_bit: bool) {
-    let gpu = Gpu::new().expect("a D3D11 device");
+    let gpu = Gpu::new(true).expect("a D3D11 device");
     let (mut media, info) = Media::open(&common::media(name), &Stop::default()).unwrap();
     assert!(info.has_video, "{name} has no picture stream");
     assert_eq!(
@@ -266,7 +266,7 @@ struct Played {
 
 /// Reads both streams side by side, as the player does.
 fn play(name: &str, format: SoundFormat) -> Played {
-    let gpu = Gpu::new().expect("a D3D11 device");
+    let gpu = Gpu::new(true).expect("a D3D11 device");
     let (mut media, info) = Media::open(&common::media(name), &Stop::default()).unwrap();
     let mut played = Played::default();
     let mut picture_done = !info.has_video || media.open_video(Some(&gpu.device)).is_none();
@@ -369,7 +369,7 @@ fn sound_is_complete_when_its_rate_changes() {
 
 #[test]
 fn each_decoder_opens_once() {
-    let gpu = Gpu::new().expect("a D3D11 device");
+    let gpu = Gpu::new(true).expect("a D3D11 device");
     let (mut media, _) = Media::open(&common::media("sync_1080p.mkv"), &Stop::default()).unwrap();
 
     assert!(media.open_audio(MONO));
@@ -438,7 +438,7 @@ fn the_number_of_queued_packets_has_a_limit() {
 
 #[test]
 fn a_turned_picture_says_how_far_it_is_turned() {
-    let gpu = Gpu::new().expect("a D3D11 device");
+    let gpu = Gpu::new(true).expect("a D3D11 device");
 
     for (name, turn, size) in [
         ("band_left.mp4", 0, (640, 360)),
@@ -459,7 +459,7 @@ fn a_turned_picture_says_how_far_it_is_turned() {
 
 #[test]
 fn an_interlaced_picture_says_which_field_is_first() {
-    let gpu = Gpu::new().expect("a D3D11 device");
+    let gpu = Gpu::new(true).expect("a D3D11 device");
 
     for (name, fields) in [("interlaced.mkv", Some(true)), ("h264_1080p.mkv", None)] {
         let (mut media, _) = Media::open(&common::media(name), &Stop::default()).unwrap();

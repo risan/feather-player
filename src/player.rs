@@ -314,6 +314,8 @@ pub struct State {
     pub resumed: Option<f64>,
     /// The file that was to be opened is not there.
     pub missing: bool,
+    /// The file has a picture, and there was no graphics card for one. It has to be opened again.
+    pub needs_card: bool,
 }
 
 impl State {
@@ -369,6 +371,7 @@ impl State {
             notice: None,
             resumed: None,
             missing: false,
+            needs_card: false,
         }
     }
 
@@ -599,9 +602,10 @@ pub struct Session {
 }
 
 impl Session {
+    /// `device` is the graphics card, or None for a file that should have no picture.
     pub fn start(
         path: &Path,
-        device: &ID3D11Device,
+        device: Option<&ID3D11Device>,
         render_wake: Arc<Event>,
         settings: Settings,
     ) -> windows::core::Result<Session> {
@@ -614,12 +618,13 @@ impl Session {
         });
 
         let decoder = shared.clone();
-        let device = Device(device.clone());
+        let device = device.cloned().map(Device);
         let file = path.to_path_buf();
         let decoder_stop = stop.clone();
         let decode = std::thread::spawn(move || {
             let device = device;
-            decode_file(&decoder, &file, &device.0, &decoder_stop, &settings);
+            let device = device.as_ref().map(|device| &device.0);
+            decode_file(&decoder, &file, device, &decoder_stop, &settings);
         });
         let player = shared.clone();
         let play = std::thread::spawn(move || audio::run(&player));
@@ -973,13 +978,19 @@ struct Opened {
 }
 
 /// Opens the file and the decoders that it needs. A stream that cannot be decoded is left out.
+/// Returns None when the file has a picture and there is no device for it.
 fn open(
     path: &Path,
-    device: &ID3D11Device,
+    device: Option<&ID3D11Device>,
     stop: &Stop,
     sound: Option<i32>,
-) -> Result<Opened, String> {
+) -> Result<Option<Opened>, String> {
     let (mut media, mut info) = Media::open(path, stop)?;
+
+    if info.has_video && device.is_none() {
+        return Ok(None);
+    }
+
     let format = audio::default_format();
     let mut hardware = false;
     let mut message = None;
@@ -1004,7 +1015,7 @@ fn open(
         // Before the first packet is read, so that none of theirs is lost.
         media.read_subtitles();
 
-        match media.open_video(Some(device)) {
+        match media.open_video(device) {
             Some(on_the_card) => hardware = on_the_card,
             None => {
                 info.has_video = false;
@@ -1017,20 +1028,20 @@ fn open(
         return Err("No decoder can play this file".into());
     }
 
-    Ok(Opened {
+    Ok(Some(Opened {
         media,
         info,
         format,
         hardware,
         message,
         tracks,
-    })
+    }))
 }
 
 fn decode_file(
     shared: &Arc<Shared>,
     path: &Path,
-    device: &ID3D11Device,
+    device: Option<&ID3D11Device>,
     stop: &Stop,
     settings: &Settings,
 ) {
@@ -1045,7 +1056,15 @@ fn decode_file(
         message,
         tracks,
     } = match open(path, device, stop, settings.sound) {
-        Ok(opened) => opened,
+        Ok(Some(opened)) => opened,
+        Ok(None) => {
+            let mut state = shared.state();
+            state.needs_card = true;
+            state.changes += 1;
+            drop(state);
+
+            return shared.wake_all();
+        }
         Err(message) => {
             if matches!(path.try_exists(), Ok(false)) {
                 shared.state().missing = true;
@@ -1566,7 +1585,7 @@ mod tests {
 
     #[test]
     fn the_clock_waits_for_a_full_queue_of_pictures() {
-        let gpu = Gpu::new().expect("a D3D11 device");
+        let gpu = Gpu::new(true).expect("a D3D11 device");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/h264_1080p.mkv");
         let (mut media, info) = Media::open(&path, &Stop::default()).unwrap();
         media.open_video(Some(&gpu.device)).expect("a decoder");
@@ -1586,8 +1605,8 @@ mod tests {
         }
     }
 
-    fn start(path: &Path) -> (Session, Gpu) {
-        let gpu = Gpu::new().expect("a D3D11 device");
+    fn start(path: &Path, video: bool) -> (Session, Gpu) {
+        let gpu = Gpu::new(video).expect("a D3D11 device");
         let settings = Settings {
             volume: 0.0,
             muted: true,
@@ -1599,8 +1618,13 @@ mod tests {
             subtitle: None,
             slow: Duration::ZERO,
         };
-        let session =
-            Session::start(path, &gpu.device, Arc::new(Event::new().unwrap()), settings).unwrap();
+        let session = Session::start(
+            path,
+            video.then_some(&gpu.device),
+            Arc::new(Event::new().unwrap()),
+            settings,
+        )
+        .unwrap();
 
         (session, gpu)
     }
@@ -1635,12 +1659,24 @@ mod tests {
     #[test]
     fn the_sound_waits_for_the_first_picture_to_be_on_screen() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/sync_1080p.mkv");
-        let (session, _gpu) = start(&path);
+        let (session, _gpu) = start(&path, true);
         wait_until(&session, |state| state.ready);
         let ready = Instant::now();
         wait_until(&session, |state| state.clock.running);
 
         assert!(ready.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn a_picture_without_a_card_for_it_asks_for_one() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("media");
+        let (session, _gpu) = start(&media.join("sync_1080p.mkv"), false);
+        wait_until(&session, |state| state.needs_card);
+        assert!(session.shared.state().info.is_none());
+
+        let (session, _gpu) = start(&media.join("music.flac"), false);
+        wait_until(&session, |state| state.info.is_some());
+        assert!(!session.shared.state().needs_card);
     }
 
     #[test]
@@ -1652,7 +1688,7 @@ mod tests {
             ..AT_ONCE
         };
         let pipe = Pipe::serve(data[..2000].to_vec(), flow, ".mkv");
-        let (session, _gpu) = start(&pipe.path);
+        let (session, _gpu) = start(&pipe.path, true);
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             session.shared.state().info.is_none(),
@@ -1667,7 +1703,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/broken_holes.mkv");
 
         for round in 0..4 {
-            let (session, _gpu) = start(&path);
+            let (session, _gpu) = start(&path, true);
 
             for seek in 0..round * 20 {
                 session.seek_to(f64::from(seek % 17));

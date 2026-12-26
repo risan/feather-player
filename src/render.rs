@@ -104,7 +104,8 @@ impl Renderer {
                 generation: 0,
                 view: View::default(),
                 version: 0,
-                redraw: true,
+                // The first view starts the drawing.
+                redraw: false,
                 drawn: Drawn::default(),
             }),
             wake: Arc::new(Event::new()?),
@@ -377,17 +378,7 @@ impl<'a> Screen<'a> {
         // Music needs none of what draws video, which holds surfaces of the graphics card.
         if picture.is_none() && scene.playback.kind == Kind::Music && self.blitter.take().is_some()
         {
-            // SAFETY: the context is live. The two calls end what still refers to the surfaces.
-            unsafe {
-                self.gpu.context.ClearState();
-                self.gpu.context.Flush();
-            }
-
-            // What the driver set aside for decoding and converting goes too.
-            if let Ok(device) = self.gpu.device.cast::<IDXGIDevice3>() {
-                // SAFETY: the device is live, and its context was just cleared.
-                unsafe { device.Trim() };
-            }
+            self.gpu.trim();
         }
 
         // SAFETY: buffer 0 of a flip swap chain is the one to draw into.

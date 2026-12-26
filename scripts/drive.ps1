@@ -1432,6 +1432,32 @@ finally {
     $w.Dispose()
 }
 
+Write-Host 'Music and video by turns'
+$turns = Join-Path $root 'target\drive-turns'
+New-Item -ItemType Directory -Force $turns | Out-Null
+Copy-Item "$trips\Hill walk 1.mkv" "$turns\Named like music.mka"
+$w = Start-Wren "`"$trips\Hill walk 1.mkv`""
+$null = Wait-For { Plays 'Hill walk 1.mkv' } 8
+$usual = $w.Client()
+$w.Dispose()
+$w = Start-Wren "`"$turns\Named like music.mka`""
+try {
+    Check 'a film with the name of music shows its picture' (Wait-For { (Plays 'Named like music.mka') -and (Kind) -eq 'video' } 8) "$(Kind) $(Seen)"
+    $client = $w.Client()
+    Check 'and sizes the window as a film does' ($client.right -eq $usual.right -and $client.bottom -eq $usual.bottom) "$($client.right)x$($client.bottom)"
+    foreach ($turn in 1..3) {
+        $w.Drop(@("$songs\02 Quiet Harbour.flac"))
+        Check "a song after a film, $turn" (Wait-For { (Plays '02 Quiet Harbour.flac') -and (Kind) -eq 'music' } 8) "$($w.Title()) $(Kind)"
+        $w.Drop(@("$trips\Hill walk 1.mkv"))
+        Check "a film after a song, $turn" (Wait-For { (Plays 'Hill walk 1.mkv') -and (Kind) -eq 'video' } 8) "$($w.Title()) $(Kind)"
+    }
+    Close-Wren
+}
+finally {
+    $w.Dispose()
+}
+Remove-Item $turns -Recurse -Force
+
 Write-Host 'Sound and picture while the controls fade and the list scrolls (AC2)'
 foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080p.mkv', ' --speed 1.5'),
         @('sync_4k10.mkv', ' --speed 2'))) {

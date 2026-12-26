@@ -203,6 +203,8 @@ function Measure-VideoThenMusic {
         Start-Sleep -Seconds 4
         if ($player.Query(9) -ne 2) { throw 'the video never played' }
         $player.Drop("$media\drive\Songs\02 Quiet Harbour.flac")
+        # The graphics driver gives back what the video took within some seconds.
+        Start-Sleep -Seconds 8
         $samples = foreach ($sample in 1..3) {
             Start-Sleep -Seconds 4
             if ($player.Query(9) -ne 3) { throw 'the song does not play' }

@@ -441,30 +441,44 @@ impl App {
         };
     }
 
-    /// Starts the graphics device and the render thread.
-    fn start_renderer(&self) -> Result<()> {
-        if self.renderer.borrow().is_some() {
+    /// Starts the graphics device and the render thread, unless the ones that run are of the right
+    /// kind: a video needs another device than music.
+    fn start_renderer(&self, video: bool) -> Result<()> {
+        if self
+            .gpu
+            .borrow()
+            .as_ref()
+            .is_some_and(|gpu| gpu.video == video)
+        {
             return Ok(());
         }
 
-        let gpu = Gpu::new()?;
-        let copy = Gpu {
-            device: gpu.device.clone(),
-            context: gpu.context.clone(),
-        };
-        let renderer = Renderer::start(self.window, copy, self.size(), self.dpi())?;
+        self.stop_renderer();
+        let gpu = Gpu::new(video)?;
+        let renderer = Renderer::start(self.window, gpu.clone(), self.size(), self.dpi())?;
         *self.gpu.borrow_mut() = Some(gpu);
         *self.renderer.borrow_mut() = Some(renderer);
 
         Ok(())
     }
 
-    fn try_play(&self, path: &Path) -> Result<()> {
-        self.start_renderer()?;
+    fn stop_renderer(&self) {
+        let renderer = self.renderer.borrow_mut().take();
+        drop(renderer);
+        let gpu = self.gpu.borrow_mut().take();
+
+        // A window takes a new swap chain only once the old one is really gone.
+        if let Some(gpu) = gpu {
+            gpu.trim();
+        }
+    }
+
+    fn try_play(&self, path: &Path, video: bool) -> Result<()> {
         self.keep_file();
         // The old file stops before the new one starts, so that only one plays.
         let old = self.session.borrow_mut().take();
         drop(old);
+        self.start_renderer(video)?;
 
         {
             let renderer = self.renderer.borrow();
@@ -489,7 +503,8 @@ impl App {
                 subtitle: remembered.subtitle,
                 slow: self.slow,
             };
-            let session = Session::start(path, &gpu.device, renderer.wake(), settings)?;
+            let device = video.then_some(&gpu.device);
+            let session = Session::start(path, device, renderer.wake(), settings)?;
             renderer.play(Some(session.shared.clone()));
             *self.session.borrow_mut() = Some(session);
         }
@@ -505,9 +520,9 @@ impl App {
         Ok(())
     }
 
-    /// Plays one file, without touching the playlist.
-    fn play(&self, path: &Path) {
-        let Err(error) = self.try_play(path) else {
+    /// Plays one file, without touching the playlist. `video` says whether it may have a picture.
+    fn play(&self, path: &Path, video: bool) {
+        let Err(error) = self.try_play(path, video) else {
             return;
         };
 
@@ -549,7 +564,7 @@ impl App {
             .map(Path::to_path_buf);
 
         if let Some(path) = path {
-            self.play(&path);
+            self.play(&path, !playlist::is_music(&path));
             self.refresh();
         }
     }
@@ -639,8 +654,40 @@ impl App {
         ui.scroll = layout::reveal(list, index, ui.scroll, count);
     }
 
+    /// Opens the file again with the graphics card, when its name says music and it has a picture.
+    /// Returns whether it did.
+    fn give_card(&self) -> bool {
+        let file = self.session.borrow().as_ref().and_then(|session| {
+            let state = session.shared.state();
+
+            state
+                .needs_card
+                .then(|| (session.path.clone(), state.paused))
+        });
+        let Some((path, paused)) = file else {
+            return false;
+        };
+
+        // It is still the file that the window started with, if it was before.
+        self.fresh
+            .set(self.sizing.get() == Some(self.sessions.get()));
+        self.play(&path, true);
+
+        if let Some(session) = self.session.borrow().as_ref().filter(|_| paused) {
+            session.toggle_pause();
+        }
+
+        self.refresh();
+
+        true
+    }
+
     /// Reacts to what the player found out: the kind of the file, its end or its failure.
     fn state_changed(&self) {
+        if self.give_card() {
+            return;
+        }
+
         let found = self.session.borrow().as_ref().map(|session| {
             let mut state = session.shared.state();
             let size = state.info.map_or((0, 0), |info| info.size);
@@ -713,9 +760,8 @@ impl App {
 
         let session = self.session.borrow_mut().take();
         drop(session);
-        let renderer = self.renderer.borrow_mut().take();
-        drop(renderer);
-        self.gpu.borrow_mut().take();
+        let video = self.gpu.borrow().as_ref().is_some_and(|gpu| gpu.video);
+        self.stop_renderer();
 
         if again {
             // SAFETY: the window is live.
@@ -735,7 +781,7 @@ impl App {
         }
 
         if let Some((path, position, paused)) = file {
-            self.play(&path);
+            self.play(&path, video);
 
             if let Some(session) = self.session.borrow().as_ref() {
                 session.seek_to(position);
@@ -744,7 +790,7 @@ impl App {
                     session.toggle_pause();
                 }
             }
-        } else if let Err(error) = self.start_renderer() {
+        } else if let Err(error) = self.start_renderer(false) {
             self.complain(&error);
         }
 
@@ -1111,7 +1157,11 @@ pub fn run(options: Options) -> Result<i32> {
     }
 
     // The renderer draws the empty window too.
-    app.start_renderer()?;
+    let video = options
+        .file
+        .as_ref()
+        .is_some_and(|file| !playlist::is_music(file));
+    app.start_renderer(video)?;
     app.refresh();
     // SAFETY: the window is live.
     let _ = unsafe { UpdateWindow(window) };

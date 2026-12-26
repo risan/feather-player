@@ -5,24 +5,37 @@ use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::core::{Interface, Result};
 
 use crate::media::{Picture, Pixels};
 
+#[derive(Clone)]
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    /// Made for a video.
+    pub video: bool,
 }
 
 impl Gpu {
-    pub fn new() -> Result<Gpu> {
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    /// A video needs the graphics card. Its driver takes 10 MB, so without one Windows' own renderer,
+    /// WARP, draws the controls. It also keeps a PC without a usable graphics driver working.
+    pub fn new(video: bool) -> Result<Gpu> {
+        // The driver's own threads would take 3 MB, and one thread draws all there is.
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
+            | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+        let card = (
+            D3D_DRIVER_TYPE_HARDWARE,
+            flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        );
+        // It refuses to be made with support for video.
+        let warp = (D3D_DRIVER_TYPE_WARP, flags);
         let mut device = None;
         let mut context = None;
         let mut result = Ok(());
 
-        // WARP, Windows' own renderer, keeps a PC without a usable graphics driver working.
-        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        for (driver, flags) in if video { [card, warp] } else { [warp, card] } {
             // SAFETY: the two output pointers are writable for the call.
             result = unsafe {
                 D3D11CreateDevice(
@@ -57,7 +70,24 @@ impl Gpu {
                 .ok()
         };
 
-        Ok(Gpu { device, context })
+        Ok(Gpu {
+            device,
+            context,
+            video,
+        })
+    }
+
+    /// Ends what still refers to released surfaces, and gives back what the driver set aside.
+    pub fn trim(&self) {
+        // SAFETY: the device and its context are live, and the context is cleared before the trim.
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+
+            if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
+                device.Trim();
+            }
+        }
     }
 }
 
