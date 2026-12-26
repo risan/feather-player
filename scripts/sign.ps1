@@ -19,9 +19,9 @@ $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
 # A static import shows up as the plain DLL name. Users may not have this one.
 if ($text -match '(?i)vcruntime\d+(_\d+)?\.dll') { throw 'This build needs the Visual C++ runtime.' }
 
-# A build of the feature test-update has another key, and an old build another version.
+# A build of the feature test-update does not have the second text, whatever key and version it has.
 if (-not $text.Contains($public)) { throw 'This build does not have the public key of src/update.rs.' }
-if ($text -notmatch "feather-player/$([regex]::Escape($version))(?!\d)") { throw "This build is not version $version." }
+if ($text -notmatch "feather-player/$([regex]::Escape($version))(?!\d)") { throw "This is not a release build of version $version." }
 
 rsign sign -W -s $Key -x $signature -c 'Feather Player release' -t "feather-player $version" $path | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Signing failed.' }
