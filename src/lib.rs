@@ -1,6 +1,7 @@
 mod audio;
 mod folder;
 mod frame;
+mod http;
 mod input;
 mod layout;
 pub mod media;
@@ -14,5 +15,6 @@ mod shell;
 mod subtitle;
 mod sys;
 mod tracks;
+pub mod update;
 pub mod video;
 pub mod window;

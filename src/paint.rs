@@ -63,6 +63,8 @@ pub struct View {
     pub volume: f32,
     pub muted: bool,
     pub speed: f64,
+    /// The words of the update button, and whether it can be pressed.
+    pub update: Option<(String, bool)>,
 }
 
 /// What the player knows at the moment of drawing.
@@ -96,6 +98,7 @@ pub struct Report {
     pub menu: String,
     pub recent: String,
     pub label: String,
+    pub update: String,
 }
 
 const fn colour(rgba: u32) -> D2D1_COLOR_F {
@@ -115,6 +118,9 @@ const TITLE: D2D1_COLOR_F = colour(0xd8d4ccff);
 const WHITE: D2D1_COLOR_F = colour(0xffffffff);
 const DIM: D2D1_COLOR_F = colour(0xa19b92ff);
 const ACCENT: D2D1_COLOR_F = colour(0xe9a44cff);
+const ACCENT_HOVER: D2D1_COLOR_F = colour(0xf2b766ff);
+/// Text on the accent colour.
+const ACCENT_INK: D2D1_COLOR_F = colour(0x1b1206ff);
 const LINE: D2D1_COLOR_F = colour(0xffffff14);
 
 fn area(rect: Rect) -> D2D_RECT_F {
@@ -419,7 +425,7 @@ impl Painter {
             Kind::Video | Kind::Opening => {}
         }
 
-        self.title_bar(view, layout, opacity);
+        self.title_bar(view, layout, opacity, report);
 
         if opacity > 0.0 && video {
             let stage = layout.stage;
@@ -842,7 +848,7 @@ impl Painter {
         Ok(metrics.widthIncludingTrailingWhitespace.ceil())
     }
 
-    fn title_bar(&self, view: &View, layout: &Layout, opacity: f32) {
+    fn title_bar(&self, view: &View, layout: &Layout, opacity: f32, report: &mut Report) {
         if opacity <= 0.0 {
             return;
         }
@@ -866,7 +872,7 @@ impl Painter {
         let colour = if layout.solid_title { TITLE } else { WHITE };
         let text = Rect {
             left: 12.0,
-            right: layout.title.right - 3.0 * layout::CAPTION_WIDTH - 8.0,
+            right: layout.title_end - 8.0,
             ..layout.title
         };
         self.text(name, &self.formats.small, text, colour, Align::Left);
@@ -900,8 +906,44 @@ impl Painter {
             self.text(glyph, &self.formats.small_icon, rect, WHITE, Align::Middle);
         }
 
+        if let (Some(rect), Some((words, usable))) = (layout.part(Part::Update), &view.update) {
+            self.update_button(view, rect, words, *usable);
+            report.update.clone_from(words);
+        }
+
         // SAFETY: see `fill`.
         unsafe { self.brush.SetOpacity(1.0) };
+    }
+
+    fn update_button(&self, view: &View, rect: Rect, words: &str, usable: bool) {
+        let button = Rect {
+            left: rect.left + 4.0,
+            top: rect.top + 5.0,
+            right: rect.right - 4.0,
+            bottom: rect.bottom - 5.0,
+        };
+        let (back, ink) = match view.hover == Some(Part::Update) {
+            _ if !usable => (colour(0xe9a44c40), WHITE),
+            true => (ACCENT_HOVER, ACCENT_INK),
+            false => (ACCENT, ACCENT_INK),
+        };
+        self.round(button, 5.0, back);
+        self.text(words, &self.formats.heading, button, ink, Align::Middle);
+
+        if view.focus == Some(Part::Update) {
+            self.ring(button);
+        }
+    }
+
+    /// The focus ring of a button that has the accent colour itself.
+    fn ring(&self, button: Rect) {
+        let ring = Rect {
+            left: button.left - 3.0,
+            top: button.top - 3.0,
+            right: button.right + 3.0,
+            bottom: button.bottom + 3.0,
+        };
+        self.outline(ring, 7.0, TEXT, 2.0);
     }
 
     /// The back of a button, as the mouse and the keyboard leave it, and the focus ring.
@@ -1014,6 +1056,7 @@ impl Painter {
                 Part::Minimize
                 | Part::Maximize
                 | Part::Close
+                | Part::Update
                 | Part::Open
                 | Part::List
                 | Part::Choice(_)
@@ -1168,28 +1211,21 @@ impl Painter {
             return Ok(());
         };
         let back = if view.hover == Some(Part::Open) {
-            colour(0xf2b766ff)
+            ACCENT_HOVER
         } else {
             ACCENT
         };
         self.round(button, 5.0, back);
-        let ink = colour(0x1b1206ff);
         self.text(
             "Open file",
             &self.formats.button,
             button,
-            ink,
+            ACCENT_INK,
             Align::Middle,
         );
 
         if view.focus == Some(Part::Open) {
-            let ring = Rect {
-                left: button.left - 3.0,
-                top: button.top - 3.0,
-                right: button.right + 3.0,
-                bottom: button.bottom + 3.0,
-            };
-            self.outline(ring, 7.0, TEXT, 2.0);
+            self.ring(button);
         }
 
         let middle = (button.top + button.bottom) / 2.0;
@@ -1660,6 +1696,22 @@ mod tests {
 
         view.hover = None;
         assert_eq!(canvas.red(&view, &playback, pill), panel);
+    }
+
+    #[test]
+    fn the_words_of_the_update_button_fit_in_it() {
+        let painter = Painter::new(&Gpu::new(false).unwrap()).unwrap();
+
+        for words in [
+            "Update to 10.20.30",
+            "Updating 100 %",
+            "Restart to update",
+            "Try update again",
+            "Download 10.20.30",
+        ] {
+            let width = painter.width(words, &painter.formats.heading).unwrap();
+            assert!(width <= layout::UPDATE_WIDTH - 12.0, "{words}: {width}");
+        }
     }
 
     #[test]

@@ -65,6 +65,8 @@ pub struct Place {
 pub struct Memory {
     pub volume: f32,
     pub muted: bool,
+    /// Look for a new version of Feather once a day.
+    pub updates: bool,
     pub place: Option<Place>,
     /// The newest first.
     pub files: Vec<Entry>,
@@ -75,6 +77,7 @@ impl Default for Memory {
         Memory {
             volume: 1.0,
             muted: false,
+            updates: true,
             place: None,
             files: Vec::new(),
         }
@@ -84,6 +87,7 @@ impl Default for Memory {
 #[derive(Clone, Debug)]
 pub enum Change {
     Volume(f32, bool),
+    Updates(bool),
     Place(Place),
     /// The file is the newest now.
     File(Entry),
@@ -186,6 +190,7 @@ impl Memory {
                         memory.muted = *muted == "1";
                     }
                 }
+                ["updates", on] => memory.updates = *on != "0",
                 ["window", rest @ ..] => memory.place = place(rest),
                 ["file", rest @ ..] if memory.files.len() < FILES => {
                     memory.files.extend(entry(rest))
@@ -199,9 +204,10 @@ impl Memory {
 
     pub fn text(&self) -> String {
         let mut text = format!(
-            "{HEADER}\nvolume\t{}\t{}\n",
+            "{HEADER}\nvolume\t{}\t{}\nupdates\t{}\n",
             self.volume,
-            u8::from(self.muted)
+            u8::from(self.muted),
+            u8::from(self.updates),
         );
 
         if let Some(place) = self.place {
@@ -252,6 +258,7 @@ impl Memory {
                 self.volume = *volume;
                 self.muted = *muted;
             }
+            Change::Updates(on) => self.updates = *on,
             Change::Place(place) => self.place = Some(*place),
             Change::File(entry) => {
                 if field(&entry.path).is_some() {
@@ -456,6 +463,7 @@ mod tests {
         let mut memory = Memory {
             volume: 0.35,
             muted: true,
+            updates: false,
             place: Some(Place {
                 left: -1440,
                 top: 20,
@@ -515,6 +523,13 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_version_looks_for_updates() {
+        let memory = Memory::parse("feather 1\nvolume\t0.5\t0\n");
+
+        assert_eq!((memory.volume, memory.updates), (0.5, true));
     }
 
     #[test]

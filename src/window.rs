@@ -5,10 +5,12 @@ mod commands;
 mod mouse;
 mod query;
 mod ui;
+mod update;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -43,9 +45,13 @@ use crate::sys::{self, Event, SECOND};
 use crate::tracks;
 use crate::video::Gpu;
 use ui::{Drag, FirstClick, Grab, Ui};
+pub use update::Resume;
+use update::{Answers, State};
 
 /// The message that says that a folder was read.
 const FOLDER_READ: u32 = WM_APP + 2;
+/// The message that says that there is an answer about updates.
+const UPDATED: u32 = WM_APP + 3;
 const TEST_TIMER: usize = 1;
 /// Hides the controls of a video.
 const IDLE_TIMER: usize = 2;
@@ -56,6 +62,9 @@ const DRAG_TIMER: usize = 5;
 /// Notes where the playing file is, so that a crash or a power cut loses little.
 const KEEP_TIMER: usize = 6;
 const KEEP_PERIOD: u32 = 5000;
+/// Runs out once, when the start is over.
+const SETTLE_TIMER: usize = 7;
+const SETTLE: u32 = 5000;
 /// How much higher the list makes a music window, in DIP.
 const LIST_GROWTH: f32 = 220.0;
 /// Milliseconds that a notice about what was opened stays.
@@ -71,6 +80,8 @@ pub struct Options {
     pub speed: f64,
     /// Makes the picture decoder this much slower, for the self test.
     pub slow: Duration,
+    /// Where the program before an update was in the file.
+    pub resume: Option<Resume>,
 }
 
 /// How much taller a window of `height` DIP gets, or shorter when negative, as the wish for a list
@@ -103,6 +114,14 @@ struct App {
     /// memory nor a thread.
     memory: RefCell<Memory>,
     store: RefCell<Option<Store>>,
+    /// Where that is, unless nothing is remembered.
+    folder: Option<PathBuf>,
+    update: Cell<State>,
+    /// A check from the menu is under way.
+    checking: Cell<bool>,
+    answers: Answers,
+    /// What to go on with after an update, until the file is opened.
+    resume: Cell<Option<Resume>>,
     /// The user gave the window its size.
     sized: Cell<bool>,
     /// The style and place of the window before full screen.
@@ -308,6 +327,7 @@ impl App {
             full_screen: self.windowed.get().is_some(),
             tracks,
             recent,
+            update: self.update.get() != State::None,
         })
     }
 
@@ -375,6 +395,7 @@ impl App {
             volume: self.volume.get(),
             muted: self.muted.get(),
             speed: self.speed.get(),
+            update: self.update.get().button(),
         };
         drop(ui);
         drop(playlist);
@@ -613,6 +634,7 @@ impl App {
         };
         *self.playlist.borrow_mut() = Playlist::new(files);
         self.start(0);
+        self.go_on();
 
         if let Some(path) = only {
             self.reader.ask(Request::Siblings(path));
@@ -874,6 +896,7 @@ impl App {
             }
             LABEL_TIMER => self.ui.borrow_mut().label = None,
             DRAG_TIMER => self.drag_seek(),
+            SETTLE_TIMER => return self.settled(),
             _ => return,
         }
 
@@ -1009,6 +1032,7 @@ impl App {
             WM_TIMER => self.timer(wparam.0),
             STATE_CHANGED => self.state_changed(),
             FOLDER_READ => self.folder_read(),
+            UPDATED => self.updated(),
             DEVICE_LOST => self.recover(),
             WM_DESTROY => {
                 // Says so when the test is not over.
@@ -1115,7 +1139,7 @@ pub fn run(options: Options) -> Result<i32> {
             )
         })
         .flatten();
-    let (store, memory) = match folder.map(Store::open) {
+    let (store, memory) = match folder.clone().map(Store::open) {
         Some((store, memory)) => (Some(store), memory),
         None => (None, Memory::default()),
     };
@@ -1145,6 +1169,11 @@ pub fn run(options: Options) -> Result<i32> {
         slow: options.slow,
         memory: RefCell::new(memory),
         store: RefCell::new(store),
+        folder,
+        update: Cell::default(),
+        checking: Cell::new(false),
+        answers: channel(),
+        resume: Cell::new(options.resume),
         sized: Cell::new(sized),
         windowed: Cell::new(None),
         // A window that has the size that the user gave it keeps it.
@@ -1212,6 +1241,8 @@ pub fn run(options: Options) -> Result<i32> {
 
     if testing {
         app.set_timer(TEST_TIMER, TEST_PERIOD);
+    } else {
+        app.set_timer(SETTLE_TIMER, SETTLE);
     }
 
     if app.store.borrow().is_some() {

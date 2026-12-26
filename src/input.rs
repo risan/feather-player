@@ -162,13 +162,13 @@ pub fn next_focus(
         .into_iter()
         .filter(|part| layout.part(*part).is_some() && layout::usable(*part, situation))
         .collect();
-    // The recent files of the empty window follow its button.
+    // The recent files of the empty window follow its button, and the title bar comes last.
     there.extend(
         layout
             .parts
             .iter()
             .map(|(part, _)| *part)
-            .filter(|part| matches!(part, Part::Recent(_))),
+            .filter(|part| matches!(part, Part::Recent(_) | Part::Update)),
     );
     let count = there.len();
 
@@ -290,5 +290,17 @@ mod tests {
         };
         assert_eq!(next(failed, None, false), Some(Part::Mute));
         assert_eq!(next_focus(&Layout::default(), &song, None, false), None);
+
+        // An update comes after everything else.
+        let empty = crate::layout::layout(&Shape {
+            width: 576.0,
+            height: 220.0,
+            recent: 1,
+            update: true,
+            ..Shape::default()
+        });
+        let next = |focus| next_focus(&empty, &Situation::default(), Some(focus), false);
+        assert_eq!(next(Part::Recent(0)), Some(Part::Update));
+        assert_eq!(next(Part::Update), Some(Part::Open));
     }
 }

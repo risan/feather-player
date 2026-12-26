@@ -5,6 +5,9 @@ use crate::playlist;
 
 pub const TITLE_HEIGHT: f32 = 32.0;
 pub const CAPTION_WIDTH: f32 = 44.0;
+/// The update button in the title bar, with the space around it. It is as wide for every text, so that
+/// it does not move while it is used.
+pub const UPDATE_WIDTH: f32 = 124.0;
 pub const MINIMUM: (f32, f32) = (360.0, 200.0);
 /// The size of a fresh window, which also fits music.
 pub const SMALL: (f32, f32) = (576.0, 220.0);
@@ -97,6 +100,8 @@ pub enum Part {
     List,
     /// The button of the menu of sound and subtitles.
     Tracks,
+    /// The button in the title bar that gets and starts a new version.
+    Update,
     /// A speed in the speed menu, or a row of the tracks menu.
     Choice(usize),
     /// A recent file of the empty window.
@@ -157,11 +162,15 @@ pub struct Shape {
     pub tracks: bool,
     /// The recent files that the empty window has to show.
     pub recent: usize,
+    /// There is a new version.
+    pub update: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Layout {
     pub title: Rect,
+    /// Where the room for the name in the title bar ends.
+    pub title_end: f32,
     /// The title bar has its own place, and does not lie over the picture.
     pub solid_title: bool,
     /// Where the picture or the cover go, and the controls at its bottom.
@@ -462,6 +471,14 @@ pub fn layout(shape: &Shape) -> Layout {
         layout
             .parts
             .push((part, Rect::new(left, 0.0, CAPTION_WIDTH, TITLE_HEIGHT)));
+    }
+
+    layout.title_end = width - 3.0 * CAPTION_WIDTH;
+
+    if shape.update {
+        layout.title_end -= UPDATE_WIDTH;
+        let button = Rect::new(layout.title_end, 0.0, UPDATE_WIDTH, TITLE_HEIGHT);
+        layout.parts.push((Part::Update, button));
     }
 
     layout
@@ -796,6 +813,42 @@ mod tests {
                         "{part:?} {rect:?}"
                     ),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_update_button_leaves_room_for_the_name_and_the_caption_buttons() {
+        for (width, height) in [MINIMUM, SMALL, (1920.0, 1080.0)] {
+            for kind in [Kind::Empty, Kind::Opening, Kind::Video, Kind::Music] {
+                let shape = Shape {
+                    width,
+                    height,
+                    kind,
+                    duration: Some(60.0),
+                    list: true,
+                    update: true,
+                    ..Shape::default()
+                };
+                let window = layout(&shape);
+                let button = window.part(Part::Update).unwrap();
+
+                for (part, rect) in &window.parts {
+                    assert!(*part == Part::Update || apart(button, *rect), "{part:?}");
+                }
+
+                assert!(button.width() >= 34.0 && button.height() >= 32.0);
+                assert_eq!(window.title_end, button.left);
+                // At the smallest size too, the start of the name can be read.
+                assert!(window.title_end >= 100.0, "{}", window.title_end);
+
+                let without = layout(&Shape {
+                    update: false,
+                    ..shape
+                });
+                assert_eq!(without.part(Part::Update), None);
+                let minimize = without.part(Part::Minimize).unwrap();
+                assert_eq!(without.title_end, minimize.left);
             }
         }
     }
