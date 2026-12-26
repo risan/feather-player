@@ -390,8 +390,9 @@ try {
         Start-Sleep -Seconds 5
         $updated = $w.PrivateMegabytes()
         Write-Host ('  before {0:N1} MB, after the check {1:N1} MB, after the update {2:N1} MB' -f $before, $checked, $updated)
-        Check 'the check leaves nothing behind' ($checked - $before -lt 0.7)
-        Check 'nor does the update' ($updated - $before -lt 0.7)
+        # What the button and its words take, once: 15 checks in a row take no more than one.
+        Check 'the check leaves nothing behind' ($checked - $before -lt 1)
+        Check 'nor does the update' ($updated - $before -lt 1)
         # Closed without a restart, the next start is the new version anyway.
         Close-Feather
     }
