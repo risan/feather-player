@@ -9,7 +9,7 @@
   keeps music off the graphics driver. One external review covered both: 19 of its 23 findings are
   fixed and 4 rejected. Slice 4 is not started.
 
-- Slice 3 of `../release/brief.md` (`feat/update`) is built: updates. Not reviewed by another model yet.
+- Slice 3 of `../release/brief.md` (`feat/update`) is built: updates. The findings of its external review are fixed or rejected.
 
 ## Build and check (Windows toolchain, from PowerShell)
 - A fresh clone: `scripts\build-ffmpeg.ps1` (about 7 minutes with 6 compilers), then `cargo build --release`.
@@ -27,8 +27,8 @@
 - `scripts\update.ps1` drives an update from one build to the next in about 4 minutes, with its own server
   and key. Its two builds have the cargo feature `test-update`, which takes the address, the key and the
   version from `FEATHER_TEST_*` at build time. Both drive scripts share `scripts\window.ps1`.
-- No test or script may reach GitHub. With `FEATHER_DATA` set there is no daily check, but `Check for
-  updates` in the menu does ask GitHub, so never choose it in a script that drives a normal build.
+- No test or script may reach GitHub. With `FEATHER_DATA` set, or in a self test, a normal build refuses to
+  ask, also from the menu (`may_ask` in `src/update.rs`).
 - `scripts\sign.ps1 -Key <file>` signs `target\release\feather-player.exe` for a release. It refuses a
   build with another key or version than the source, or one that needs the Visual C++ runtime.
 - Feather remembers in `%LOCALAPPDATA%\Feather Player\memory.txt`. `FEATHER_DATA` (a full path) names another folder;
@@ -81,6 +81,10 @@
   after an update. So the process that a window starts for updates can be newer than the window. Its
   arguments and lines (`Answer` in `src/update.rs`), and those of `--resume` (`src/window/update.rs`), are
   shared by two versions: do not change what they mean.
+- Windows replaces a running program in one step (`fs::rename`) only if it has a second name, so an update
+  first makes a hard link. exFAT has none: there it takes two renames, and a power cut between them leaves
+  only `<name>.feather-update-1.2.3.old.exe`. Files with `.feather-update` in their name are deleted.
+- `WaitForInputIdle` also returns success for a program that is just ending, so `is_up` looks once more.
 - Installed copies trust only `PUBLIC_KEY` in `src/update.rs`. Changing it, the names of the release files,
   the tag `v1.2.3` or the signed comment `feather-player 1.2.3` cuts them off from updates.
 

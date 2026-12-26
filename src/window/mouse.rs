@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::ui::action_of;
+use super::update::State;
 use super::{App, DRAG_TIMER, Drag, FirstClick, Grab, IDLE_TIMER, LABEL_TIMER, TOOLTIP_TIMER};
 use crate::input::{Command, VOLUME_STEP};
 use crate::layout::{self, Kind, Layout, MenuKind, Part, SPEEDS};
@@ -279,6 +280,12 @@ impl App {
             ui.focus = None;
             ui.tooltip = None;
             ui.menu_held = held;
+            // Nobody can mean a button that is not to be seen.
+            ui.update_held = if ui.shown {
+                self.update.get()
+            } else {
+                State::None
+            };
 
             if !double {
                 ui.clicked = None;
@@ -420,6 +427,9 @@ impl App {
                         if let Some(row) = row {
                             self.start(row);
                         }
+                    } else if part == Part::Update {
+                        let seen = self.ui.borrow().update_held;
+                        self.press_update(seen);
                     } else {
                         self.activate(part);
                     }

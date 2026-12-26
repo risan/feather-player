@@ -8,7 +8,7 @@
 //! program again as `feather-player --update check` or `--update install`, which works without a
 //! window, says what happens in lines of text, and ends.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, Write};
@@ -20,7 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use minisign_verify::{PublicKey, Signature};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_WRITE};
-use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+};
 
 use crate::http;
 
@@ -49,6 +51,9 @@ const DAY: u64 = 24 * 60 * 60;
 const CHECK_LIMIT: Duration = Duration::from_secs(60);
 const INSTALL_LIMIT: Duration = Duration::from_secs(30 * 60);
 const OFFLINE: &str = "Could not reach GitHub";
+const UNREADABLE: &str = "Could not read the latest release";
+const NOT_REPLACED: &str = "The program file could not be replaced";
+const IN_A_TEST: &str = "Updates are off in a test";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version([u32; 3]);
@@ -155,15 +160,17 @@ impl Source {
         }
     }
 
-    /// The latest release, if it is newer than `current` and has a signature that can be read.
+    /// The latest release, if it is newer than `current`.
     fn newer(&self, current: Version) -> Result<Option<Release>, String> {
         let url = format!("{}/latest/download/{PROGRAM}.minisig", self.releases);
 
-        match http::get(&url, MAX_SIGNATURE, |_| {}) {
-            Ok(bytes) => Ok(Release::read(&bytes).filter(|release| release.version > current)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(OFFLINE.into()),
-        }
+        let bytes = http::get(&url, MAX_SIGNATURE, |_| {}).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => UNREADABLE,
+            _ => OFFLINE,
+        })?;
+        let release = Release::read(&bytes).ok_or(UNREADABLE)?;
+
+        Ok(Some(release).filter(|release| release.version > current))
     }
 
     /// The program of this release, once its signature has been checked.
@@ -210,9 +217,9 @@ impl Source {
         // From here on the process must not be ended halfway.
         let _whole = INSTALLING.lock().unwrap_or_else(PoisonError::into_inner);
 
-        match replace(exe, &program, current, release.version) {
+        match replace(exe, &program, current, release.version, act) {
             Ok(()) => Answer::Installed(release.version),
-            Err(_) => Answer::Failed("The program file could not be replaced".into()),
+            Err(why) => Answer::Failed(why),
         }
     }
 }
@@ -220,9 +227,16 @@ impl Source {
 /// Held while files are replaced.
 static INSTALLING: Mutex<()> = Mutex::new(());
 
-/// A file beside `exe`, such as `feather-player-1.2.3.old.exe`.
+/// What the names of all files have in common that an update makes beside the program. Files with
+/// such a name are deleted, so it must be one that nobody gives to a file of their own.
+const MARK: &str = ".feather-update";
+const REPLACED: &str = ".old.exe";
+const STAGED: &str = ".new.exe";
+
+/// A file beside `exe`, such as `feather-player.feather-update-1.2.3.old.exe`.
 fn beside(exe: &Path, ending: &str) -> PathBuf {
     let mut name = OsString::from(exe.file_stem().unwrap_or_default());
+    name.push(MARK);
     name.push(ending);
 
     exe.with_file_name(name)
@@ -238,35 +252,93 @@ fn lock(exe: &Path) -> io::Result<File> {
         .access_mode(GENERIC_WRITE.0 | DELETE.0)
         .share_mode(0)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-        .open(beside(exe, "-update.lock"))
+        .open(beside(exe, ".lock"))
 }
 
-/// Puts the new program in the place of the running one, which Windows lets nobody write to, but
-/// which can be renamed.
-fn replace(exe: &Path, program: &[u8], current: Version, new: Version) -> io::Result<()> {
-    let staged = beside(exe, &format!("-{new}.new.exe"));
-    let old = beside(exe, &format!("-{current}.old.exe"));
-
-    write(&staged, program)
-        .and_then(|()| swap(exe, &staged, &old))
-        .inspect_err(|_| {
-            fs::remove_file(&staged).ok();
-        })
+/// What `replace` does with two names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// Gives a file a second name.
+    Link,
+    /// Takes the place of a file that has the other name.
+    Rename,
 }
 
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-
-    file.sync_all()
+fn act(step: Step, from: &Path, to: &Path) -> io::Result<()> {
+    match step {
+        Step::Link => fs::hard_link(from, to),
+        Step::Rename => fs::rename(from, to),
+    }
 }
 
-fn swap(exe: &Path, staged: &Path, old: &Path) -> io::Result<()> {
-    fs::rename(exe, old)?;
+/// Puts the new program in the place of the old one, which runs and is kept under another name.
+fn replace(
+    exe: &Path,
+    program: &[u8],
+    current: Version,
+    new: Version,
+    act: impl FnMut(Step, &Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let staged = beside(exe, &format!("-{new}{STAGED}"));
+    let old = beside(exe, &format!("-{current}{REPLACED}"));
 
-    fs::rename(staged, exe).inspect_err(|_| {
-        fs::rename(old, exe).ok();
-    })
+    // Left by an update that was interrupted.
+    for left in [&staged, &old] {
+        fs::remove_file(left).ok();
+    }
+
+    // Nobody else can write to it until it is in place.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .open(&staged)
+        .map_err(|_| NOT_REPLACED)?;
+    let done = file
+        .write_all(program)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| NOT_REPLACED.into())
+        .and_then(|()| swap(exe, &staged, &old, act));
+    drop(file);
+
+    // Without a program, the user may need both.
+    if done.is_err() && exe.exists() {
+        fs::remove_file(&staged).ok();
+    }
+
+    done
+}
+
+fn swap(
+    exe: &Path,
+    staged: &Path,
+    old: &Path,
+    mut act: impl FnMut(Step, &Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    // One step, so that a power cut never leaves the folder without the program. Windows lets
+    // nobody replace a program that runs, unless it has a second name.
+    if act(Step::Link, exe, old).is_ok() {
+        if act(Step::Rename, staged, exe).is_ok() {
+            return Ok(());
+        }
+
+        fs::remove_file(old).ok();
+    }
+
+    // A disk without second names, such as one with exFAT.
+    act(Step::Rename, exe, old).map_err(|_| NOT_REPLACED)?;
+
+    if act(Step::Rename, staged, exe).is_ok() {
+        return Ok(());
+    }
+
+    act(Step::Rename, old, exe).map_err(|_| {
+        let name = old.file_name().unwrap_or_default().to_string_lossy();
+
+        format!("The update failed. Feather Player is now in the file {name}")
+    })?;
+
+    Err(NOT_REPLACED.into())
 }
 
 /// Does the work of `feather-player --update <work>`, and returns the exit code.
@@ -291,12 +363,18 @@ pub fn serve(work: &str) -> i32 {
         leave();
     });
 
-    let source = Source::new(origin::RELEASES, origin::PUBLIC_KEY);
-    let current = Version::current();
     // Nobody may be there to hear it.
     let say = |answer: Answer| {
         writeln!(io::stdout(), "{answer}").ok();
     };
+
+    if !may_ask() {
+        say(Answer::Failed(IN_A_TEST.into()));
+        return 1;
+    }
+
+    let source = Source::new(origin::RELEASES, origin::PUBLIC_KEY);
+    let current = Version::current();
     let answer = match (work, std::env::current_exe()) {
         ("install", Ok(exe)) => source.install(&exe, current, say),
         ("install", Err(_)) => Answer::NoAccess,
@@ -307,6 +385,20 @@ pub fn serve(work: &str) -> i32 {
     0
 }
 
+/// Whether GitHub may be asked at all: never by a script or a test.
+fn may_ask() -> bool {
+    let data = std::env::var_os("FEATHER_DATA");
+    let first = std::env::args_os().nth(1);
+
+    // A test build has a server of its own.
+    cfg!(feature = "test-update") || !in_a_test(data.as_deref(), first.as_deref())
+}
+
+/// Every script gives Feather a folder of its own with FEATHER_DATA.
+fn in_a_test(data: Option<&OsStr>, first_argument: Option<&OsStr>) -> bool {
+    data.is_some() || first_argument.is_some_and(|argument| argument == "--self-test")
+}
+
 // ----- In the player -----
 
 /// The page with the latest release, for a user whose program cannot be replaced.
@@ -314,15 +406,14 @@ pub fn page() -> String {
     format!("{}/latest", origin::RELEASES)
 }
 
-/// Whether Feather may look for updates by itself: never when a script or a test has given it a
-/// folder of its own.
-fn automatic() -> bool {
-    cfg!(feature = "test-update") || std::env::var_os("FEATHER_DATA").is_none()
-}
-
 /// Starts the process, and hands on what it says until it ends. The last answer is never a
 /// percentage.
 fn ask(work: &str, mut tell: impl FnMut(Answer)) {
+    if !may_ask() {
+        tell(Answer::Failed(IN_A_TEST.into()));
+        return;
+    }
+
     let mut last = None;
 
     let mut listen = || -> io::Result<()> {
@@ -430,10 +521,6 @@ fn note(folder: &Path, now: u64, answer: &Answer) {
 
 /// Looks for a newer version when the last look was a day ago, over all windows.
 pub fn check_daily(folder: &Path, mut tell: impl FnMut(Answer)) {
-    if !automatic() {
-        return;
-    }
-
     let Some((due, known)) = take_turn(folder, now()) else {
         return;
     };
@@ -472,21 +559,21 @@ pub fn remove_old() {
 }
 
 fn remove_old_of(exe: &Path, current: Version) {
-    let lower = |name: &Path| name.to_string_lossy().to_lowercase();
-    let prefix = lower(Path::new(exe.file_stem().unwrap_or_default())) + "-";
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let prefix = lower(&beside(exe, "-"));
     let Some(Ok(entries)) = exe.parent().map(fs::read_dir) else {
         return;
     };
 
     for entry in entries.flatten() {
-        let name = lower(Path::new(&entry.file_name()));
+        let name = lower(&entry.path());
         let Some(rest) = name.strip_prefix(&prefix) else {
             continue;
         };
         let version = |ending| rest.strip_suffix(ending).and_then(Version::parse);
-        let replaced = version(".old.exe").is_some_and(|version| version < current);
+        let replaced = version(REPLACED).is_some_and(|version| version < current);
         // Left by a PC that lost its power. A newer one may be on its way in just now.
-        let staged = version(".new.exe").is_some_and(|version| version <= current);
+        let staged = version(STAGED).is_some_and(|version| version <= current);
 
         if replaced || staged {
             fs::remove_file(entry.path()).ok();
@@ -521,6 +608,7 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
 ";
     const V1: Version = Version([1, 0, 0]);
     const V99: Version = Version([99, 0, 0]);
+    const OLD_NAME: &str = "My pl\u{e4}yer.feather-update-1.0.0.old.exe";
     const UNSIGNED: &str = "The download was not signed by Feather Player";
     const CUT_OFF: &str = "The update could not be downloaded";
 
@@ -690,7 +778,7 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
         assert_eq!(answer, Answer::Installed(V99));
         assert_eq!(said.last(), Some(&Answer::Percent(100)));
         assert_eq!(fs::read(&folder.exe).unwrap(), b"new program");
-        let old = folder.path.join("My pl\u{e4}yer-1.0.0.old.exe");
+        let old = folder.path.join(OLD_NAME);
         assert_eq!(fs::read(&old).unwrap(), b"old");
         assert_eq!(folder.names().len(), 2);
 
@@ -723,26 +811,30 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
 
     #[test]
     fn nothing_is_loaded_that_is_not_newer() {
-        // The same version, an older one, no signature, and no release at all.
-        for (signature, current) in [
-            (NEW, V99),
-            (OLDER, V99),
-            ("not a signature", V1),
-            (&NEW.replace("99.0.0", "99.0.0/../x"), V1),
+        // A signature file that says nothing does not mean that this version is the latest.
+        for (signature, current, expected) in [
+            (NEW, V99, Answer::Current(V99)),
+            (OLDER, V99, Answer::Current(V99)),
+            ("not a signature", V1, failed(UNREADABLE)),
+            (
+                &NEW.replace("99.0.0", "99.0.0/../x"),
+                V1,
+                failed(UNREADABLE),
+            ),
         ] {
             let server = Server::new(signature, "new program");
             let folder = Folder::new("not newer");
 
-            assert_eq!(server.source.check(current), Answer::Current(current));
+            assert_eq!(server.source.check(current), expected);
             let answer = server.source.install(&folder.exe, current, |_| {});
-            assert_eq!(answer, Answer::Current(current));
+            assert_eq!(answer, expected);
             // The signature twice, and never the program.
             assert_eq!(server.count(), 2);
             folder.assert_untouched();
         }
 
         let empty = Server::raw(Vec::new());
-        assert_eq!(empty.source.check(V1), Answer::Current(V1));
+        assert_eq!(empty.source.check(V1), failed(UNREADABLE));
     }
 
     #[test]
@@ -806,35 +898,135 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
     }
 
     #[test]
-    fn a_swap_that_fails_leaves_the_program_as_it_was() {
-        let folder = Folder::new("rollback");
-        let old = beside(&folder.exe, "-1.0.0.old.exe");
+    fn a_program_that_runs_is_replaced_in_one_step() {
+        let folder = Folder::new("running");
+        let system = std::env::var("SystemRoot").unwrap();
+        fs::copy(format!("{system}\\System32\\ping.exe"), &folder.exe).unwrap();
+        let mut running = Command::new(&folder.exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut steps = Vec::new();
 
-        // The second rename finds nothing to put in place.
-        assert!(swap(&folder.exe, &folder.path.join("gone.exe"), &old).is_err());
-        folder.assert_untouched();
+        let done = replace(&folder.exe, b"new", V1, V99, |step, from, to| {
+            let result = act(step, from, to);
+            steps.push(step);
+            assert!(folder.exe.exists(), "missing after {steps:?}");
 
-        // The first one finds a folder in its way.
-        fs::create_dir(&old).unwrap();
-        assert!(replace(&folder.exe, b"new", V1, V99).is_err());
-        fs::remove_dir(&old).unwrap();
-        folder.assert_untouched();
+            result
+        });
+        let still_runs = running.try_wait().unwrap().is_none();
+        running.kill().unwrap();
+        running.wait().unwrap();
+
+        assert_eq!(done, Ok(()));
+        assert!(still_runs);
+        assert_eq!(steps, [Step::Link, Step::Rename]);
+        assert_eq!(fs::read(&folder.exe).unwrap(), b"new");
+    }
+
+    #[test]
+    fn whichever_step_fails_a_program_is_left() {
+        let lost = format!("The update failed. Feather Player is now in the file {OLD_NAME}");
+
+        // The numbers of the steps that fail, and what comes of it.
+        for (failing, expected) in [
+            // No second names, as on exFAT, or none that helps.
+            (&[0][..], Ok(())),
+            (&[1], Ok(())),
+            (&[0, 1], Err(NOT_REPLACED)),
+            (&[1, 2], Err(NOT_REPLACED)),
+            (&[0, 2], Err(NOT_REPLACED)),
+            (&[1, 3], Err(NOT_REPLACED)),
+            // Not even the old program can go back.
+            (&[0, 2, 3], Err(lost.as_str())),
+        ] {
+            let folder = Folder::new("steps");
+            let mut count = 0;
+            let done = replace(&folder.exe, b"new", V1, V99, |step, from, to| {
+                count += 1;
+
+                if failing.contains(&(count - 1)) {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+
+                act(step, from, to)
+            });
+
+            assert_eq!(done, expected.map_err(String::from), "{failing:?}");
+            let old = folder.path.join(OLD_NAME);
+
+            if done.is_ok() {
+                assert_eq!(fs::read(&folder.exe).unwrap(), b"new", "{failing:?}");
+                assert_eq!(fs::read(old).unwrap(), b"old", "{failing:?}");
+            } else if expected == Err(NOT_REPLACED) {
+                folder.assert_untouched();
+            } else {
+                let staged = beside(&folder.exe, "-99.0.0.new.exe");
+                assert_eq!(fs::read(old).unwrap(), b"old");
+                assert_eq!(fs::read(staged).unwrap(), b"new");
+            }
+        }
+    }
+
+    #[test]
+    fn what_an_interrupted_update_left_is_not_in_the_way() {
+        let folder = Folder::new("left");
+        let staged = beside(&folder.exe, "-99.0.0.new.exe");
+        fs::write(&staged, "half of the new prog").unwrap();
+        // The power went after the first of the two steps.
+        fs::hard_link(&folder.exe, folder.path.join(OLD_NAME)).unwrap();
+
+        assert_eq!(replace(&folder.exe, b"new", V1, V99, act), Ok(()));
+        assert_eq!(fs::read(&folder.exe).unwrap(), b"new");
+        assert_eq!(fs::read(folder.path.join(OLD_NAME)).unwrap(), b"old");
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn nobody_can_change_the_new_program_before_it_is_in_place() {
+        let folder = Folder::new("staged");
+
+        let done = replace(&folder.exe, b"new", V1, V99, |step, from, to| {
+            if step == Step::Rename {
+                assert!(OpenOptions::new().write(true).open(from).is_err());
+                assert_eq!(fs::read(from).unwrap(), b"new");
+            }
+
+            act(step, from, to)
+        });
+        assert_eq!(done, Ok(()));
+
+        // What the update did not make stays, also when it is in the way.
+        let staged = beside(&folder.exe, "-99.0.0.new.exe");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("notes.txt"), "").unwrap();
+        let done = replace(&folder.exe, b"newer", V1, V99, act);
+        assert_eq!(done, Err(NOT_REPLACED.into()));
+        assert_eq!(fs::read(&folder.exe).unwrap(), b"new");
+        assert!(staged.join("notes.txt").exists());
     }
 
     #[test]
     fn only_what_earlier_updates_left_is_deleted() {
         let folder = Folder::new("clean");
         let left = [
-            "My pl\u{e4}yer-0.9.0.old.exe",
-            "MY PL\u{c4}YER-0.10.0.OLD.EXE",
-            "My pl\u{e4}yer-1.0.0.new.exe",
+            "My pl\u{e4}yer.feather-update-0.9.0.old.exe",
+            "MY PL\u{c4}YER.FEATHER-UPDATE-0.10.0.OLD.EXE",
+            "My pl\u{e4}yer.feather-update-1.0.0.new.exe",
         ];
         let kept = [
-            "My pl\u{e4}yer-1.0.0.old.exe",
-            "My pl\u{e4}yer-2.0.0.new.exe",
-            "My pl\u{e4}yer-notes.old.exe",
-            "My pl\u{e4}yer-0.9.0.old.exe.txt",
-            "Other-0.9.0.old.exe",
+            // Copies that the user keeps.
+            "My pl\u{e4}yer-0.9.0.old.exe",
+            "My pl\u{e4}yer-0.9.0.exe",
+            "My pl\u{e4}yer.old.exe",
+            // Another window may be making these.
+            OLD_NAME,
+            "My pl\u{e4}yer.feather-update-2.0.0.new.exe",
+            "My pl\u{e4}yer.feather-update-notes.old.exe",
+            "My pl\u{e4}yer.feather-update-0.9.0.old.exe.txt",
+            "Other.feather-update-0.9.0.old.exe",
         ];
 
         for name in left.iter().chain(&kept) {
@@ -855,6 +1047,18 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
     }
 
     #[test]
+    fn a_script_and_a_self_test_never_ask_github() {
+        let name = OsStr::new;
+
+        assert!(!in_a_test(None, None));
+        assert!(!in_a_test(None, Some(name("film.mkv"))));
+        assert!(in_a_test(Some(name(r"C:\data")), None));
+        // Also one that is set wrong.
+        assert!(in_a_test(Some(name("")), None));
+        assert!(in_a_test(None, Some(name("--self-test"))));
+    }
+
+    #[test]
     fn one_window_a_day_asks_and_a_clock_set_back_does_not_stop_it() {
         let folder = Folder::new("daily");
         let turn = |now| take_turn(&folder.path, now).unwrap();
@@ -871,6 +1075,8 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
         note(&folder.path, start + DAY, &Answer::Found(V99));
         assert_eq!(turn(start + DAY + 1), (false, Some(V99)));
         assert_eq!(turn(start + 2 * DAY), (true, Some(V99)));
+        assert_eq!(turn(start + 2 * DAY), (false, Some(V99)));
+        note(&folder.path, start + 2 * DAY, &failed(UNREADABLE));
         assert_eq!(turn(start + 2 * DAY), (false, Some(V99)));
         note(&folder.path, start + 2 * DAY, &Answer::Current(V1));
         assert_eq!(turn(start + 2 * DAY), (false, Some(V1)));

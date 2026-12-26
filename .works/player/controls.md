@@ -89,14 +89,17 @@ the bars. Without focus the arrows mean seek and volume.
   last.
 - A restart opens the same file at the same place, also a short one, playing or paused as before, with
   the same speed. Full screen, the open list and the files that were dropped together are not kept.
-  Without a restart, the next start is the new version.
+  Without a restart, the next start is the new version. The old window closes only once the new one is up,
+  and otherwise goes on and says `The new version could not be started`.
+- A click does what the button or the menu showed when the mouse went down or the menu opened. If that has
+  changed since, it does nothing.
 - A failure is said in the top left while the controls show, and the button says `Try update again`. In a
   folder that cannot be written it says `Download 0.2.0` and opens the download page in the browser.
 - The right click menu ends with what the button does, `Check for updates`, and `Check for updates daily`
   with a check mark, which is remembered. A check from the menu answers in the top left: `Feather Player
-  0.1.0 is up to date` or `Could not reach GitHub`.
+  0.1.0 is up to date`, `Could not reach GitHub` or `Could not read the latest release`.
 - The daily check comes 5 s after the start, at most once a day over all windows, also after one that
-  failed.
+  failed. A window that stays open looks every hour whether a day has passed.
 
 ## Limits
 - AC3 and AC4 stay true with all of this: 20 MB empty and with music, also with a cover, 200 ms to start.

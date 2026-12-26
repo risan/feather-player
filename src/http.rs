@@ -6,8 +6,12 @@ use std::io::{Error, ErrorKind, Result};
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-/// Tells the server which version asks. `scripts/sign.ps1` looks for this text in the program.
+/// Tells the server which version asks. `scripts/sign.ps1` signs only a program with this text in it,
+/// so a test build must have another one.
+#[cfg(not(feature = "test-update"))]
 const AGENT: &str = concat!("feather-player/", env!("CARGO_PKG_VERSION"));
+#[cfg(feature = "test-update")]
+const AGENT: &str = "feather-player test build";
 /// Milliseconds that each step may take: finding the server, connecting, sending, and every wait for
 /// data.
 const TIMEOUT: i32 = 15_000;

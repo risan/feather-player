@@ -1,16 +1,25 @@
 //! The update button and the menu items about updates. The work is done by `crate::update`, which a
 //! thread waits for.
 
-use std::process::Command;
+use std::os::windows::io::AsRawHandle;
+use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, Sender};
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, LPARAM, WAIT_FAILED, WAIT_TIMEOUT, WPARAM};
+use windows::Win32::System::Threading::{WaitForInputIdle, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use super::{App, HWND, UPDATED};
-use crate::memory::{Change, Store};
+use super::{App, HWND, SETTLE_TIMER, UPDATED};
+use crate::memory::{self, Change, Store};
 use crate::shell;
 use crate::update::{self, Answer, Version};
+
+/// How often a window that stays open looks whether the daily check is due, in milliseconds.
+const LOOK_AGAIN: u32 = 60 * 60 * 1000;
+/// How long the new program may take to show its window, in milliseconds.
+const START_LIMIT: u32 = 5000;
+/// How long it must then stay, in milliseconds.
+const STAY: u32 = 200;
 
 /// What the window knows about a new version, which is what its button shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -21,7 +30,7 @@ pub enum State {
     /// The version, and how much of it is there in percent.
     Updating(Version, u8),
     /// The new program is in place and runs from the next start.
-    Ready,
+    Ready(Version),
     Failed(Version),
     /// The user has to get this version by hand: the program's folder cannot be written.
     NoAccess(Version),
@@ -46,10 +55,20 @@ impl State {
             State::None => return None,
             State::Available(version) => (format!("Update to {version}"), true),
             State::Updating(_, percent) => (format!("Updating {percent} %"), false),
-            State::Ready => ("Restart to update".into(), true),
+            State::Ready(_) => ("Restart to update".into(), true),
             State::Failed(_) => ("Try update again".into(), true),
             State::NoAccess(version) => (format!("Download {version}"), true),
         })
+    }
+
+    /// The version that an install has dealt with.
+    fn dealt_with(self) -> Option<Version> {
+        match self {
+            State::Ready(version) | State::Failed(version) | State::NoAccess(version) => {
+                Some(version)
+            }
+            State::None | State::Available(_) | State::Updating(..) => None,
+        }
     }
 
     /// The state after an answer, and what to tell the user. `own` is the version of this window.
@@ -59,24 +78,37 @@ impl State {
                 (Task::Install, Answer::Percent(percent)) => {
                     (State::Updating(version, percent), None)
                 }
-                (Task::Install, Answer::Installed(_)) => (State::Ready, None),
+                (Task::Install, Answer::Installed(version)) => (State::Ready(version), None),
                 (Task::Install, Answer::NoAccess) => (
                     State::NoAccess(version),
                     Some("Feather Player cannot write to its folder".into()),
                 ),
                 (Task::Install, Answer::Failed(why)) => (State::Failed(version), Some(why)),
-                (Task::Install, Answer::Current(on_disk)) if on_disk > own => (State::Ready, None),
+                (Task::Install, Answer::Current(on_disk)) if on_disk > own => {
+                    (State::Ready(on_disk), None)
+                }
                 (Task::Install, Answer::Current(_)) => (State::None, Some(up_to_date(own))),
                 // A check that ends while the update is under way.
                 _ => (self, None),
             };
         }
 
+        // A check that began before the install can answer after it, and then knows less.
+        let dealt_with = self.dealt_with();
+
         match answer {
-            Answer::Found(version) => (State::Available(version), None),
+            Answer::Found(version) if dealt_with.is_none_or(|known| version > known) => {
+                (State::Available(version), None)
+            }
             // Another window has updated the program.
-            Answer::Current(on_disk) if on_disk > own => (State::Ready, None),
-            Answer::Current(_) => (State::None, (task == Task::Asked).then(|| up_to_date(own))),
+            Answer::Current(on_disk)
+                if on_disk > own && dealt_with.is_none_or(|known| on_disk >= known) =>
+            {
+                (State::Ready(on_disk), None)
+            }
+            Answer::Current(_) if dealt_with.is_none() => {
+                (State::None, (task == Task::Asked).then(|| up_to_date(own)))
+            }
             Answer::Failed(why) => (self, (task == Task::Asked).then_some(why)),
             _ => (self, None),
         }
@@ -131,6 +163,19 @@ impl Resume {
     }
 }
 
+/// Waits until the program waits for its user. One that ends before that did not start.
+fn is_up(program: Child) -> bool {
+    let handle = HANDLE(program.as_raw_handle());
+
+    // A program that is about to end counts as waiting too, so it must also go on for a moment. One
+    // that is only slow is there.
+    // SAFETY: the handle is open as long as `program` is there.
+    unsafe {
+        WaitForInputIdle(handle, START_LIMIT) != WAIT_FAILED.0
+            && WaitForSingleObject(handle, STAY) == WAIT_TIMEOUT
+    }
+}
+
 impl App {
     /// Does `work` on a thread. It hands its answers to the window.
     fn wait_for(&self, task: Task, work: impl FnOnce(&mut dyn FnMut(Answer)) + Send + 'static) {
@@ -148,16 +193,20 @@ impl App {
         });
     }
 
-    /// Cleans up after the last update, and looks for the next one if it is time. Called once, when
-    /// the window has been up for a while, which also proves that the program before this one is
-    /// not needed any more.
+    /// Cleans up after the last update, and looks for the next one if it is time. Called when the
+    /// window has been up for a while, which also proves that the program before this one is not
+    /// needed any more, and then again and again.
     pub(super) fn settled(&self) {
-        let folder = self.folder.clone().filter(|_| self.memory.borrow().updates);
+        self.set_timer(SETTLE_TIMER, LOOK_AGAIN);
+        let folder = self.folder.clone();
 
         self.wait_for(Task::Daily, |tell| {
             update::remove_old();
 
-            if let Some(folder) = folder {
+            // Another window may have turned the daily check off.
+            if let Some(folder) = folder
+                && memory::read(&folder).is_ok_and(|memory| memory.updates)
+            {
                 update::check_daily(&folder, tell);
             }
         });
@@ -195,16 +244,20 @@ impl App {
         }
     }
 
-    /// Does what the button says.
-    pub(super) fn press_update(&self) {
-        match self.update.get() {
+    /// Does what the button said when the user chose it. An answer can have changed it since.
+    pub(super) fn press_update(&self, seen: State) {
+        if self.update.get() != seen {
+            return;
+        }
+
+        match seen {
             State::Available(version) | State::Failed(version) => {
                 self.update.set(State::Updating(version, 0));
                 // Why it failed before.
                 self.ui.borrow_mut().label = None;
                 self.wait_for(Task::Install, |tell| update::install(tell));
             }
-            State::Ready => self.restart(),
+            State::Ready(_) => self.restart(),
             State::NoAccess(_) => shell::open_page(update::page()),
             State::None | State::Updating(..) => {}
         }
@@ -259,12 +312,12 @@ impl App {
                 .spawn()
         });
 
-        if started.is_ok() {
+        if started.is_ok_and(is_up) {
             self.close();
             return;
         }
 
-        // Something took the program away. This one goes on.
+        // Something took the program away, or broke it. This one goes on.
         if let Some(folder) = self.folder.clone() {
             *self.store.borrow_mut() = Some(Store::open(folder).0);
         }
@@ -296,6 +349,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Stdio;
+
     use super::*;
 
     fn version(text: &str) -> Version {
@@ -384,16 +439,59 @@ mod tests {
     }
 
     #[test]
+    fn a_late_answer_only_counts_after_an_install_when_it_is_newer() {
+        let (own, new, newer) = (version("0.1.0"), version("0.2.0"), version("0.3.0"));
+
+        for (state, answer) in [
+            (State::Ready(new), Answer::Installed(new)),
+            (State::Failed(new), Answer::Failed("no".into())),
+            (State::NoAccess(new), Answer::NoAccess),
+        ] {
+            for task in [Task::Daily, Task::Asked] {
+                for late in [Answer::Found(new), Answer::Current(own)] {
+                    // The check answers before the install does, and after it.
+                    let updating = State::Updating(new, 7);
+                    let (before, _) = updating.after(task, late.clone(), own);
+                    assert_eq!(before.after(Task::Install, answer.clone(), own).0, state);
+                    assert_eq!(state.after(task, late, own), (state, None));
+                }
+
+                let found = state.after(task, Answer::Found(newer), own);
+                assert_eq!(found, (State::Available(newer), None));
+            }
+        }
+
+        // Two installs, and a check from between them.
+        let ready = State::Ready(newer);
+        assert_eq!(ready.after(Task::Daily, Answer::Current(new), own).0, ready);
+    }
+
+    #[test]
     fn a_program_that_another_window_has_updated_only_needs_a_restart() {
         let (own, new) = (version("0.1.0"), version("0.2.0"));
 
         for (state, task) in [
             (State::None, Task::Asked),
-            (State::Ready, Task::Asked),
+            (State::Ready(new), Task::Asked),
+            (State::Failed(new), Task::Daily),
             (State::Updating(new, 0), Task::Install),
         ] {
             let after = state.after(task, Answer::Current(new), own);
-            assert_eq!(after, (State::Ready, None));
+            assert_eq!(after, (State::Ready(new), None));
+        }
+    }
+
+    #[test]
+    fn a_program_that_ends_at_once_did_not_start() {
+        let system = std::env::var("SystemRoot").unwrap();
+        // One that never has a window, and one that could have.
+        for program in ["whoami.exe", "rundll32.exe"] {
+            let child = Command::new(format!("{system}\\System32\\{program}"))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+
+            assert!(!is_up(child), "{program}");
         }
     }
 

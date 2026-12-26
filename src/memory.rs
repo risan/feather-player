@@ -289,7 +289,7 @@ pub fn folder(chosen: Option<OsString>, local: Option<OsString>) -> Option<PathB
 
 /// A file that is not there, or whose text is damaged, means a fresh start. Any other error says
 /// nothing about what the file holds, so it must not be written over.
-fn read(folder: &Path) -> io::Result<Memory> {
+pub fn read(folder: &Path) -> io::Result<Memory> {
     let mut bytes = Vec::new();
     let read =
         File::open(folder.join(NAME)).and_then(|file| file.take(LIMIT).read_to_end(&mut bytes));
