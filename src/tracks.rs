@@ -1,0 +1,549 @@
+//! What the sound and subtitle tracks of a file are called, and which subtitles are on when it
+//! opens.
+
+use std::path::{Path, PathBuf};
+
+use crate::memory::Choice;
+use crate::subtitle::Cues;
+
+/// ISO 639-1, then the three letter codes, then the name. Files use either kind.
+const LANGUAGES: [(&str, &[&str], &str); 40] = [
+    ("ar", &["ara"], "Arabic"),
+    ("bg", &["bul"], "Bulgarian"),
+    ("bn", &["ben"], "Bengali"),
+    ("ca", &["cat"], "Catalan"),
+    ("cs", &["ces", "cze"], "Czech"),
+    ("da", &["dan"], "Danish"),
+    ("de", &["deu", "ger"], "German"),
+    ("el", &["ell", "gre"], "Greek"),
+    ("en", &["eng"], "English"),
+    ("es", &["spa"], "Spanish"),
+    ("et", &["est"], "Estonian"),
+    ("fa", &["fas", "per"], "Persian"),
+    ("fi", &["fin"], "Finnish"),
+    ("fr", &["fra", "fre"], "French"),
+    ("he", &["heb"], "Hebrew"),
+    ("hi", &["hin"], "Hindi"),
+    ("hr", &["hrv"], "Croatian"),
+    ("hu", &["hun"], "Hungarian"),
+    ("id", &["ind"], "Indonesian"),
+    ("is", &["isl", "ice"], "Icelandic"),
+    ("it", &["ita"], "Italian"),
+    ("ja", &["jpn"], "Japanese"),
+    ("ko", &["kor"], "Korean"),
+    ("lt", &["lit"], "Lithuanian"),
+    ("lv", &["lav"], "Latvian"),
+    ("ms", &["msa", "may"], "Malay"),
+    ("nl", &["nld", "dut"], "Dutch"),
+    ("no", &["nor", "nob"], "Norwegian"),
+    ("pl", &["pol"], "Polish"),
+    ("pt", &["por"], "Portuguese"),
+    ("ro", &["ron", "rum"], "Romanian"),
+    ("ru", &["rus"], "Russian"),
+    ("sk", &["slk", "slo"], "Slovak"),
+    ("sl", &["slv"], "Slovenian"),
+    ("sr", &["srp"], "Serbian"),
+    ("sv", &["swe"], "Swedish"),
+    ("th", &["tha"], "Thai"),
+    ("tr", &["tur"], "Turkish"),
+    ("uk", &["ukr"], "Ukrainian"),
+    ("vi", &["vie"], "Vietnamese"),
+];
+const CHINESE: (&str, &[&str], &str) = ("zh", &["zho", "chi"], "Chinese");
+const EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
+
+/// The English name of a language code such as "en", "eng" or "en-US", or of a name.
+pub fn language(code: &str) -> Option<&'static str> {
+    let code = code.to_ascii_lowercase();
+    let short = code.split(['-', '_']).next().unwrap_or_default();
+
+    LANGUAGES
+        .iter()
+        .chain([&CHINESE])
+        .find(|(two, three, name)| {
+            short == *two || three.contains(&short) || code.eq_ignore_ascii_case(name)
+        })
+        .map(|(_, _, name)| *name)
+}
+
+/// What a file says about one of its tracks.
+#[derive(Clone, Debug, Default)]
+pub struct Described {
+    pub language: String,
+    pub title: String,
+    pub codec: String,
+    /// 0 for subtitles.
+    pub channels: i32,
+}
+
+fn channels_text(channels: i32) -> String {
+    match channels {
+        1 => "Mono".into(),
+        2 => "Stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        0 => String::new(),
+        channels => format!("{channels} channels"),
+    }
+}
+
+fn codec_text(codec: &str) -> String {
+    match codec {
+        "subrip" | "srt" => "SRT".into(),
+        "ass" | "ssa" => "ASS".into(),
+        "webvtt" => "WebVTT".into(),
+        "mov_text" => "Text".into(),
+        "hdmv_pgs_subtitle" => "PGS".into(),
+        "dvd_subtitle" => "DVD".into(),
+        "eac3" => "E-AC-3".into(),
+        "ac3" => "AC-3".into(),
+        codec if codec.starts_with("pcm_") => "PCM".into(),
+        codec => codec.to_uppercase(),
+    }
+}
+
+/// Such as "English" or "English, Commentary", or "Track 3" without either. Equal names get their
+/// channels or format, and at last a number.
+pub fn names(tracks: &[Described]) -> Vec<String> {
+    let mut names: Vec<String> = tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let language = language(&track.language);
+            // A title that only says the language again adds nothing.
+            let title = Some(track.title.as_str())
+                .filter(|title| !title.is_empty() && language != Some(*title));
+
+            match (language, title) {
+                (Some(language), Some(title)) => format!("{language}, {title}"),
+                (Some(language), None) => language.into(),
+                (None, Some(title)) => title.into(),
+                (None, None) => format!("Track {}", index + 1),
+            }
+        })
+        .collect();
+    let channels = |index: usize| channels_text(tracks[index].channels);
+    let codec = |index: usize| codec_text(&tracks[index].codec);
+    let adds: [&dyn Fn(usize) -> String; 2] = [&channels, &codec];
+
+    for add in adds {
+        let before = names.clone();
+
+        for (index, name) in names.iter_mut().enumerate() {
+            let equal: Vec<usize> = (0..before.len())
+                .filter(|other| before[*other] == before[index])
+                .collect();
+            let tells = equal.iter().any(|other| add(*other) != add(index));
+            let added = add(index);
+
+            if tells && !added.is_empty() {
+                *name = format!("{name} {added}");
+            }
+        }
+    }
+
+    let before = names.clone();
+
+    for (index, name) in names.iter_mut().enumerate() {
+        let earlier = before[..index]
+            .iter()
+            .filter(|other| **other == before[index]);
+
+        match earlier.count() {
+            0 => {}
+            count => *name = format!("{name} {}", count + 1),
+        }
+    }
+
+    names
+}
+
+/// Where a subtitle track comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// A stream of the file, by its number.
+    Stream(i32),
+    /// A file beside the video, or one that was opened.
+    File(PathBuf),
+}
+
+/// What the start of a file needs to know about one of its subtitle tracks.
+#[derive(Clone, Debug)]
+pub struct Offer<'a> {
+    pub source: &'a Source,
+    /// Text, which Wren can show.
+    pub supported: bool,
+    /// Flagged as forced or as the default.
+    pub flagged: bool,
+}
+
+/// The subtitles that are on when a file opens: what the user chose last for it, or else a track
+/// that is flagged, or else a file beside the video, or else none. While the files beside it are
+/// still looked for, `searched` is false, and a choice of one of them waits.
+pub fn start(tracks: &[Offer], remembered: Option<&Choice>, searched: bool) -> Option<usize> {
+    let find = |wanted: &dyn Fn(&Offer) -> bool| {
+        tracks
+            .iter()
+            .position(|track| track.supported && wanted(track))
+    };
+
+    let chosen = match remembered {
+        Some(Choice::Off) => return None,
+        Some(Choice::Track(stream)) => find(&|track| *track.source == Source::Stream(*stream)),
+        Some(Choice::File(path)) => {
+            let found = find(&|track| *track.source == Source::File(path.clone()));
+
+            if found.is_none() && !searched {
+                return None;
+            }
+
+            found
+        }
+        None => None,
+    };
+
+    chosen
+        .or_else(|| find(&|track| track.flagged))
+        .or_else(|| find(&|track| matches!(track.source, Source::File(_))))
+}
+
+/// A sound track as the menu shows it.
+pub struct Sound {
+    pub stream: i32,
+    pub name: String,
+    /// The line of a music window.
+    pub format: String,
+}
+
+#[derive(Default)]
+pub struct Sounds {
+    pub list: Vec<Sound>,
+    /// The one that is heard, or soon will be.
+    pub on: usize,
+    /// What the user chose for this file, now or before.
+    pub chosen: Option<i32>,
+}
+
+impl Sounds {
+    pub fn choose(&mut self, index: usize) -> bool {
+        let Some(sound) = self.list.get(index) else {
+            return false;
+        };
+
+        self.chosen = Some(sound.stream);
+        let changed = self.on != index;
+        self.on = index;
+
+        changed
+    }
+
+    pub fn stream(&self) -> Option<i32> {
+        self.list.get(self.on).map(|sound| sound.stream)
+    }
+}
+
+pub struct Subtitle {
+    pub source: Source,
+    pub described: Described,
+    pub name: String,
+    /// Text, which Wren can show.
+    pub supported: bool,
+    pub flagged: bool,
+    pub cues: Cues,
+}
+
+#[derive(Default)]
+pub struct Subtitles {
+    pub list: Vec<Subtitle>,
+    pub on: Option<usize>,
+    /// What the user chose for this file, now or before.
+    pub chosen: Option<Choice>,
+    /// Seconds that they are shown later than the file says.
+    pub offset: f64,
+    /// Counts the user's choices, to tell an old wish from the latest.
+    pub asked: u64,
+}
+
+impl Subtitles {
+    pub fn add(&mut self, source: Source, described: Described, supported: bool, flagged: bool) {
+        self.list.push(Subtitle {
+            source,
+            described,
+            name: String::new(),
+            supported,
+            flagged,
+            cues: Cues::default(),
+        });
+        let described: Vec<Described> = self
+            .list
+            .iter()
+            .map(|subtitle| subtitle.described.clone())
+            .collect();
+
+        for (subtitle, name) in self.list.iter_mut().zip(names(&described)) {
+            subtitle.name = name;
+        }
+    }
+
+    /// Turns on what a file opens with, unless the user chose since. `searched` says that the files
+    /// beside the video are all there.
+    pub fn start(&mut self, searched: bool) {
+        if self.asked > 0 {
+            return;
+        }
+
+        let offers: Vec<Offer> = self
+            .list
+            .iter()
+            .map(|subtitle| Offer {
+                source: &subtitle.source,
+                supported: subtitle.supported,
+                flagged: subtitle.flagged,
+            })
+            .collect();
+        self.on = start(&offers, self.chosen.as_ref(), searched);
+    }
+
+    /// The user's choice of a track, or of none. A track that cannot be shown is no choice.
+    pub fn choose(&mut self, index: Option<usize>) {
+        let choice = match index {
+            None => Choice::Off,
+            Some(index) => match self.list.get(index).filter(|subtitle| subtitle.supported) {
+                Some(subtitle) => match &subtitle.source {
+                    Source::Stream(stream) => Choice::Track(*stream),
+                    Source::File(path) => Choice::File(path.clone()),
+                },
+                None => return,
+            },
+        };
+
+        self.on = index;
+        self.chosen = Some(choice);
+        self.asked += 1;
+    }
+
+    /// What comes after the track that is on: the next one that can be shown, and none after the
+    /// last.
+    pub fn next(&self) -> Option<usize> {
+        let from = self.on.map_or(0, |on| on + 1);
+
+        (from..self.list.len()).find(|index| self.list[*index].supported)
+    }
+
+    /// The file that is on and not read yet.
+    pub fn to_read(&self) -> Option<PathBuf> {
+        let subtitle = self.list.get(self.on?)?;
+
+        match &subtitle.source {
+            Source::File(path) if subtitle.cues.is_empty() => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn find(&self, source: &Source) -> Option<usize> {
+        self.list
+            .iter()
+            .position(|subtitle| subtitle.source == *source)
+    }
+}
+
+pub fn is_subtitle_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|one| extension.eq_ignore_ascii_case(one))
+        })
+}
+
+/// Whether a file named `candidate` holds the subtitles of the video named `video`: the same name,
+/// or the same name plus a language, such as "Film.en.srt". Returns that language.
+pub fn beside(video: &str, candidate: &str) -> Option<String> {
+    let (stem, extension) = candidate.rsplit_once('.')?;
+
+    if !EXTENSIONS
+        .iter()
+        .any(|one| extension.eq_ignore_ascii_case(one))
+    {
+        return None;
+    }
+
+    let video = video.rsplit_once('.').map_or(video, |(stem, _)| stem);
+    let (start, rest) = stem.split_at_checked(video.len())?;
+
+    if start.to_lowercase() != video.to_lowercase() {
+        return None;
+    }
+
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+
+    let code = rest.strip_prefix('.')?;
+
+    language(code).map(|_| code.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(language: &str, title: &str, codec: &str, channels: i32) -> Described {
+        Described {
+            language: language.into(),
+            title: title.into(),
+            codec: codec.into(),
+            channels,
+        }
+    }
+
+    #[test]
+    fn a_track_is_named_by_its_language_and_title() {
+        let tracks = [
+            track("eng", "", "aac", 2),
+            track("en", "Commentary", "aac", 2),
+            track("", "", "aac", 2),
+            track("xx", "Music only", "aac", 2),
+            track("ind", "Indonesian", "aac", 2),
+        ];
+
+        assert_eq!(
+            names(&tracks),
+            [
+                "English",
+                "English, Commentary",
+                "Track 3",
+                "Music only",
+                "Indonesian"
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_names_are_told_apart() {
+        let by_channels = [track("eng", "", "ac3", 6), track("eng", "", "aac", 2)];
+        assert_eq!(names(&by_channels), ["English 5.1", "English Stereo"]);
+
+        let by_codec = [
+            track("eng", "", "subrip", 0),
+            track("eng", "", "hdmv_pgs_subtitle", 0),
+        ];
+        assert_eq!(names(&by_codec), ["English SRT", "English PGS"]);
+
+        let by_nothing = [track("ger", "", "aac", 2), track("deu", "", "aac", 2)];
+        assert_eq!(names(&by_nothing), ["German", "German 2"]);
+    }
+
+    #[test]
+    fn choosing_goes_round_the_tracks_that_can_be_shown() {
+        let mut subtitles = Subtitles::default();
+        subtitles.add(
+            Source::Stream(2),
+            track("eng", "", "subrip", 0),
+            true,
+            false,
+        );
+        subtitles.add(
+            Source::Stream(3),
+            track("eng", "", "hdmv_pgs_subtitle", 0),
+            false,
+            false,
+        );
+        subtitles.add(Source::Stream(4), track("ind", "", "subrip", 0), true, true);
+        assert_eq!(subtitles.list[0].name, "English SRT");
+
+        subtitles.start(true);
+        assert_eq!(subtitles.on, Some(2));
+        assert_eq!(subtitles.next(), None);
+
+        subtitles.choose(None);
+        assert_eq!((subtitles.on, subtitles.next()), (None, Some(0)));
+        assert_eq!(subtitles.chosen, Some(Choice::Off));
+
+        subtitles.choose(subtitles.next());
+        assert_eq!(subtitles.next(), Some(2));
+
+        // A picture subtitle cannot be chosen, and a late search changes nothing that the user did.
+        subtitles.choose(Some(1));
+        subtitles.start(true);
+        assert_eq!((subtitles.on, subtitles.asked), (Some(0), 2));
+        assert_eq!(subtitles.chosen, Some(Choice::Track(2)));
+    }
+
+    #[test]
+    fn a_language_is_known_by_its_codes_and_its_name() {
+        for code in ["fr", "fre", "fra", "FRE", "fr-CA", "French", "french"] {
+            assert_eq!(language(code), Some("French"), "{code}");
+        }
+
+        assert_eq!(language("chi"), Some("Chinese"));
+        assert_eq!(language("und"), None);
+        assert_eq!(language(""), None);
+    }
+
+    #[test]
+    fn what_was_chosen_comes_first_then_a_flag_then_a_file_beside() {
+        let sources = [
+            Source::Stream(2),
+            Source::Stream(3),
+            Source::Stream(4),
+            Source::File("film.srt".into()),
+        ];
+        let offers = |flagged: usize| -> Vec<Offer> {
+            sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| Offer {
+                    source,
+                    supported: index != 2,
+                    flagged: index == flagged,
+                })
+                .collect()
+        };
+        let none = 9;
+        let file = Choice::File("film.srt".into());
+
+        assert_eq!(start(&offers(1), Some(&Choice::Off), true), None);
+        assert_eq!(start(&offers(1), Some(&Choice::Track(2)), true), Some(0));
+        assert_eq!(start(&offers(1), None, true), Some(1));
+        assert_eq!(start(&offers(none), None, true), Some(3));
+        assert_eq!(start(&offers(1), Some(&file), true), Some(3));
+        // A picture subtitle that is flagged, or that was chosen, cannot be shown.
+        assert_eq!(start(&offers(2), None, true), Some(3));
+        assert_eq!(start(&offers(1), Some(&Choice::Track(4)), true), Some(1));
+        // The files beside the video are not all known yet: a chosen one may still come.
+        assert_eq!(start(&offers(1)[..3], Some(&file), false), None);
+        assert_eq!(start(&offers(1)[..3], Some(&file), true), Some(1));
+        assert_eq!(start(&offers(none)[..3], None, false), None);
+    }
+
+    #[test]
+    fn a_file_beside_has_the_same_name_or_a_language_more() {
+        let video = "My Film.2019.mkv";
+
+        assert_eq!(beside(video, "My Film.2019.srt"), Some("".into()));
+        assert_eq!(beside(video, "my film.2019.EN.SRT"), Some("EN".into()));
+        assert_eq!(
+            beside(video, "My Film.2019.pt-BR.vtt"),
+            Some("pt-BR".into())
+        );
+        assert_eq!(
+            beside(video, "My Film.2019.english.ass"),
+            Some("english".into())
+        );
+
+        for other in [
+            "My Film.srt",
+            "My Film.2019 2.srt",
+            "My Film.2019.final.srt",
+            "My Film.2019.txt",
+            "My Film.2019",
+            "Other.srt",
+        ] {
+            assert_eq!(beside(video, other), None, "{other}");
+        }
+
+        assert!(is_subtitle_file(Path::new("a.VTT")) && !is_subtitle_file(Path::new("a.sub")));
+    }
+}

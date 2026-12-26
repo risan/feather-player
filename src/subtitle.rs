@@ -1,0 +1,791 @@
+//! Text subtitles: SRT, ASS/SSA and WebVTT, from a file or from the packets of one, and mov_text.
+//! All of it is untrusted. Only text and italics come out, and every length has a bound.
+
+use std::fs::File;
+use std::io::Read;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+/// A larger subtitle file is refused.
+pub const FILE_LIMIT: u64 = 10 * 1024 * 1024;
+const TOO_LARGE: &str = "This subtitle file is too large (over 10 MB)";
+const UNREADABLE: &str = "Wren cannot read this subtitle file";
+const NOTHING: &str = "There are no subtitles in this file";
+/// Of one cue.
+const LINES: usize = 8;
+const LINE_CHARS: usize = 200;
+/// Of one line of a file.
+const LINE_BYTES: usize = 4000;
+/// Of one track. A file or stream with more keeps the latest.
+const CUES: usize = 20_000;
+const BYTES: usize = 4 * 1024 * 1024;
+/// Cues that are on the screen together.
+const STACK: usize = 4;
+
+/// What one cue says, with its line breaks.
+#[derive(Debug, Default, PartialEq)]
+pub struct Text {
+    pub text: String,
+    /// The parts in italics, counted in UTF-16 units, as DirectWrite counts.
+    pub italic: Vec<Range<u32>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Cue {
+    pub start: f64,
+    pub end: f64,
+    pub text: Arc<Text>,
+}
+
+/// Puts a `Text` together, within its bounds.
+#[derive(Default)]
+struct Builder {
+    text: String,
+    italic: Vec<Range<u32>>,
+    since: Option<u32>,
+    units: u32,
+    lines: usize,
+    line_chars: usize,
+}
+
+impl Builder {
+    fn push(&mut self, character: char) {
+        let character = match character {
+            '\n' => '\n',
+            '\t' => ' ',
+            character if character.is_control() => return,
+            character => character,
+        };
+
+        // Nothing starts with space or an empty line.
+        if self.text.is_empty() && character.is_whitespace() {
+            return;
+        }
+
+        if character == '\n' {
+            self.lines += 1;
+            self.line_chars = 0;
+        } else {
+            self.line_chars += 1;
+        }
+
+        if self.lines < LINES && self.line_chars <= LINE_CHARS {
+            self.text.push(character);
+            self.units += character.len_utf16() as u32;
+        }
+    }
+
+    fn italic(&mut self, on: bool) {
+        match (self.since, on) {
+            (None, true) => self.since = Some(self.units),
+            (Some(since), false) => {
+                self.since = None;
+
+                if since < self.units {
+                    self.italic.push(since..self.units);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// None when nothing is left to show.
+    fn finish(mut self) -> Option<Text> {
+        self.italic(false);
+        let length = self.text.trim_end().len();
+        let dropped: u32 = self.text[length..]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        self.text.truncate(length);
+        let units = self.units - dropped;
+
+        for range in &mut self.italic {
+            range.end = range.end.min(units);
+        }
+
+        self.italic.retain(|range| range.start < range.end);
+
+        (!self.text.is_empty()).then_some(Text {
+            text: self.text,
+            italic: self.italic,
+        })
+    }
+}
+
+/// A line of SRT or WebVTT: its tags go, and italics stay. `entities` are those of WebVTT.
+fn markup(builder: &mut Builder, line: &str, entities: bool) {
+    let mut rest = line;
+
+    while let Some(first) = rest.chars().next() {
+        if first == '<'
+            && let Some((tag, after)) = rest[1..].split_once('>')
+        {
+            let name = tag
+                .strip_prefix('/')
+                .unwrap_or(tag)
+                .split([' ', '.', '\t'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let time = name.starts_with(|c: char| c.is_ascii_digit()) && name.contains(':');
+
+            if time
+                || ["i", "b", "u", "s", "font", "c", "v", "lang", "ruby", "rt"]
+                    .contains(&name.as_str())
+            {
+                if name == "i" {
+                    builder.italic(!tag.starts_with('/'));
+                }
+
+                rest = after;
+                continue;
+            }
+        }
+
+        // ASS overrides, which many SRT files carry.
+        if rest.starts_with("{\\")
+            && let Some((_, after)) = rest.split_once('}')
+        {
+            rest = after;
+            continue;
+        }
+
+        if entities && first == '&' {
+            let known = [
+                ("&amp;", '&'),
+                ("&lt;", '<'),
+                ("&gt;", '>'),
+                ("&nbsp;", '\u{a0}'),
+                ("&lrm;", '\u{200e}'),
+                ("&rlm;", '\u{200f}'),
+            ];
+
+            if let Some((name, character)) = known.iter().find(|(name, _)| rest.starts_with(name)) {
+                builder.push(*character);
+                rest = &rest[name.len()..];
+                continue;
+            }
+        }
+
+        builder.push(first);
+        rest = &rest[first.len_utf8()..];
+    }
+}
+
+/// The text of an ASS or SSA event, as plain text: override blocks go, apart from italics, and so
+/// does what they draw.
+fn ass_text(text: &str) -> Option<Text> {
+    let mut builder = Builder::default();
+    let mut rest = text;
+    let mut drawing = false;
+
+    while let Some(first) = rest.chars().next() {
+        if first == '{'
+            && let Some((block, after)) = rest[1..].split_once('}')
+        {
+            for tag in block.split('\\') {
+                match tag.trim_end() {
+                    "i1" => builder.italic(true),
+                    "i0" | "i" => builder.italic(false),
+                    tag => {
+                        if let Some(Ok(scale)) = tag.strip_prefix('p').map(str::parse::<u32>) {
+                            drawing = scale > 0;
+                        }
+                    }
+                }
+            }
+
+            rest = after;
+            continue;
+        }
+
+        let mut length = first.len_utf8();
+        let character = match rest.as_bytes() {
+            [b'\\', b'N', ..] => Some('\n'),
+            [b'\\', b'n', ..] => Some(' '),
+            [b'\\', b'h', ..] => Some('\u{a0}'),
+            _ => None,
+        };
+
+        if character.is_some() {
+            length = 2;
+        }
+
+        if !drawing {
+            builder.push(character.unwrap_or(first));
+        }
+
+        rest = &rest[length..];
+    }
+
+    builder.finish()
+}
+
+fn lines_text<'a>(lines: impl Iterator<Item = &'a str>, entities: bool) -> Option<Text> {
+    let mut builder = Builder::default();
+
+    for line in lines {
+        markup(&mut builder, line, entities);
+        builder.push('\n');
+    }
+
+    builder.finish()
+}
+
+/// The text of one packet of a subtitle stream, by the name FFmpeg has for its codec.
+pub fn packet(codec: &str, data: &[u8]) -> Option<Text> {
+    if codec == "mov_text" {
+        return mov_text(data);
+    }
+
+    let text = String::from_utf8_lossy(&data[..data.len().min(LINES * LINE_BYTES)]);
+    let text = text.trim_end_matches('\0');
+
+    match codec {
+        // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text.
+        "ass" | "ssa" => ass_text(text.splitn(9, ',').nth(8)?),
+        "webvtt" => lines_text(text.lines(), true),
+        _ => lines_text(text.lines(), false),
+    }
+}
+
+/// The text of MP4: its length, the text, then boxes, of which "styl" says what is in italics.
+fn mov_text(data: &[u8]) -> Option<Text> {
+    let number = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0_usize, |all, byte| all << 8 | usize::from(*byte))
+    };
+    let length = number(data.get(..2)?);
+    let text = data.get(2..2 + length)?;
+    let mut italic: Vec<Range<usize>> = Vec::new();
+    let mut boxes = &data[2 + length..];
+
+    while boxes.len() >= 8 {
+        let size = number(&boxes[..4]);
+        let Some(content) = boxes.get(8..size) else {
+            break;
+        };
+
+        if &boxes[4..8] == b"styl" && content.len() >= 2 {
+            // Each style: first and last character, font, face, size and colour.
+            for style in content[2..]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .take(number(&content[..2]).min(100))
+            {
+                if style[6] & 2 != 0 {
+                    italic.push(number(&style[..2])..number(&style[2..4]));
+                }
+            }
+        }
+
+        boxes = &boxes[size..];
+    }
+
+    let mut builder = Builder::default();
+
+    for (index, character) in String::from_utf8_lossy(text)
+        .chars()
+        .take(LINES * LINE_CHARS)
+        .enumerate()
+    {
+        builder.italic(italic.iter().any(|range| range.contains(&index)));
+        builder.push(character);
+    }
+
+    builder.finish()
+}
+
+/// Seconds of a time such as "00:01:02,500", "01:02.500" or "0:00:01.00".
+fn time(text: &str) -> Option<f64> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    let (seconds, before) = parts.split_last()?;
+    let digits = |part: &str| {
+        !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    let (whole, part) = seconds.split_once([',', '.']).unwrap_or((seconds, "0"));
+
+    if before.is_empty() || before.len() > 2 || !digits(whole) || !digits(part) {
+        return None;
+    }
+
+    let mut total = 0.0;
+
+    for part in before.iter().chain([&whole]) {
+        if !digits(part) {
+            return None;
+        }
+
+        total = total * 60.0 + part.parse::<f64>().ok()?;
+    }
+
+    Some(total + part.parse::<f64>().ok()? / 10_f64.powi(part.len() as i32))
+}
+
+/// The line that says when a cue of SRT or WebVTT starts and ends.
+fn timing(line: &str) -> Option<(f64, f64)> {
+    let (start, end) = line.split_once("-->")?;
+
+    Some((time(start)?, time(end.split_whitespace().next()?)?))
+}
+
+/// A line of a file, without what is over its bound.
+fn bounded(line: &str) -> &str {
+    let mut end = line.len().min(LINE_BYTES);
+
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    &line[..end]
+}
+
+/// SRT and WebVTT: a line with the times, then the text up to an empty line.
+fn srt(text: &str, entities: bool, cues: &mut Cues) {
+    let mut lines = text.lines().map(bounded).peekable();
+
+    while let Some(line) = lines.next() {
+        let Some((start, end)) = timing(line) else {
+            continue;
+        };
+        let mut said: Vec<&str> = Vec::new();
+
+        while let Some(line) =
+            lines.next_if(|line| !line.trim().is_empty() && timing(line).is_none())
+        {
+            if said.len() < LINES + 1 {
+                said.push(line);
+            }
+        }
+
+        // Where the empty line is missing, the number of the next cue is not part of this one.
+        if lines.peek().is_some_and(|line| timing(line).is_some())
+            && said
+                .last()
+                .is_some_and(|line| line.trim().parse::<u32>().is_ok())
+        {
+            said.pop();
+        }
+
+        if let Some(text) = lines_text(said.into_iter(), entities) {
+            cues.add(start, end, text);
+        }
+    }
+}
+
+/// ASS and SSA: the "Dialogue" lines of the events, whose columns the "Format" line names.
+fn ass(text: &str, cues: &mut Cues) {
+    let mut events = false;
+    // Where Start, End and Text are, and how many columns there are.
+    let mut columns = (1, 2, 9, 10);
+
+    for line in text.lines().map(bounded) {
+        let line = line.trim_start();
+
+        if line.starts_with('[') {
+            events = line.trim_end().eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+
+        if !events {
+            continue;
+        }
+
+        if let Some(format) = line.strip_prefix("Format:") {
+            let names: Vec<&str> = format.split(',').map(str::trim).collect();
+            let find = |wanted: &str| {
+                names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(wanted))
+            };
+
+            if let (Some(start), Some(end), Some(text)) = (find("Start"), find("End"), find("Text"))
+                && text + 1 == names.len()
+            {
+                columns = (start, end, text, names.len());
+            }
+        } else if let Some(event) = line.strip_prefix("Dialogue:") {
+            let (start, end, said, count) = columns;
+            let fields: Vec<&str> = event.splitn(count, ',').collect();
+            let at = |index: usize| fields.get(index).and_then(|field| time(field));
+
+            if let (Some(start), Some(end), Some(text)) = (
+                at(start),
+                at(end),
+                fields.get(said).and_then(|field| ass_text(field)),
+            ) {
+                cues.add(start, end, text);
+            }
+        }
+    }
+}
+
+/// The cues of a subtitle file, whose kind shows in what it says.
+pub fn parse(text: &str) -> Cues {
+    let mut cues = Cues::default();
+
+    if text.starts_with("WEBVTT") {
+        srt(text, true, &mut cues);
+    } else if text.lines().take(200).any(|line| {
+        let line = line.trim();
+        line.eq_ignore_ascii_case("[Script Info]") || line.eq_ignore_ascii_case("[Events]")
+    }) {
+        ass(text, &mut cues);
+    } else {
+        srt(text, false, &mut cues);
+    }
+
+    cues
+}
+
+/// UTF-8, UTF-16 with a mark, or else the given code page.
+pub fn decode(bytes: &[u8], code_page: u32) -> String {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| unit(*pair))
+            .collect();
+
+        String::from_utf16_lossy(&units)
+    };
+
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        bytes => match std::str::from_utf8(bytes) {
+            Ok(text) => text.into(),
+            Err(_) => from_code_page(bytes, code_page),
+        },
+    }
+}
+
+fn from_code_page(bytes: &[u8], code_page: u32) -> String {
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    // SAFETY: the first call only counts, and the second writes into a buffer of that length.
+    let units = unsafe {
+        let length = MultiByteToWideChar(code_page, flags, bytes, None);
+        let mut units = vec![0; length.max(0) as usize];
+        MultiByteToWideChar(code_page, flags, bytes, Some(&mut units));
+
+        units
+    };
+
+    String::from_utf16_lossy(&units)
+}
+
+/// Reads a subtitle file. It can be on a network, so this is not for the window's thread.
+pub fn read(path: &Path) -> Result<Cues, &'static str> {
+    let file = File::open(path).map_err(|_| UNREADABLE)?;
+
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(UNREADABLE);
+    }
+
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNREADABLE)?;
+
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(TOO_LARGE);
+    }
+
+    let cues = parse(&decode(&bytes, CP_ACP));
+
+    if cues.is_empty() {
+        return Err(NOTHING);
+    }
+
+    Ok(cues)
+}
+
+/// The cues of one track, in the order in which they start.
+#[derive(Default)]
+pub struct Cues {
+    list: Vec<Cue>,
+    /// The length of the longest one, which bounds how far back a shown one can start.
+    longest: f64,
+    bytes: usize,
+}
+
+impl Cues {
+    /// Takes a cue, unless it is there already, as after a seek back.
+    pub fn add(&mut self, start: f64, end: f64, text: Text) {
+        if !(start.is_finite() && end.is_finite() && end > start) {
+            return;
+        }
+
+        let from = self.list.partition_point(|cue| cue.start < start);
+        let same = self.list[from..]
+            .iter()
+            .take_while(|cue| cue.start == start);
+        let mut after = from;
+
+        for cue in same {
+            if cue.end == end && *cue.text == text {
+                return;
+            }
+
+            after += 1;
+        }
+
+        if self.list.len() >= CUES || self.bytes >= BYTES {
+            *self = Cues::default();
+            after = 0;
+        }
+
+        self.longest = self.longest.max(end - start);
+        self.bytes += text.text.len() + size_of::<Cue>();
+        let text = Arc::new(text);
+        self.list.insert(after, Cue { start, end, text });
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// What is said at `time`, the one that started first at the top.
+    pub fn at(&self, time: f64) -> Vec<Arc<Text>> {
+        let started = self.list.partition_point(|cue| cue.start <= time);
+        let mut shown: Vec<Arc<Text>> = self.list[..started]
+            .iter()
+            .rev()
+            .take_while(|cue| cue.start >= time - self.longest)
+            .filter(|cue| cue.end > time)
+            .take(STACK)
+            .map(|cue| cue.text.clone())
+            .collect();
+        shown.reverse();
+
+        shown
+    }
+
+    #[cfg(test)]
+    pub fn list(&self) -> &[Cue] {
+        &self.list
+    }
+}
+
+#[cfg(test)]
+// The italic parts are lists of ranges, and a list of one is meant.
+#[expect(clippy::single_range_in_vec_init)]
+mod tests {
+    use super::*;
+
+    fn said(cues: &Cues) -> Vec<(f64, f64, &str)> {
+        cues.list()
+            .iter()
+            .map(|cue| (cue.start, cue.end, cue.text.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn srt_is_read_with_its_italics() {
+        let cues = parse(
+            "1\r\n00:00:01,500 --> 00:00:04,000 X1:10 X2:20\r\nHello <i>there</i>,\r\n<font color=\"red\">friend</font> {\\an8}\r\n\r\n\
+             2\n01:02:03.25 --> 01:02:05\n<i>All of it\n3 < 4 and <3\n",
+        );
+
+        assert_eq!(
+            said(&cues),
+            [
+                (1.5, 4.0, "Hello there,\nfriend"),
+                (3723.25, 3725.0, "All of it\n3 < 4 and <3"),
+            ]
+        );
+        assert_eq!(cues.list()[0].text.italic, [6..11]);
+        assert_eq!(cues.list()[1].text.italic, [0..22]);
+    }
+
+    #[test]
+    fn a_missing_empty_line_does_not_join_two_cues() {
+        let cues = parse(
+            "1\n00:00:01,000 --> 00:00:02,000\none\n2\n00:00:03,000 --> 00:00:04,000\n1984\n",
+        );
+
+        assert_eq!(said(&cues), [(1.0, 2.0, "one"), (3.0, 4.0, "1984")]);
+    }
+
+    #[test]
+    fn webvtt_is_read_without_its_tags_and_notes() {
+        let cues = parse(
+            "WEBVTT - made up\n\nNOTE\nnot said\n\nSTYLE\n::cue { color: red }\n\nfirst\n00:01.000 --> 00:02.000 line:0 position:10%\n\
+             <v Ana><c.loud>Fish &amp; chips</c> &lt;3<00:01.500> now</v>\n\n00:00:03.000 --> 00:00:04.000\n<i>über</i>\n",
+        );
+
+        assert_eq!(
+            said(&cues),
+            [(1.0, 2.0, "Fish & chips <3 now"), (3.0, 4.0, "über")]
+        );
+        assert_eq!(cues.list()[1].text.italic, [0..4]);
+    }
+
+    #[test]
+    fn ass_is_shown_as_plain_text_without_its_drawings() {
+        let cues = parse(
+            "[Script Info]\nTitle: made up\n[V4+ Styles]\nDialogue: 0,0:00:00.00,0:00:09.00,a,,0,0,0,,not an event\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Comment: 0,0:00:01.00,0:00:02.00,a,,0,0,0,,no\n\
+             Dialogue: 0,0:00:01.00,0:00:02.50,a,,0,0,0,,{\\pos(1,2)\\i1}One,{\\i0} two\\Nthree\\hfour\\nfive\n\
+             Dialogue: 0,0:00:03.00,0:00:04.00,a,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}after\n\
+             Dialogue: 0,0:00:05.00,0:00:06.00,a,,0,0,0,,{\\p1}m 0 0 l 10 10\n",
+        );
+
+        assert_eq!(
+            said(&cues),
+            [
+                (1.0, 2.5, "One, two\nthree\u{a0}four five"),
+                (3.0, 4.0, "after")
+            ]
+        );
+        assert_eq!(cues.list()[0].text.italic, [0..4]);
+
+        // SSA names its first column differently, and may order them as it likes.
+        let cues =
+            parse("[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,a, b\n");
+        assert_eq!(said(&cues), [(1.0, 2.0, "a, b")]);
+    }
+
+    #[test]
+    fn packets_of_every_kind_are_read() {
+        let text = |codec: &str, data: &[u8]| packet(codec, data).map(|text| text.text);
+
+        assert_eq!(text("subrip", b"<i>a</i>\nb\0"), Some("a\nb".into()));
+        assert_eq!(text("webvtt", b"<v X>a &gt; b"), Some("a > b".into()));
+        assert_eq!(text("text", b"plain"), Some("plain".into()));
+        assert_eq!(
+            text("ass", b"0,0,Default,,0,0,0,,a, {\\b1}b\\Nc"),
+            Some("a, b\nc".into())
+        );
+        assert_eq!(text("ass", b"0,0,too short"), None);
+
+        let mut data = vec![0, 7];
+        data.extend(b"ab cd\nx");
+        data.extend([0, 0, 0, 22]);
+        data.extend(b"styl");
+        data.extend([0, 1, 0, 3, 0, 5, 0, 1, 2, 18, 255, 255, 255, 255]);
+        let styled = packet("mov_text", &data).unwrap();
+        assert_eq!(
+            (styled.text.as_str(), styled.italic),
+            ("ab cd\nx", vec![3..5])
+        );
+
+        // An empty one clears the screen, and a cut one says nothing.
+        assert_eq!(text("mov_text", &[0, 0]), None);
+        assert_eq!(text("mov_text", &[0, 9, b'a']), None);
+        assert_eq!(text("mov_text", &[0]), None);
+    }
+
+    #[test]
+    fn text_is_utf8_utf16_with_a_mark_or_the_code_page() {
+        assert_eq!(decode("héllo".as_bytes(), 1252), "héllo");
+        assert_eq!(decode(b"\xef\xbb\xbfh\xc3\xa9", 1252), "hé");
+        assert_eq!(decode(b"\xff\xfeh\0\xe9\0", 1252), "hé");
+        assert_eq!(decode(b"\xfe\xff\0h\0\xe9", 1252), "hé");
+        // Not UTF-8: the same bytes mean other letters on another PC.
+        assert_eq!(decode(b"h\xe9 \xc0", 1252), "hé À");
+        assert_eq!(decode(b"h\xe9 \xc0", 1251), "hй А");
+    }
+
+    #[test]
+    fn damaged_and_hostile_files_stay_within_bounds() {
+        for text in [
+            "",
+            "-->",
+            "1\n00:00:01,000 -->\nx",
+            "99:99 --> x\ny",
+            "00:00:02,000 --> 00:00:01,000\nbackwards",
+            "00:00:01,000 --> 00:00:01,000\nno time",
+            "1234567890:00 --> 1234567891:00\nx",
+            "WEBVTT",
+            "[Events]\nDialogue: ,,,,\nDialogue:\nFormat: Text\n{\\p9}",
+            "\0\0\0\0",
+        ] {
+            assert_eq!(said(&parse(text)), [], "{text:?}");
+        }
+
+        // A tag that never closes is text, and a line without end is cut.
+        let endless = format!(
+            "00:00:01,000 --> 00:00:02,000\n<i {}{{\\",
+            "x".repeat(1_000_000)
+        );
+        let cues = parse(&endless);
+        assert_eq!(cues.list()[0].text.text.chars().count(), LINE_CHARS);
+
+        let tall = format!(
+            "00:00:01,000 --> 00:00:02,000\n{}",
+            "line\n".repeat(100_000)
+        );
+        assert_eq!(parse(&tall).list()[0].text.text.lines().count(), LINES);
+
+        let long = format!(
+            "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,a,,0,0,0,,{}",
+            "\\N".repeat(100_000)
+        );
+        assert_eq!(said(&parse(&long)), []);
+
+        let many: String = (0..CUES + 10)
+            .map(|i| {
+                format!(
+                    "00:{:02}:{:02},000 --> 99:00:00,000\nsame\n\n",
+                    i / 60 % 60,
+                    i % 60
+                )
+            })
+            .collect();
+        let cues = parse(&many);
+        assert!(cues.list().len() <= CUES);
+        assert!(cues.at(3600.0).len() <= STACK);
+    }
+
+    #[test]
+    fn a_cue_is_shown_from_its_start_to_its_end() {
+        let mut cues = Cues::default();
+        let text = |text: &str| Text {
+            text: text.into(),
+            italic: Vec::new(),
+        };
+        let shown = |cues: &Cues, time: f64| -> Vec<String> {
+            cues.at(time).iter().map(|text| text.text.clone()).collect()
+        };
+        cues.add(5.0, 7.0, text("later"));
+        cues.add(1.0, 10.0, text("long"));
+        cues.add(5.0, 6.0, text("also"));
+        // Read again after a seek.
+        cues.add(5.0, 7.0, text("later"));
+        cues.add(f64::NAN, 7.0, text("never"));
+
+        assert_eq!(shown(&cues, 0.9), [""; 0]);
+        assert_eq!(shown(&cues, 1.0), ["long"]);
+        assert_eq!(shown(&cues, 5.0), ["long", "later", "also"]);
+        assert_eq!(shown(&cues, 6.0), ["long", "later"]);
+        assert_eq!(shown(&cues, 7.0), ["long"]);
+        assert_eq!(shown(&cues, 10.0), [""; 0]);
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_or_says_nothing_is_refused() {
+        let folder = std::env::temp_dir().join(format!("wren-subtitle-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let large = folder.join("large.srt");
+        std::fs::write(&large, vec![b'\n'; FILE_LIMIT as usize + 1]).unwrap();
+        assert_eq!(read(&large).err(), Some(TOO_LARGE));
+
+        let none = folder.join("none.srt");
+        std::fs::write(&none, b"nothing here").unwrap();
+        assert_eq!(read(&none).err(), Some(NOTHING));
+        assert_eq!(read(&folder.join("missing.srt")).err(), Some(UNREADABLE));
+        assert_eq!(read(&folder).err(), Some(UNREADABLE));
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
