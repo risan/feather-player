@@ -95,7 +95,14 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn start(window: HWND, gpu: Gpu, size: (u32, u32), dpi: f32) -> Result<Renderer> {
+    /// `wake` is the event that wakes the render thread, also when another renderer takes over.
+    pub fn start(
+        window: HWND,
+        gpu: Gpu,
+        wake: Arc<Event>,
+        size: (u32, u32),
+        dpi: f32,
+    ) -> Result<Renderer> {
         let link = Arc::new(Link {
             control: Mutex::new(Control {
                 size,
@@ -108,7 +115,7 @@ impl Renderer {
                 redraw: false,
                 drawn: Drawn::default(),
             }),
-            wake: Arc::new(Event::new()?),
+            wake,
             quit: AtomicBool::new(false),
         });
         let timer = Timer::new()?;
@@ -128,10 +135,6 @@ impl Renderer {
             link,
             thread: Some(thread),
         })
-    }
-
-    pub fn wake(&self) -> Arc<Event> {
-        self.link.wake.clone()
     }
 
     pub fn play(&self, shared: Option<Arc<Shared>>) {

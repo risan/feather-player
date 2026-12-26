@@ -39,7 +39,7 @@ use crate::playlist::{self, Playlist};
 use crate::render::{DEVICE_LOST, Renderer, STATE_CHANGED, has_tracks, kind};
 use crate::selftest::SelfTest;
 use crate::shell;
-use crate::sys::{self, SECOND};
+use crate::sys::{self, Event, SECOND};
 use crate::tracks;
 use crate::video::Gpu;
 use ui::{Drag, FirstClick, Grab, Ui};
@@ -86,6 +86,8 @@ fn height_change(wanted: bool, was_wanted: bool, grown: Option<f32>, height: f32
 struct App {
     window: HWND,
     renderer: RefCell<Option<Renderer>>,
+    /// Wakes the renderer. It outlives it, because the player keeps it for as long as a file plays.
+    render_wake: Arc<Event>,
     gpu: RefCell<Option<Gpu>>,
     session: RefCell<Option<Session>>,
     playlist: RefCell<Playlist>,
@@ -455,7 +457,8 @@ impl App {
 
         self.stop_renderer();
         let gpu = Gpu::new(video)?;
-        let renderer = Renderer::start(self.window, gpu.clone(), self.size(), self.dpi())?;
+        let wake = self.render_wake.clone();
+        let renderer = Renderer::start(self.window, gpu.clone(), wake, self.size(), self.dpi())?;
         *self.gpu.borrow_mut() = Some(gpu);
         *self.renderer.borrow_mut() = Some(renderer);
 
@@ -504,7 +507,7 @@ impl App {
                 slow: self.slow,
             };
             let device = video.then_some(&gpu.device);
-            let session = Session::start(path, device, renderer.wake(), settings)?;
+            let session = Session::start(path, device, self.render_wake.clone(), settings)?;
             renderer.play(Some(session.shared.clone()));
             *self.session.borrow_mut() = Some(session);
         }
@@ -659,12 +662,14 @@ impl App {
     fn give_card(&self) -> bool {
         let file = self.session.borrow().as_ref().and_then(|session| {
             let state = session.shared.state();
+            // Where the user asked to go while the file opened.
+            let target = (state.serial > 0).then_some(state.target);
 
             state
                 .needs_card
-                .then(|| (session.path.clone(), state.paused))
+                .then(|| (session.path.clone(), target, state.paused))
         });
-        let Some((path, paused)) = file else {
+        let Some((path, target, paused)) = file else {
             return false;
         };
 
@@ -673,13 +678,40 @@ impl App {
             .set(self.sizing.get() == Some(self.sessions.get()));
         self.play(&path, true);
 
-        if let Some(session) = self.session.borrow().as_ref().filter(|_| paused) {
-            session.toggle_pause();
+        if let Some(session) = self.session.borrow().as_ref() {
+            if let Some(target) = target {
+                session.seek_to(target);
+            }
+
+            if paused {
+                session.toggle_pause();
+            }
         }
 
         self.refresh();
 
         true
+    }
+
+    /// Draws a file that turned out to have no picture without the graphics driver, as other music.
+    fn drop_card(&self) {
+        let Some(shared) = self
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.shared.clone())
+        else {
+            return;
+        };
+
+        if let Err(error) = self.start_renderer(false) {
+            self.complain(&error);
+            return;
+        }
+
+        if let Some(renderer) = self.renderer.borrow().as_ref() {
+            renderer.play(Some(shared));
+        }
     }
 
     /// Reacts to what the player found out: the kind of the file, its end or its failure.
@@ -726,6 +758,10 @@ impl App {
             frame::fit_picture(self.window, size);
         }
 
+        if kind == Kind::Music && self.gpu.borrow().as_ref().is_some_and(|gpu| gpu.video) {
+            self.drop_card();
+        }
+
         if kind == Kind::Music && self.windowed.get().is_some() {
             self.toggle_full_screen();
         }
@@ -755,7 +791,8 @@ impl App {
             .is_some_and(|before| now - before < 10 * SECOND as i64);
         let file = self.session.borrow().as_ref().map(|session| {
             let state = session.shared.state();
-            (session.path.clone(), state.position(), state.paused)
+            let offset = state.subtitles.offset;
+            (session.path.clone(), state.position(), state.paused, offset)
         });
 
         let session = self.session.borrow_mut().take();
@@ -780,11 +817,12 @@ impl App {
             return;
         }
 
-        if let Some((path, position, paused)) = file {
+        if let Some((path, position, paused, offset)) = file {
             self.play(&path, video);
 
             if let Some(session) = self.session.borrow().as_ref() {
                 session.seek_to(position);
+                session.shift_subtitles(offset);
 
                 if paused {
                     session.toggle_pause();
@@ -827,7 +865,8 @@ impl App {
             IDLE_TIMER => self.ui.borrow_mut().moved = false,
             TOOLTIP_TIMER => {
                 let mut ui = self.ui.borrow_mut();
-                ui.tooltip = ui.hover;
+                // A menu opens over the button that the mouse is still on.
+                ui.tooltip = ui.hover.filter(|_| ui.menu.is_none());
             }
             LABEL_TIMER => self.ui.borrow_mut().label = None,
             DRAG_TIMER => self.drag_seek(),
@@ -1084,6 +1123,7 @@ pub fn run(options: Options) -> Result<i32> {
     let app = Box::new(App {
         window,
         renderer: RefCell::new(None),
+        render_wake: Arc::new(Event::new()?),
         gpu: RefCell::new(None),
         session: RefCell::new(None),
         playlist: RefCell::default(),

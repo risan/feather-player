@@ -15,9 +15,8 @@ $words = Join-Path $root 'media\drive\Other\extra words.srt'
 $long = Join-Path $root 'media\drive\Long\Long crossing.mkv'
 
 # Wren remembers things in a folder of this script's own, never in the user's. Each window that this
-# script starts, and every process that it starts itself, gets it.
+# script starts gets it.
 $data = Join-Path $root 'target\drive-data'
-$env:WREN_DATA = $data
 $remembered = Join-Path $data 'memory.txt'
 # The user's own file, which must not be touched. Only its time is looked at.
 $own = Join-Path $env:LOCALAPPDATA 'Wren\memory.txt'
@@ -125,6 +124,7 @@ public sealed class Wren : IDisposable {
     ProcessInfo info;
     FileStream output;
     public IntPtr Window;
+    public static string Data;
     readonly uint query = RegisterWindowMessageW("Wren.Query");
 
     static Wren() { SetProcessDpiAwarenessContext((IntPtr)(-4)); }
@@ -143,9 +143,17 @@ public sealed class Wren : IDisposable {
             startup.output = handle;
             startup.error = handle;
         }
-        if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, logged, 0, IntPtr.Zero, null,
-                ref startup, out info)) {
-            throw new Win32Exception();
+        // Wren remembers in this folder and never in the user's. The caller's own setting comes back.
+        string before = Environment.GetEnvironmentVariable("WREN_DATA");
+        Environment.SetEnvironmentVariable("WREN_DATA", Data);
+        try {
+            if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, logged, 0, IntPtr.Zero, null,
+                    ref startup, out info)) {
+                throw new Win32Exception();
+            }
+        }
+        finally {
+            Environment.SetEnvironmentVariable("WREN_DATA", before);
         }
         var watch = Stopwatch.StartNew();
         while ((Window = Find("Wren")) == IntPtr.Zero) {
@@ -313,14 +321,18 @@ public sealed class Wren : IDisposable {
     }
 
     public void Dispose() {
+        // Windows gives the numbers of closed handles out again, so they are closed once.
+        if (info.process == IntPtr.Zero) { return; }
         TerminateProcess(info.process, 0);
         WaitForSingleObject(info.process, 5000);
         CloseHandle(info.process);
         CloseHandle(info.thread);
+        info = new ProcessInfo();
         if (output != null) { output.Dispose(); }
     }
 }
 "@
+[Wren]::Data = $data
 
 $script:failures = @()
 $script:checks = 0
@@ -562,6 +574,11 @@ try {
     Move-Mouse ($files.x + 5) ($files.y + 5)
     Check 'a control shows its tooltip' (Wait-For { (Tip) -eq 12 } 2) (Tip)
     Shot 'video-tooltip'
+    $speed = Get-Part Speed
+    Click ($speed.x + 5) ($speed.y + 5)
+    Start-Sleep -Milliseconds 900
+    Check 'no tooltip covers an open menu' ((MenuOpen) -and (Tip) -eq 0) (Tip)
+    Key Escape
     $null = $w.Send(0x02A3, 0, 0)
     Check 'leaving the window hides them' (Wait-For { -not (Shown) } 2)
 
@@ -1165,6 +1182,14 @@ try {
     Key G
     Check 'G shows them earlier' (Wait-For { (Label-Text) -eq 'Subtitles -0.1 s' -and (Subtitle) -eq 'English 2' }) "$(Label-Text) $(Subtitle)"
     Key H
+    Key H
+    # What a driver that was reset makes the window do.
+    $w.Post(0x8000, 0, 0)
+    $null = Wait-For { (Subtitle) -match '^English' } 8
+    Key H
+    Check 'a reset of the graphics driver keeps the shift' (Wait-For { (Label-Text) -eq 'Subtitles +0.2 s' }) (Label-Text)
+    Key G
+    Key G
     Key Space
 
     Write-Host 'Keys for the tracks'
@@ -1441,6 +1466,7 @@ Write-Host 'Music and video by turns'
 $turns = Join-Path $root 'target\drive-turns'
 New-Item -ItemType Directory -Force $turns | Out-Null
 Copy-Item "$trips\Hill walk 1.mkv" "$turns\Named like music.mka"
+Copy-Item "$songs\02 Quiet Harbour.flac" "$turns\Named like a film.mkv"
 $w = Start-Wren "`"$trips\Hill walk 1.mkv`""
 $null = Wait-For { Plays 'Hill walk 1.mkv' } 8
 $usual = $w.Client()
@@ -1456,6 +1482,16 @@ try {
         $w.Drop(@("$trips\Hill walk 1.mkv"))
         Check "a film after a song, $turn" (Wait-For { (Plays 'Hill walk 1.mkv') -and (Kind) -eq 'video' } 8) "$($w.Title()) $(Kind)"
     }
+    # The keys come before the file is open, and so before the graphics card is asked for.
+    $w.Drop(@("$turns\Named like music.mka"))
+    foreach ($press in 1..4) { $w.Post(0x0100, $keys['Right'], 0) }
+    $null = Wait-For { (Plays 'Named like music.mka') -and (Kind) -eq 'video' } 8
+    Check 'a jump while such a film opens is kept' ((Position) -ge 20 -and (Position) -lt 30) (Position)
+    $w.Drop(@("$turns\Named like a film.mkv"))
+    Check 'a song with the name of a film plays as music' (Wait-For { (Plays 'Named like a film.mkv') -and (Kind) -eq 'music' } 8) "$($w.Title()) $(Kind)"
+    $at = Position
+    Check 'and goes on' (Wait-For { (Running) -and (Position) -gt $at + 1 } 4) (Position)
+    Shot 'music-named-film'
     Close-Wren
 }
 finally {

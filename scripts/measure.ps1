@@ -7,14 +7,14 @@ $wren = Join-Path $root 'target\release\wren.exe'
 $media = Join-Path $root 'media'
 
 # Wren remembers things in a folder of this script's own, never in the user's. It starts with as many
-# files as Wren keeps, all made up, which the empty window lists.
-$env:WREN_DATA = Join-Path $root 'target\measure-data'
-Remove-Item $env:WREN_DATA -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force $env:WREN_DATA | Out-Null
-$remembered = @('wren 1') + @(1..50 | ForEach-Object {
+# files as Wren keeps, all made up, which the empty window lists. It is muted.
+$data = Join-Path $root 'target\measure-data'
+Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $data | Out-Null
+$remembered = @('wren 1', "volume`t1`t1") + @(1..50 | ForEach-Object {
         "file`t`t2538`t`t`tC:\made-up\A film with a name of a usual length $_.mkv"
     })
-Set-Content -Path (Join-Path $env:WREN_DATA 'memory.txt') -Value $remembered -Encoding Ascii
+Set-Content -Path (Join-Path $data 'memory.txt') -Value $remembered -Encoding Ascii
 
 Add-Type -TypeDefinition @"
 using System;
@@ -72,6 +72,7 @@ public sealed class Player : IDisposable {
     IntPtr window;
     FileStream output;
     public double StartMilliseconds;
+    public static string Data;
 
     // Starts the program, and measures the time until its window is visible. Its output goes to the
     // file `log`, if one is given.
@@ -88,9 +89,17 @@ public sealed class Player : IDisposable {
             startup.error = handle;
         }
         var watch = Stopwatch.StartNew();
-        if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, logged, 0, IntPtr.Zero, null,
-                ref startup, out info)) {
-            throw new Win32Exception();
+        // Wren remembers in this folder and never in the user's. The caller's own setting comes back.
+        string before = Environment.GetEnvironmentVariable("WREN_DATA");
+        Environment.SetEnvironmentVariable("WREN_DATA", Data);
+        try {
+            if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, logged, 0, IntPtr.Zero, null,
+                    ref startup, out info)) {
+                throw new Win32Exception();
+            }
+        }
+        finally {
+            Environment.SetEnvironmentVariable("WREN_DATA", before);
         }
         while (!HasWindow()) {
             if (watch.ElapsedMilliseconds > 10000) { Dispose(); throw new Exception("no window"); }
@@ -114,7 +123,7 @@ public sealed class Player : IDisposable {
         return found;
     }
 
-    // What Wren says about itself: 5 is the current file, 6 the number of files, 9 the kind.
+    // What Wren says about itself: 1 is the position in milliseconds, 5 the current file, 6 the number of files, 9 the kind.
     public long Query(int what) {
         IntPtr result;
         if (SendMessageTimeoutW(window, RegisterWindowMessageW("Wren.Query"), (IntPtr)what, IntPtr.Zero,
@@ -145,14 +154,18 @@ public sealed class Player : IDisposable {
     }
 
     public void Dispose() {
+        // Windows gives the numbers of closed handles out again, so they are closed once.
+        if (info.process == IntPtr.Zero) { return; }
         TerminateProcess(info.process, 0);
         WaitForSingleObject(info.process, 5000);
         CloseHandle(info.process);
         CloseHandle(info.thread);
+        info = new ProcessInfo();
         if (output != null) { output.Dispose(); }
     }
 }
 "@
+[Player]::Data = $data
 
 function Measure-Start([string] $arguments) {
     # The first run warms the file cache, and is not counted.
@@ -231,7 +244,45 @@ function Measure-Empty {
     Get-Highest $samples
 }
 
-# Plays a file and measures only while it plays as named: with the streams, the decoder and the
+# Plays music as a user does, with a full list of remembered files and the thread that writes it.
+function Measure-Music([string] $file) {
+    $player = [Player]::new($wren, "`"$file`"", $null)
+    try {
+        $before = 0
+        $samples = foreach ($sample in 1..3) {
+            Start-Sleep -Seconds 4
+            if ($player.Query(9) -ne 3) { throw "$file does not play as music" }
+            $position = $player.Query(1)
+            if ($position -lt $before + 3000) { throw "$file stopped playing" }
+            $before = $position
+            $player.PrivateMegabytes()
+        }
+    }
+    finally {
+        $player.Dispose()
+    }
+    $files = @(Get-Content (Join-Path $data 'memory.txt') -Encoding UTF8) -match '^file'
+    if ($files.Count -ne 50 -or -not $files[0].EndsWith("`t$file")) {
+        throw "$file was not remembered as the newest of 50 files"
+    }
+    Get-Highest $samples
+}
+
+# A song whose name says video.
+function Measure-Misnamed {
+    $folder = Join-Path $root 'target\measure-folder'
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    $song = Join-Path $folder 'A song.mp4'
+    Copy-Item "$media\music.flac" $song
+    try {
+        Measure-Music $song
+    }
+    finally {
+        Remove-Item $folder -Recurse -Force
+    }
+}
+
+# Plays a video and measures only while it plays as named: with the streams, the decoder and the
 # sound card that the player says it uses.
 function Measure-Playing([string] $file, [string] $video, [string] $decoder) {
     $log = Join-Path $root 'target\measure.txt'
@@ -268,12 +319,13 @@ function Measure-Playing([string] $file, [string] $video, [string] $decoder) {
 '  with a video      ' + (Measure-Start "`"$media\h264_1080p.mkv`"")
 'Private working set'
 '  empty window      ' + (Measure-Empty)
-'  music, MP3        ' + (Measure-Playing 'music.mp3' 'false' 'processor')
-'  music, FLAC       ' + (Measure-Playing 'music.flac' 'false' 'processor')
-'  music, big cover  ' + (Measure-Playing 'music_big_cover.mp3' 'false' 'processor')
+'  music, MP3        ' + (Measure-Music "$media\music.mp3")
+'  music, FLAC       ' + (Measure-Music "$media\music.flac")
+'  music, big cover  ' + (Measure-Music "$media\music_big_cover.mp3")
+'  music named MP4   ' + (Measure-Misnamed)
 '  music, 10,000 names  ' + (Measure-Folder)
 '  music after a video  ' + (Measure-VideoThenMusic)
 '  1080p H.264       ' + (Measure-Playing 'sync_1080p.mkv' 'true' 'graphics-card')
 '  4K HEVC 10-bit    ' + (Measure-Playing 'sync_4k10.mkv' 'true' 'graphics-card')
 '  1080p, processor  ' + (Measure-Playing 'h264_10bit.mkv' 'true' 'processor')
-Remove-Item $env:WREN_DATA -Recurse -Force
+Remove-Item $data -Recurse -Force

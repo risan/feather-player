@@ -668,7 +668,7 @@ impl Session {
         let decoder_stop = stop.clone();
         let decode = std::thread::spawn(move || {
             let device = device;
-            let device = device.as_ref().map(|device| &device.0);
+            let device = device.map(|device| device.0);
             decode_file(&decoder, &file, device, &decoder_stop, &settings);
         });
         let player = shared.clone();
@@ -1123,7 +1123,7 @@ fn open(
 fn decode_file(
     shared: &Arc<Shared>,
     path: &Path,
-    device: Option<&ID3D11Device>,
+    device: Option<ID3D11Device>,
     stop: &Stop,
     settings: &Settings,
 ) {
@@ -1137,7 +1137,7 @@ fn decode_file(
         hardware,
         message,
         tracks,
-    } = match open(path, device, stop, settings.sound) {
+    } = match open(path, device.as_ref(), stop, settings.sound) {
         Ok(Some(opened)) => opened,
         Ok(None) => {
             let mut state = shared.state();
@@ -1155,6 +1155,9 @@ fn decode_file(
             return fail(shared, message);
         }
     };
+
+    // The decoder of a picture holds the device itself. Music must not keep the graphics driver.
+    drop(device);
 
     let sounds: Vec<&Track> = tracks.iter().filter(|track| track.sound).collect();
     let described: Vec<Described> = sounds.iter().map(|track| describe(track)).collect();
