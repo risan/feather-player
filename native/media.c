@@ -5,6 +5,9 @@
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
 #include <libavutil/avutil.h>
@@ -39,6 +42,10 @@ static const size_t QUEUE_LIMIT[2] = {64 * 1024 * 1024, 8 * 1024 * 1024};
 // A decoder that only ever fails must not keep the thread busy for ever.
 #define DECODE_FAILURES 500
 #define READ_RETRIES 1000
+
+// A cover comes from the file: these bound what decoding it can take.
+#define COVER_BYTES (16 * 1024 * 1024)
+#define COVER_PIXELS (6000 * 6000)
 
 // The containers of video and music. A format that can name other files or addresses, such as a
 // playlist or a session description, must not be in this list.
@@ -86,6 +93,17 @@ struct WrenMedia {
     double sound_time;
     // frame[AUDIO] waits until the last samples of the old format are handed out.
     int pending_sound;
+    // Time stretching, set up only at other speeds than 1.
+    double speed;
+    AVFilterGraph *tempo;
+    AVFilterContext *tempo_source;
+    AVFilterContext *tempo_sink;
+    AVFrame *stretched;
+    // The time of the first sample that went in, and the samples that went in and came out.
+    double tempo_start;
+    int64_t tempo_in;
+    int64_t tempo_out;
+    int tempo_ended;
     SwsContext *converter;
     AVBufferPool *pool;
     size_t pool_size;
@@ -114,6 +132,15 @@ static void clear_queue(WrenMedia *m, int kind) {
     }
 
     m->queued[kind] = 0;
+}
+
+static void drop_tempo(WrenMedia *m) {
+    // Any call into avfilter loads it, so there must be a graph.
+    if (m->tempo) {
+        avfilter_graph_free(&m->tempo);
+    }
+
+    m->tempo_ended = 0;
 }
 
 static void close_input(WrenMedia *m) {
@@ -222,6 +249,8 @@ void wren_close(WrenMedia *m) {
     av_channel_layout_uninit(&m->out_layout);
     av_channel_layout_uninit(&m->in_layout);
     av_freep(&m->samples);
+    drop_tempo(m);
+    av_frame_free(&m->stretched);
     sws_free_context(&m->converter);
     av_buffer_pool_uninit(&m->pool);
     close_input(m);
@@ -277,6 +306,7 @@ WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, Wren
 
     m->check = check;
     m->opaque = opaque;
+    m->speed = 1;
 
     for (int kind = 0; kind < 2; kind++) {
         m->stream[kind] = -1;
@@ -328,8 +358,112 @@ WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, Wren
     info->frame_duration = m->frame_duration;
     info->has_video = m->stream[VIDEO] >= 0;
     info->has_audio = m->stream[AUDIO] >= 0;
+    info->width = 0;
+    info->height = 0;
+    info->codec = "";
+    info->sample_rate = 0;
+    info->bits = 0;
+
+    if (m->stream[VIDEO] >= 0) {
+        AVStream *stream = m->format->streams[m->stream[VIDEO]];
+        AVRational aspect = av_guess_sample_aspect_ratio(m->format, stream, NULL);
+        double shape = aspect.num > 0 && aspect.den > 0 ? av_q2d(aspect) : 1;
+        info->width = (int32_t)llround(FFMIN(stream->codecpar->width * shape, 32768));
+        info->height = stream->codecpar->height;
+    }
+
+    if (m->stream[AUDIO] >= 0) {
+        const AVCodecParameters *sound = m->format->streams[m->stream[AUDIO]]->codecpar;
+        const AVCodecDescriptor *codec = avcodec_descriptor_get(sound->codec_id);
+        info->codec = avcodec_get_name(sound->codec_id);
+        info->sample_rate = sound->sample_rate;
+
+        if (codec && (codec->props & AV_CODEC_PROP_LOSSLESS) && !(codec->props & AV_CODEC_PROP_LOSSY)) {
+            info->bits = sound->bits_per_raw_sample ? sound->bits_per_raw_sample : sound->bits_per_coded_sample;
+        }
+    }
 
     return m;
+}
+
+void wren_tag(const WrenMedia *m, const char *name, char *text, int32_t size) {
+    const AVDictionaryEntry *entry = NULL;
+
+    if (m->format) {
+        entry = av_dict_get(m->format->metadata, name, NULL, 0);
+
+        // Ogg files keep their tags with the sound stream.
+        if (!entry && m->stream[AUDIO] >= 0) {
+            entry = av_dict_get(m->format->streams[m->stream[AUDIO]]->metadata, name, NULL, 0);
+        }
+    }
+
+    av_strlcpy(text, entry ? entry->value : "", size);
+}
+
+static int draw_cover(const AVStream *stream, int size, uint8_t *pixels) {
+    enum AVCodecID id = stream->codecpar->codec_id;
+
+    // Still pictures only, decoded in this process.
+    if ((id != AV_CODEC_ID_MJPEG && id != AV_CODEC_ID_PNG && id != AV_CODEC_ID_BMP && id != AV_CODEC_ID_GIF &&
+         id != AV_CODEC_ID_WEBP && id != AV_CODEC_ID_TIFF) ||
+        stream->attached_pic.size <= 0 || stream->attached_pic.size > COVER_BYTES) {
+        return 0;
+    }
+
+    const AVCodec *codec = avcodec_find_decoder(id);
+    AVCodecContext *decoder = codec ? avcodec_alloc_context3(codec) : NULL;
+    AVFrame *frame = av_frame_alloc();
+    SwsContext *scaler = NULL;
+    int drawn = 0;
+
+    if (decoder && frame) {
+        decoder->max_pixels = COVER_PIXELS;
+        decoder->thread_count = 1;
+
+        if (avcodec_open2(decoder, codec, NULL) >= 0 && avcodec_send_packet(decoder, &stream->attached_pic) >= 0 &&
+            avcodec_send_packet(decoder, NULL) >= 0 && avcodec_receive_frame(decoder, frame) >= 0) {
+            int side = FFMIN(frame->width, frame->height);
+            frame->crop_left = (frame->width - side) / 2;
+            frame->crop_right = frame->width - side - frame->crop_left;
+            frame->crop_top = (frame->height - side) / 2;
+            frame->crop_bottom = frame->height - side - frame->crop_top;
+
+            if (av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED) >= 0) {
+                scaler = sws_getContext(frame->width, frame->height, frame->format, size, size, AV_PIX_FMT_BGRA,
+                                        SWS_AREA, NULL, NULL, NULL);
+            }
+
+            if (scaler) {
+                uint8_t *const rows[4] = {pixels};
+                const int pitch[4] = {size * 4};
+                drawn = sws_scale(scaler, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height,
+                                  rows, pitch) > 0;
+            }
+        }
+    }
+
+    sws_freeContext(scaler);
+    av_frame_free(&frame);
+    avcodec_free_context(&decoder);
+
+    return drawn;
+}
+
+int32_t wren_cover(WrenMedia *m, int32_t size, uint8_t *pixels) {
+    int drawn = 0;
+
+    for (unsigned i = 0; m->format && i < m->format->nb_streams; i++) {
+        AVStream *stream = m->format->streams[i];
+
+        if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) {
+            drawn = drawn || draw_cover(stream, size, pixels);
+            // It can be many megabytes, and nothing reads it again.
+            av_packet_unref(&stream->attached_pic);
+        }
+    }
+
+    return drawn;
 }
 
 // The memory that a queued packet keeps alive, which can be far more than its payload.
@@ -956,7 +1090,8 @@ static int32_t fail_sound(WrenMedia *m) {
     return WREN_FAILED;
 }
 
-int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
+// The next sound at normal speed.
+static int32_t next_sound(WrenMedia *m, WrenSound *out) {
     if (!m->decoder[AUDIO]) {
         return WREN_END;
     }
@@ -1031,6 +1166,130 @@ int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
     }
 }
 
+static int set_up_tempo(WrenMedia *m) {
+    char layout[64];
+    char source[192];
+    char tempo[32];
+    AVFilterContext *stretch = NULL;
+
+    av_channel_layout_describe(&m->out_layout, layout, sizeof(layout));
+    snprintf(source, sizeof(source), "sample_rate=%d:sample_fmt=flt:channel_layout=%s:time_base=1/%d", m->out_rate,
+             layout, m->out_rate);
+    snprintf(tempo, sizeof(tempo), "tempo=%f", m->speed);
+    m->tempo = avfilter_graph_alloc();
+
+    if (!m->tempo ||
+        avfilter_graph_create_filter(&m->tempo_source, avfilter_get_by_name("abuffer"), NULL, source, NULL,
+                                     m->tempo) < 0 ||
+        avfilter_graph_create_filter(&stretch, avfilter_get_by_name("atempo"), NULL, tempo, NULL, m->tempo) < 0 ||
+        avfilter_graph_create_filter(&m->tempo_sink, avfilter_get_by_name("abuffersink"), NULL, NULL, NULL,
+                                     m->tempo) < 0 ||
+        avfilter_link(m->tempo_source, 0, stretch, 0) < 0 || avfilter_link(stretch, 0, m->tempo_sink, 0) < 0 ||
+        avfilter_graph_config(m->tempo, NULL) < 0) {
+        drop_tempo(m);
+
+        return 0;
+    }
+
+    return 1;
+}
+
+static int feed_tempo(WrenMedia *m, const WrenSound *sound) {
+    int frames = sound->count / m->out_layout.nb_channels;
+
+    // The filter counts samples and knows no gaps, so a jump of the timestamps starts it again.
+    if (m->tempo && fabs(sound->time - m->tempo_start - (double)m->tempo_in / m->out_rate) > 0.02) {
+        drop_tempo(m);
+    }
+
+    if (!m->tempo) {
+        if (!set_up_tempo(m)) {
+            return 0;
+        }
+
+        m->tempo_start = sound->time;
+        m->tempo_in = 0;
+        m->tempo_out = 0;
+    }
+
+    AVFrame *frame = av_frame_alloc();
+    int fed = 0;
+
+    if (frame) {
+        frame->format = AV_SAMPLE_FMT_FLT;
+        frame->sample_rate = m->out_rate;
+        frame->nb_samples = frames;
+        frame->pts = m->tempo_in;
+
+        if (av_channel_layout_copy(&frame->ch_layout, &m->out_layout) >= 0 && av_frame_get_buffer(frame, 0) >= 0) {
+            memcpy(frame->data[0], sound->samples, sound->count * sizeof(float));
+            fed = av_buffersrc_add_frame(m->tempo_source, frame) >= 0;
+        }
+
+        av_frame_free(&frame);
+    }
+
+    m->tempo_in += frames;
+
+    return fed;
+}
+
+int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
+    if (m->speed == 1) {
+        return next_sound(m, out);
+    }
+
+    if (!m->stretched && !(m->stretched = av_frame_alloc())) {
+        return fail_sound(m);
+    }
+
+    for (;;) {
+        if (m->tempo) {
+            av_frame_unref(m->stretched);
+
+            if (av_buffersink_get_frame(m->tempo_sink, m->stretched) >= 0) {
+                out->samples = (const float *)m->stretched->data[0];
+                out->count = m->stretched->nb_samples * m->out_layout.nb_channels;
+                out->time = m->tempo_start + (double)m->tempo_out * m->speed / m->out_rate;
+                m->tempo_out += m->stretched->nb_samples;
+
+                return WREN_OK;
+            }
+        }
+
+        if (m->tempo_ended) {
+            return WREN_END;
+        }
+
+        WrenSound sound;
+        int32_t result = next_sound(m, &sound);
+
+        if (result == WREN_END && m->tempo) {
+            // The filter still holds the last samples.
+            m->tempo_ended = 1;
+
+            if (av_buffersrc_add_frame(m->tempo_source, NULL) >= 0) {
+                continue;
+            }
+        }
+
+        if (result != WREN_OK) {
+            return result;
+        }
+
+        if (!feed_tempo(m, &sound)) {
+            drop_tempo(m);
+
+            return fail_sound(m);
+        }
+    }
+}
+
+void wren_set_speed(WrenMedia *m, double speed) {
+    m->speed = speed;
+    drop_tempo(m);
+}
+
 int32_t wren_seek(WrenMedia *m, double seconds) {
     int32_t result = WREN_MOVED;
 
@@ -1063,6 +1322,7 @@ int32_t wren_seek(WrenMedia *m, double seconds) {
 
     av_packet_free(&m->sent);
     swr_free(&m->resampler);
+    drop_tempo(m);
     m->pending_sound = 0;
     m->has_probed = 0;
     m->at_end = 0;

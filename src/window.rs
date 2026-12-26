@@ -97,6 +97,8 @@ impl App {
         let settings = Settings {
             volume: self.volume.get(),
             muted: self.muted.get(),
+            speed: 1.0,
+            cover_size: 0,
             record: self.test.borrow().is_some(),
         };
         let session = Session::start(path, &gpu.device, renderer.wake(), settings)?;

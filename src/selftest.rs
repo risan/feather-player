@@ -130,7 +130,9 @@ impl SelfTest {
         let start = self.started.unwrap_or(self.opened);
 
         for picture in shown {
-            let difference = difference(picture.picture, picture.sound, picture.first);
+            // Both are times in the file. At another speed, the viewer sees the gap pass faster.
+            let difference =
+                difference(picture.picture, picture.sound, picture.first) / picture.speed;
             self.differences.push(difference.abs());
             self.measured += usize::from(picture.from_display);
             let mut first = String::new();
@@ -140,7 +142,7 @@ impl SelfTest {
                 first = format!(" first target={target:.3}");
 
                 if self.unconfirmed == Some(target)
-                    && picture.from_display
+                    && picture.on_screen
                     && covers(picture.picture, picture.duration, target)
                 {
                     self.unconfirmed = None;
@@ -171,6 +173,7 @@ impl SelfTest {
         let mut state = session.shared.state();
         let shown = state.shown.as_mut().map(std::mem::take).unwrap_or_default();
         let running = state.clock.running;
+        let speed = state.speed;
         let (info, ended, failed, hardware, silent) = (
             state.info,
             state.ended,
@@ -237,7 +240,7 @@ impl SelfTest {
             // Steps of the golden ratio spread the targets over the file, forwards and back.
             let part = (f64::from(self.seeks_done) * 0.618_034).fract();
             let duration = info.and_then(|info| info.duration).unwrap_or(0.0);
-            let target = part * (duration - spacing - 2.0).max(0.0);
+            let target = part * (duration - spacing * speed - 2.0).max(0.0);
             println!("seek n={} to={target:.3}", self.seeks_done);
             self.seeking_since = Some(now);
             self.unconfirmed = Some(target);
@@ -282,6 +285,7 @@ impl SelfTest {
         let state = session.shared.state();
         let (info, dropped, underruns, silent) =
             (state.info, state.dropped, state.underruns, state.silent);
+        let speed = state.speed;
         drop(state);
 
         self.differences.sort_by(f64::total_cmp);
@@ -301,7 +305,7 @@ impl SelfTest {
             playing: self.playing,
             seeks: self.seeks,
             confirmed_seeks: self.confirmed_seeks,
-            expected_pictures: info.map_or(0.0, |info| self.playing / info.frame_duration),
+            expected_pictures: info.map_or(0.0, |info| self.playing * speed / info.frame_duration),
             measured_pictures: self.measured,
             worst,
         };

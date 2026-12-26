@@ -3,7 +3,15 @@ use std::path::{Path, PathBuf};
 use std::{env, process::Command};
 
 // The FFmpeg libraries that the player uses. Their DLL names carry a version number.
-const LIBRARIES: [&str; 5] = ["avformat", "avcodec", "avutil", "swresample", "swscale"];
+// avfilter is only for other speeds than 1, and is loaded then.
+const LIBRARIES: [&str; 6] = [
+    "avfilter",
+    "avformat",
+    "avcodec",
+    "avutil",
+    "swresample",
+    "swscale",
+];
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

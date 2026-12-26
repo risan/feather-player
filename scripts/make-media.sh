@@ -13,12 +13,14 @@ STEREO=(-f lavfi -i "sine=frequency=440:beep_factor=4:sample_rate=48000" -ac 2)
 
 make() {
     local out=$1
+    local part
+    part="$(dirname "$out")/part-$(basename "$out")"
     shift
 
     if [[ ! -s $out ]]; then
         echo "making $out"
-        "${FFMPEG[@]}" "$@" "part-$out"
-        mv "part-$out" "$out"
+        "${FFMPEG[@]}" "$@" "$part"
+        mv "$part" "$out"
     fi
 }
 
@@ -153,3 +155,35 @@ make broken_picture.mkv -i whole_small.mkv -c copy -bsf:v "noise=amount=1"
 # Many tiny packets of sound: 14000 of them in little more than 1 MB.
 make many_packets.mkv -f lavfi -i "$(picture 160x90 1)" "${TONE[@]}" -t 300 -c:v libx264 -preset veryfast \
     -pix_fmt yuv420p -c:a aac -b:a 32k
+
+# A cover of many megabytes, which the player must scale down and free.
+make cover_big.jpg -f lavfi -i "nullsrc=size=3500x3500,geq=r='random(1)*255':g='random(2)*255':b='random(3)*255'" \
+    -frames:v 1 -q:v 2
+make music_big_cover.mp3 "${STEREO[@]}" -i cover_big.jpg -map 0:a -map 1:v -t 90 -c:a libmp3lame -c:v copy \
+    -id3v2_version 3 -disposition:v attached_pic
+
+# Two folders with made-up names for scripts/drive.ps1. Their sound is silent.
+SILENCE=(-f lavfi -i "anullsrc=sample_rate=48000:channel_layout=stereo")
+mkdir -p drive/Trips drive/Songs
+make drive/cover.png -f lavfi -i "gradients=size=900x900:c0=0x8fb6d9:c1=0x1f3d2b:x0=0:y0=0:x1=900:y1=900:speed=0.00001" \
+    -frames:v 1
+# video <name> <seconds> <size> <codec arguments>
+video() {
+    make "drive/Trips/$1" -f lavfi -i "$(picture "$3" 30)" "${SILENCE[@]}" -t "$2" -pix_fmt yuv420p "${@:4}"
+}
+video "Hill walk 1.mkv" 120 1280x720 -c:v libx264 -preset veryfast -c:a aac
+video "Hill walk 2.mp4" 20 640x360 -c:v libx264 -preset veryfast -c:a aac
+video "Hill walk 10.mkv" 20 1280x720 -c:v libx264 -preset veryfast -c:a aac
+video "Market day by the old harbour, a long walk in the rain.webm" 10 640x360 -c:v libvpx-vp9 -deadline realtime \
+    -cpu-used 8 -c:a libopus
+text drive/Trips/notes.txt "Not a file that plays."
+
+# song <name> <seconds> <title> <artist> <album>
+song() {
+    make "drive/Songs/$1" "${SILENCE[@]}" -i drive/cover.png -map 0:a -map 1:v -t "$2" -c:v copy \
+        -disposition:v attached_pic -metadata title="$3" -metadata artist="$4" -metadata album="$5"
+}
+song "01 Rainy Terrace.flac" 4 "Rainy Terrace" "The Paper Lanterns" "Small Hours"
+song "02 Quiet Harbour.flac" 247 "Quiet Harbour" "The Paper Lanterns" "Small Hours"
+make "drive/Songs/03 untitled recording.flac" "${SILENCE[@]}" -t 60 -c:a flac
+text "drive/Songs/04 broken take.mp3" "This is not music."

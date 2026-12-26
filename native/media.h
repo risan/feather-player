@@ -45,6 +45,13 @@ typedef struct {
     double frame_duration;
     int32_t has_video;
     int32_t has_audio;
+    // The size to show the picture at, with its pixel shape. 0 without one.
+    int32_t width;
+    int32_t height;
+    // Of the sound. `bits` is 0 for a codec that loses information. `codec` is a static string.
+    const char *codec;
+    int32_t sample_rate;
+    int32_t bits;
 } WrenInfo;
 
 typedef struct {
@@ -100,6 +107,17 @@ int32_t wren_open_audio(WrenMedia *media, int32_t rate, int32_t channels, uint32
 int32_t wren_next_picture(WrenMedia *media, WrenPicture *picture);
 void wren_picture_free(void *frame);
 int32_t wren_next_sound(WrenMedia *media, WrenSound *sound);
+
+// Copies the tag of that name, such as "title", or an empty string.
+void wren_tag(const WrenMedia *media, const char *name, char *text, int32_t size);
+
+// Writes the middle square of the cover into `pixels`, `size` rows of `size` BGRA pixels, and frees
+// the cover that the file holds. Returns 1, or 0 without a cover that can be shown.
+int32_t wren_cover(WrenMedia *media, int32_t size, uint8_t *pixels);
+
+// Stretches the sound that follows the next seek to play that much faster, at the same pitch. The
+// times of the sound stay times in the file.
+void wren_set_speed(WrenMedia *media, double speed);
 
 // Goes to the last key picture at or before `seconds`.
 int32_t wren_seek(WrenMedia *media, double seconds);

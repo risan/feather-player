@@ -69,6 +69,36 @@ fn cover_art_is_not_video() {
     assert!(info.has_audio);
 }
 
+/// A cover is cut square and scaled to its place, and the file's own copy is read only once.
+#[test]
+fn a_cover_comes_in_the_size_that_it_is_shown() {
+    let (mut media, _) =
+        Media::open(&common::media("music_big_cover.mp3"), &Stop::default()).unwrap();
+
+    let cover = media.cover(130).expect("a cover");
+
+    assert_eq!(cover.len(), 130 * 130 * 4);
+    assert!(cover.chunks(4).any(|pixel| pixel[..3] != [0, 0, 0]));
+    assert!(media.cover(130).is_none(), "the big one is still there");
+}
+
+#[test]
+fn the_tags_of_a_music_file_are_read() {
+    let path = common::media("drive/Songs/02 Quiet Harbour.flac");
+    let (media, _) = Media::open(&path, &Stop::default()).unwrap();
+    let tags = media.tags();
+
+    assert_eq!(
+        (
+            tags.title.as_str(),
+            tags.artist.as_str(),
+            tags.album.as_str()
+        ),
+        ("Quiet Harbour", "The Paper Lanterns", "Small Hours")
+    );
+    assert_eq!(tags.format, "FLAC \u{b7} 48 kHz \u{b7} 16-bit");
+}
+
 /// The sync test trusts these times, so check them against sound whose place is known.
 #[test]
 fn sound_keeps_its_place_in_time() {
@@ -94,6 +124,43 @@ fn sound_keeps_its_place_in_time() {
                 break;
             }
         }
+    }
+}
+
+/// Another speed gives more or fewer samples of the same tone: the pitch stays, and the times stay
+/// those of the file.
+#[test]
+fn another_speed_keeps_the_pitch_and_the_place() {
+    let rate = f64::from(MONO.rate);
+
+    for speed in [0.5, 1.25, 2.0] {
+        let (mut media, _) = Media::open(&common::media("onset.mkv"), &Stop::default()).unwrap();
+        assert!(media.open_audio(MONO));
+        media.set_speed(speed);
+        let mut samples = Vec::new();
+        let mut onset = None;
+
+        while let Next::Data(sound) = media.next_sound() {
+            let loud = sound.samples.iter().position(|sample| sample.abs() > 0.01);
+            onset = onset.or(loud.map(|at| sound.time + at as f64 / rate * speed));
+            samples.extend_from_slice(sound.samples);
+        }
+
+        // Ten seconds of sound, the second half of it the tone.
+        let seconds = samples.len() as f64 / rate;
+        assert!(
+            (seconds - 10.0 / speed).abs() < 0.1,
+            "{seconds} s at {speed}x"
+        );
+        let onset = onset.expect("the tone");
+        assert!((onset - 5.0).abs() < 0.05, "tone at {onset} at {speed}x");
+
+        let second = &samples[samples.len() - 44100..];
+        let waves = second
+            .windows(2)
+            .filter(|two| two[0] < 0.0 && two[1] >= 0.0);
+        let pitch = waves.count();
+        assert!((435..=445).contains(&pitch), "{pitch} Hz at {speed}x");
     }
 }
 

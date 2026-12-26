@@ -334,6 +334,8 @@ struct Segment {
     start: u64,
     frames: u64,
     time: f64,
+    /// Seconds of the file that a second of this sound covers.
+    speed: f64,
     /// False for silence that only waits for the decoder.
     moving: bool,
 }
@@ -345,7 +347,7 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn add(&mut self, frames: usize, time: f64, moving: bool) {
+    fn add(&mut self, frames: usize, time: f64, speed: f64, moving: bool) {
         if frames == 0 {
             return;
         }
@@ -354,6 +356,7 @@ impl Timeline {
             start: self.written,
             frames: frames as u64,
             time,
+            speed,
             moving,
         });
         self.written += frames as u64;
@@ -369,7 +372,7 @@ impl Timeline {
         let segment = self.segments.front()?;
         let inside = position.saturating_sub(segment.start).min(segment.frames);
         let time = match segment.moving {
-            true => segment.time + inside as f64 / f64::from(rate),
+            true => segment.time + inside as f64 / f64::from(rate) * segment.speed,
             false => segment.time,
         };
 
@@ -381,7 +384,8 @@ impl Timeline {
         let channels = usize::from(state.sound.format.channels);
         let time = state.sound.front_time;
         let frames = state.sound.pop(buffer);
-        self.add(frames, time, true);
+        let speed = state.sound.speed;
+        self.add(frames, time, speed, true);
 
         let rest = &mut buffer[frames * channels..];
         rest.fill(0.0);
@@ -406,10 +410,10 @@ impl Timeline {
         // Where no sound is due, silence is the file's own time passing.
         let moving = !sound_expected || state.audio_done || state.audio_blocked;
         let time = state.sound.front_time;
-        self.add(silent, time, moving);
+        self.add(silent, time, speed, moving);
 
         if moving {
-            state.sound.front_time += silent as f64 / f64::from(state.sound.format.rate);
+            state.sound.front_time += state.sound.span(silent as u64);
         } else {
             state.underruns += 1;
         }
@@ -475,6 +479,7 @@ impl Feed {
                     time,
                     at: moment,
                     running: moving,
+                    speed: state.sound.speed,
                 };
             }
         } else if self.moved != 0 && moment - self.moved > 1_000_000 {
@@ -658,7 +663,7 @@ mod tests {
     /// An output that has played 40 of 100 frames. It stands for a working sound card.
     fn playing() -> Feed {
         let mut feed = Feed::new(Output::silent(FORMAT));
-        feed.timeline.add(100, 1.0, true);
+        feed.timeline.add(100, 1.0, 1.0, true);
         feed.position = 40;
 
         feed

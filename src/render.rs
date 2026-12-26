@@ -480,7 +480,9 @@ fn record(state: &mut State, reached: &mut Vec<Reached>, clock: Option<Clock>) {
             duration: reached.sent.duration,
             first: reached.sent.first,
             sound: clock.at(reached.at),
+            speed: clock.speed,
             from_display: reached.from_display,
+            on_screen: reached.from_display,
         }));
     }
 
@@ -773,6 +775,7 @@ mod tests {
             time: 10.5,
             at: 25_000_000,
             running: true,
+            speed: 1.0,
         };
         record(&mut state, &mut reached, Some(clock));
 

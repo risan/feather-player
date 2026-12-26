@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use crate::audio;
-use crate::media::{Info, Media, Next, Picture, Sought, SoundFormat, Stop};
+use crate::media::{Info, Media, Next, Picture, Sought, SoundFormat, Stop, Tags};
 use crate::sys::{self, Com, Event, SECOND};
 
 /// Decoded pictures that wait for their time.
@@ -37,6 +37,8 @@ pub struct Clock {
     pub time: f64,
     pub at: i64,
     pub running: bool,
+    /// Seconds of the file that pass in a second.
+    pub speed: f64,
 }
 
 impl Clock {
@@ -45,6 +47,7 @@ impl Clock {
             time,
             at: 0,
             running: false,
+            speed: 1.0,
         }
     }
 
@@ -53,7 +56,7 @@ impl Clock {
             return self.time;
         }
 
-        self.time + (moment - self.at) as f64 / SECOND
+        self.time + (moment - self.at) as f64 / SECOND * self.speed
     }
 }
 
@@ -66,6 +69,8 @@ enum Piece {
 /// Sound between the decoder and the sound card. It is one unbroken stretch of the file, so the time
 /// of each frame follows from the time of the first.
 pub struct SoundRing {
+    /// The sound is stretched: each frame covers this many frames' worth of the file.
+    pub speed: f64,
     pieces: VecDeque<Piece>,
     frames: u64,
     pub front_time: f64,
@@ -75,6 +80,7 @@ pub struct SoundRing {
 impl SoundRing {
     pub fn new(format: SoundFormat) -> Self {
         SoundRing {
+            speed: 1.0,
             pieces: VecDeque::new(),
             frames: 0,
             front_time: 0.0,
@@ -96,8 +102,13 @@ impl SoundRing {
         self.frames
     }
 
+    /// Seconds of the file that `frames` of this sound cover.
+    pub fn span(&self, frames: u64) -> f64 {
+        frames as f64 / f64::from(self.format.rate) * self.speed
+    }
+
     pub fn seconds(&self) -> f64 {
-        self.frames as f64 / f64::from(self.format.rate)
+        self.span(self.frames)
     }
 
     /// Adds sound that starts at `time`: fills a gap with silence and drops an overlap.
@@ -105,12 +116,15 @@ impl SoundRing {
         let gap = time - (self.front_time + self.seconds());
         let mut skip = 0;
 
+        // Frames of this sound in a second of the file.
+        let rate = f64::from(self.format.rate) / self.speed;
+
         if gap > SOUND_TOLERANCE {
-            let silence = (gap * f64::from(self.format.rate)).round() as u64;
+            let silence = (gap * rate).round() as u64;
             self.pieces.push_back(Piece::Silence(silence));
             self.frames += silence;
         } else if gap < -SOUND_TOLERANCE {
-            let early = (-gap * f64::from(self.format.rate)).round() as usize * self.channels();
+            let early = (-gap * rate).round() as usize * self.channels();
             skip = early.min(samples.len());
         }
 
@@ -163,7 +177,7 @@ impl SoundRing {
         }
 
         self.frames -= done as u64;
-        self.front_time += done as f64 / f64::from(self.format.rate);
+        self.front_time += self.span(done as u64);
 
         done
     }
@@ -210,8 +224,12 @@ pub struct Shown {
     /// For the first picture after a seek or after opening: the target of that seek.
     pub first: Option<f64>,
     pub sound: f64,
-    /// Whether `at` is the display's own report, not the time of the present call.
+    /// Seconds of the file that passed in a second.
+    pub speed: f64,
+    /// Whether `at` is the display's own report, not an estimate.
     pub from_display: bool,
+    /// Whether a report of the display proves that it was on the screen.
+    pub on_screen: bool,
 }
 
 pub struct State {
@@ -225,9 +243,19 @@ pub struct State {
     resume: f64,
     stop: Stop,
     pub paused: bool,
+    pub speed: f64,
+    /// The time of the picture on the screen.
+    pub picture_time: f64,
+    /// A step to the next picture is waiting.
+    pub step: bool,
+    /// The picture moved on without the sound, which has to follow before playback goes on.
+    pub stepped: bool,
     pub volume: f32,
     pub muted: bool,
     pub info: Option<Info>,
+    pub tags: Arc<Tags>,
+    /// The cover, scaled to `Settings::cover_size`.
+    pub cover: Option<Arc<Vec<u8>>>,
     /// The graphics card decodes the picture.
     pub hardware: bool,
     pub pictures: VecDeque<Picture>,
@@ -270,9 +298,15 @@ impl State {
             resume: 0.0,
             stop,
             paused: false,
+            speed: settings.speed,
+            picture_time: 0.0,
+            step: false,
+            stepped: false,
             volume: settings.volume,
             muted: settings.muted,
             info: None,
+            tags: Arc::default(),
+            cover: None,
             hardware: false,
             pictures: VecDeque::new(),
             // Replaced by the device's format when the file is open.
@@ -307,6 +341,8 @@ impl State {
         let settings = Settings {
             volume: 1.0,
             muted: true,
+            speed: 1.0,
+            cover_size: 0,
             record: true,
         };
 
@@ -346,7 +382,10 @@ impl State {
         self.target = target;
         self.pictures.clear();
         self.sound.reset(target);
+        self.sound.speed = self.speed;
         self.clock = Clock::stopped(target);
+        self.step = false;
+        self.stepped = false;
         self.video_done = false;
         self.audio_done = false;
         self.video_blocked = false;
@@ -360,8 +399,12 @@ impl State {
     /// stays where it was, and what comes before that place is skipped. Returns that place.
     fn seek_failed(&mut self) -> f64 {
         let back = self.resume;
+
+        if (self.target - back).abs() > 1.0 {
+            self.message = Some(CANNOT_JUMP.into());
+        }
+
         self.restart_at(back);
-        self.message = Some(CANNOT_JUMP.into());
 
         back
     }
@@ -412,6 +455,9 @@ unsafe impl Send for Device {}
 pub struct Settings {
     pub volume: f32,
     pub muted: bool,
+    pub speed: f64,
+    /// The side in pixels of the square that a cover is shown in.
+    pub cover_size: u32,
     /// Keep a record of the shown pictures, for the self test.
     pub record: bool,
 }
@@ -432,6 +478,7 @@ impl Session {
         settings: Settings,
     ) -> windows::core::Result<Session> {
         let stop = Stop::default();
+        let cover_size = settings.cover_size;
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new(settings, stop.clone())),
             decode_wake: Event::new()?,
@@ -445,7 +492,7 @@ impl Session {
         let decoder_stop = stop.clone();
         let decode = std::thread::spawn(move || {
             let device = device;
-            decode_file(&decoder, &file, &device.0, &decoder_stop);
+            decode_file(&decoder, &file, &device.0, &decoder_stop, cover_size);
         });
         let player = shared.clone();
         let play = std::thread::spawn(move || audio::run(&player));
@@ -470,6 +517,9 @@ impl Session {
 
             if state.paused {
                 state.clock = Clock::stopped(state.clock.at(sys::now()));
+            } else if state.stepped {
+                let position = state.picture_time;
+                state.seek_to(position);
             }
         }
 
@@ -486,6 +536,43 @@ impl Session {
         let mut state = self.shared.state();
         let target = state.position() + seconds;
         state.seek_to(target);
+        drop(state);
+        self.shared.wake_all();
+    }
+
+    /// Plays at another speed from the current position on.
+    pub fn set_speed(&self, speed: f64) {
+        let mut state = self.shared.state();
+
+        if state.speed != speed {
+            let position = state.position();
+            state.speed = speed;
+            state.seek_to(position);
+        }
+
+        drop(state);
+        self.shared.wake_all();
+    }
+
+    /// Shows the picture after or before the one on the screen, while paused.
+    pub fn step(&self, forward: bool) {
+        let mut state = self.shared.state();
+        let Some(info) = state.info.filter(|info| info.has_video) else {
+            return;
+        };
+
+        if !state.paused || state.ended {
+            return;
+        }
+
+        if forward {
+            state.step = true;
+        } else {
+            // The middle of the picture before.
+            let target = state.picture_time - info.frame_duration / 2.0;
+            state.seek_to(target);
+        }
+
         drop(state);
         self.shared.wake_all();
     }
@@ -604,7 +691,7 @@ fn open(path: &Path, device: &ID3D11Device, stop: &Stop) -> Result<Opened, Strin
     })
 }
 
-fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop) {
+fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop, cover_size: u32) {
     // The sound format is asked through COM. Declared first, so that it is left last.
     let _com = Com::new();
 
@@ -619,11 +706,21 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop)
         Err(message) => return fail(shared, message),
     };
 
+    let tags = Arc::new(media.tags());
+    let cover = (!info.has_video)
+        .then(|| media.cover(cover_size))
+        .flatten()
+        .map(Arc::new);
+
     {
         let mut state = shared.state();
         let position = state.clock.time;
         state.sound = SoundRing::new(format);
         state.sound.reset(position);
+        state.sound.speed = state.speed;
+        media.set_speed(state.speed);
+        state.tags = tags;
+        state.cover = cover;
         state.info = Some(info);
         state.hardware = hardware;
         state.message = message.map(String::from);
@@ -633,7 +730,7 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop)
     let mut preroll = Preroll::new(0.0);
 
     loop {
-        let (serial, seek, next) = {
+        let (serial, seek, speed, next) = {
             let mut state = shared.state();
 
             if state.quit {
@@ -646,10 +743,11 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop)
                 stop.set_seek_pending(false);
             }
 
-            (state.serial, seek, wanted(&state, info))
+            (state.serial, seek, state.speed, wanted(&state, info))
         };
 
         if let Some(target) = seek {
+            media.set_speed(speed);
             let sought = media.seek(target);
             preroll = Preroll::new(target);
 
@@ -684,7 +782,7 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop)
                 match result {
                     Next::Data(sound) => {
                         let frames = sound.samples.len() / usize::from(format.channels);
-                        let end = sound.time + frames as f64 / f64::from(format.rate);
+                        let end = sound.time + state.sound.span(frames as u64);
                         state.end_time = state.end_time.max(end);
                         state.sound.push(sound.time, sound.samples);
                         state.video_blocked = false;
@@ -822,6 +920,23 @@ mod tests {
         assert_eq!(ring.frames(), 8_638_800);
     }
 
+    /// At twice the speed, each frame of stretched sound covers two frames of the file.
+    #[test]
+    fn stretched_sound_covers_more_of_the_file() {
+        let mut ring = ring(100, 1);
+        ring.speed = 2.0;
+        ring.reset(1.0);
+        ring.push(1.0, &[1.0; 10]);
+
+        assert!((ring.seconds() - 0.2).abs() < 1e-9);
+        assert_eq!(take(&mut ring, 5), vec![1.0; 5]);
+        assert!((ring.front_time - 1.1).abs() < 1e-9);
+
+        // A gap of 0.4 s of the file is 20 frames of this sound.
+        ring.push(1.6, &[1.0; 10]);
+        assert_eq!(ring.frames(), 5 + 20 + 10);
+    }
+
     /// After a seek into a gap, only what is left of the gap is silent.
     #[test]
     fn a_seek_into_a_gap_waits_for_the_rest_of_it() {
@@ -935,6 +1050,8 @@ mod tests {
         let settings = Settings {
             volume: 0.0,
             muted: true,
+            speed: 1.0,
+            cover_size: 0,
             record: false,
         };
         let session =

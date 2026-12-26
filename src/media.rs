@@ -19,12 +19,16 @@ mod ffi {
     }
 
     #[repr(C)]
-    #[derive(Default)]
     pub struct WrenInfo {
         pub duration: f64,
         pub frame_duration: f64,
         pub has_video: i32,
         pub has_audio: i32,
+        pub width: i32,
+        pub height: i32,
+        pub codec: *const c_char,
+        pub sample_rate: i32,
+        pub bits: i32,
     }
 
     #[repr(C)]
@@ -81,6 +85,9 @@ mod ffi {
         pub fn wren_next_picture(media: *mut WrenMedia, picture: *mut WrenPicture) -> i32;
         pub fn wren_picture_free(frame: *mut c_void);
         pub fn wren_next_sound(media: *mut WrenMedia, sound: *mut WrenSound) -> i32;
+        pub fn wren_tag(media: *const WrenMedia, name: *const c_char, text: *mut c_char, size: i32);
+        pub fn wren_cover(media: *mut WrenMedia, size: i32, pixels: *mut u8) -> i32;
+        pub fn wren_set_speed(media: *mut WrenMedia, speed: f64);
         pub fn wren_seek(media: *mut WrenMedia, seconds: f64) -> i32;
         pub fn wren_damage(media: *const WrenMedia) -> i32;
     }
@@ -93,6 +100,49 @@ pub struct Info {
     pub frame_duration: f64,
     pub has_video: bool,
     pub has_audio: bool,
+    /// The size to show the picture at.
+    pub size: (u32, u32),
+}
+
+/// What a music window says about its file.
+#[derive(Clone, Debug, Default)]
+pub struct Tags {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Such as "FLAC · 44.1 kHz · 16-bit".
+    pub format: String,
+}
+
+fn format_text(codec: &str, sample_rate: i32, bits: i32) -> String {
+    // The many kinds of plain samples share one name.
+    let codec = match codec.starts_with("pcm_") {
+        true => "PCM".into(),
+        false => codec.to_uppercase(),
+    };
+    let mut text = codec;
+
+    if sample_rate > 0 {
+        text += &format!(" \u{b7} {} kHz", f64::from(sample_rate) / 1000.0);
+    }
+
+    if bits > 0 {
+        text += &format!(" \u{b7} {bits}-bit");
+    }
+
+    text
+}
+
+/// A tag is text from the file: it is cut short, and shown on one line.
+fn one_line(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
+        .chars()
+        .filter(|c| *c != '\u{fffd}')
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect::<String>()
+        .trim()
+        .into()
 }
 
 /// The format that sound is converted to.
@@ -176,6 +226,8 @@ extern "C" fn check(flags: *const c_void) -> i32 {
 
 pub struct Media {
     raw: NonNull<ffi::WrenMedia>,
+    /// Codec, sample rate and bits of the sound, for `tags`.
+    sound: (String, i32, i32),
     /// C holds a pointer to its flags.
     _stop: Stop,
 }
@@ -186,7 +238,8 @@ impl Media {
             .to_str()
             .and_then(|path| CString::new(path).ok())
             .ok_or("The file name cannot be read")?;
-        let mut info = ffi::WrenInfo::default();
+        // SAFETY: WrenInfo holds only numbers and a pointer, for which zero is a valid value.
+        let mut info: ffi::WrenInfo = unsafe { std::mem::zeroed() };
         let mut error = [0 as c_char; 256];
         // SAFETY: `path` is NUL terminated, and `info` and `error` are writable for the given size.
         // The flags live as long as the Media, which keeps a clone of `stop`.
@@ -205,15 +258,24 @@ impl Media {
             let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
             return Err(error.to_string_lossy().into_owned());
         };
+        // SAFETY: wren_open sets `codec` to a static NUL terminated string.
+        let codec = unsafe { std::ffi::CStr::from_ptr(info.codec) };
+        let sound = (
+            codec.to_string_lossy().into_owned(),
+            info.sample_rate,
+            info.bits,
+        );
         let info = Info {
             duration: (info.duration > 0.0).then_some(info.duration),
             frame_duration: info.frame_duration,
             has_video: info.has_video != 0,
             has_audio: info.has_audio != 0,
+            size: (info.width.max(0) as u32, info.height.max(0) as u32),
         };
 
         let media = Media {
             raw,
+            sound,
             _stop: stop.clone(),
         };
 
@@ -244,6 +306,49 @@ impl Media {
         };
 
         result >= 0
+    }
+
+    fn tag(&self, name: &std::ffi::CStr) -> String {
+        let mut text = [0_u8; 512];
+        // SAFETY: `raw` is open, `name` is NUL terminated, and `text` is writable for its size.
+        unsafe {
+            ffi::wren_tag(
+                self.raw.as_ptr(),
+                name.as_ptr(),
+                text.as_mut_ptr().cast(),
+                text.len() as i32,
+            )
+        };
+        let length = text.iter().position(|byte| *byte == 0).unwrap_or(0);
+
+        one_line(&text[..length])
+    }
+
+    pub fn tags(&self) -> Tags {
+        let (codec, sample_rate, bits) = &self.sound;
+
+        Tags {
+            title: self.tag(c"title"),
+            artist: self.tag(c"artist"),
+            album: self.tag(c"album"),
+            format: format_text(codec, *sample_rate, *bits),
+        }
+    }
+
+    /// The cover as `size` rows of `size` BGRA pixels. It can be asked once: the file's own copy is
+    /// freed.
+    pub fn cover(&mut self, size: u32) -> Option<Vec<u8>> {
+        let mut pixels = vec![0; size as usize * size as usize * 4];
+        // SAFETY: `raw` is open, and `pixels` has the room for `size` squared pixels.
+        let drawn = unsafe { ffi::wren_cover(self.raw.as_ptr(), size as i32, pixels.as_mut_ptr()) };
+
+        (drawn == 1).then_some(pixels)
+    }
+
+    /// Takes effect at the next seek.
+    pub fn set_speed(&mut self, speed: f64) {
+        // SAFETY: `raw` is open.
+        unsafe { ffi::wren_set_speed(self.raw.as_ptr(), speed) };
     }
 
     pub fn next_picture(&mut self) -> Next<Picture> {
@@ -395,3 +500,24 @@ impl Drop for Picture {
 // SAFETY: a picture owns references to its buffers, which FFmpeg counts atomically, and nothing
 // changes them after it is handed out. So it can be read and freed on any thread.
 unsafe impl Send for Picture {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_format_line_names_what_the_file_says() {
+        assert_eq!(
+            format_text("flac", 44100, 16),
+            "FLAC \u{b7} 44.1 kHz \u{b7} 16-bit"
+        );
+        assert_eq!(format_text("mp3", 48000, 0), "MP3 \u{b7} 48 kHz");
+        assert_eq!(format_text("pcm_s24le", 0, 24), "PCM \u{b7} 24-bit");
+    }
+
+    #[test]
+    fn a_tag_is_one_short_line() {
+        assert_eq!(one_line(b" A\r\nB\t\xff "), "A  B");
+        assert_eq!(one_line(&[b'x'; 300]).len(), 200);
+    }
+}
