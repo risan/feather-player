@@ -132,6 +132,11 @@
 - Seen once: the close button did not end Feather within 5 s in `drive.ps1`. 169 closes after that worked.
   A failed check now says whether the window is still there or only the process.
 
+## Decided by the user for the first release
+- AVS3 video stays out: a rare format that needs one more library.
+- The folders of the PC stay out of the program: `scripts\build-release.ps1`, a setting in FFmpeg's `build.sh`,
+  and a check in `scripts\sign.ps1`.
+
 ## Left open
 - For slice 5: `src/languages.txt` was made from the iso-codes package (LGPL 2.1 or later). Name it in
   the notices, next to FFmpeg.
