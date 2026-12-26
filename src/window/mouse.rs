@@ -1,0 +1,465 @@
+//! What the mouse does, over the client area and over the title bar that Windows asks about.
+
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::{App, DRAG_TIMER, Grab, IDLE_TIMER, LABEL_TIMER, TOOLTIP_TIMER};
+use crate::input::{Command, VOLUME_STEP};
+use crate::layout::{self, Kind, Layout, Part, SPEEDS};
+use crate::sys::{self, SECOND};
+
+/// Milliseconds that the controls of a video stay after the mouse stops.
+const IDLE: u32 = 2000;
+const TOOLTIP: u32 = 500;
+/// The shortest time between two jumps while the seek bar is dragged.
+const DRAG: u32 = 100;
+/// Rows that one notch of the wheel scrolls the list.
+const WHEEL_ROWS: f32 = 2.0;
+
+fn low_high(lparam: LPARAM) -> (i32, i32) {
+    (
+        i32::from(lparam.0 as i16),
+        i32::from((lparam.0 >> 16) as i16),
+    )
+}
+
+/// The caption button of a code of WM_NCHITTEST.
+fn caption(code: WPARAM) -> Option<Part> {
+    match code.0 as u32 {
+        HTMINBUTTON => Some(Part::Minimize),
+        HTMAXBUTTON => Some(Part::Maximize),
+        HTCLOSE => Some(Part::Close),
+        _ => None,
+    }
+}
+
+/// The speed of the menu under a point, while the menu is open.
+fn choice(layout: &Layout, x: f32, y: f32) -> (bool, Option<usize>) {
+    let Some(button) = layout.part(Part::Speed) else {
+        return (false, None);
+    };
+    let menu = layout::menu(button, layout.stage.bottom);
+    let index = (0..SPEEDS.len()).find(|index| layout::menu_item(menu, *index).contains(x, y));
+
+    (menu.contains(x, y), index)
+}
+
+impl App {
+    fn point(&self, x: i32, y: i32) -> (f32, f32) {
+        let scale = 96.0 / self.dpi();
+
+        (x as f32 * scale, y as f32 * scale)
+    }
+
+    fn client_point(&self, lparam: LPARAM) -> (f32, f32) {
+        let (x, y) = low_high(lparam);
+
+        self.point(x, y)
+    }
+
+    /// Asks for a message when the mouse leaves. Only while it is really there: otherwise Windows
+    /// would say at once that it left.
+    fn watch_leave(&self, title: bool) {
+        if self.pointer_over().is_none() {
+            return;
+        }
+
+        let mut watch = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: if title {
+                TME_LEAVE | TME_NONCLIENT
+            } else {
+                TME_LEAVE
+            },
+            hwndTrack: self.window,
+            dwHoverTime: 0,
+        };
+        // SAFETY: the structure is complete.
+        unsafe { TrackMouseEvent(&mut watch).ok() };
+    }
+
+    /// Notes what the mouse is over, and starts the wait for its tooltip.
+    fn hover(&self, part: Option<Part>, row: Option<usize>) {
+        let changed = {
+            let mut ui = self.ui.borrow_mut();
+            let changed = ui.hover != part || ui.list_hover != row;
+            ui.hover = part;
+            ui.list_hover = row;
+
+            if changed {
+                ui.tooltip = None;
+            }
+
+            changed
+        };
+
+        if !changed {
+            return;
+        }
+
+        match part {
+            Some(_) => self.set_timer(TOOLTIP_TIMER, TOOLTIP),
+            None => self.stop_timer(TOOLTIP_TIMER),
+        }
+    }
+
+    fn stir(&self) {
+        self.ui.borrow_mut().moved = true;
+        self.set_timer(IDLE_TIMER, IDLE);
+    }
+
+    pub(super) fn mouse_move(&self, lparam: LPARAM) {
+        let (x, y) = self.client_point(lparam);
+
+        // Windows also sends this when the window changes under a mouse that rests.
+        if self.ui.borrow().pointer == (x, y) {
+            return;
+        }
+
+        self.ui.borrow_mut().pointer = (x, y);
+        self.watch_leave(false);
+        let layout = self.layout();
+        let grab = self.ui.borrow().grab;
+
+        match grab {
+            Some(Grab::Seek { sought, .. }) => {
+                if let Some(rect) = layout.part(Part::Seek) {
+                    let fraction = layout::fraction(Part::Seek, rect, x);
+                    self.ui.borrow_mut().grab = Some(Grab::Seek { fraction, sought });
+
+                    if sys::now() - sought >= i64::from(DRAG) * (SECOND as i64 / 1000) {
+                        self.drag_seek();
+                    } else {
+                        self.set_timer(DRAG_TIMER, DRAG);
+                    }
+                }
+            }
+            Some(Grab::Volume) => self.drag_volume(&layout, x),
+            Some(Grab::Picture {
+                x: from_x,
+                y: from_y,
+                ..
+            }) => {
+                // SAFETY: a plain query.
+                let slack = unsafe { GetSystemMetrics(SM_CXDRAG) } as f32;
+
+                if (x - from_x).abs().max((y - from_y).abs()) > slack
+                    && self.windowed.get().is_none()
+                {
+                    self.move_window();
+                    return;
+                }
+            }
+            Some(Grab::Button) | None => {}
+        }
+
+        let (menu, row) = {
+            let ui = self.ui.borrow();
+            let menu = ui.menu.map(|_| choice(&layout, x, y));
+            let row = layout.list.and_then(|list| {
+                layout::row_at(list, y, ui.scroll, self.files.borrow().names.len())
+            });
+
+            (menu, row)
+        };
+        let part = match menu {
+            Some((true, index)) => index.map(Part::Choice),
+            _ => layout.at(x, y),
+        };
+
+        if let Some(Part::Choice(index)) = part {
+            self.ui.borrow_mut().menu = Some(index);
+        }
+
+        self.hover(part, row.filter(|_| part == Some(Part::List)));
+        self.stir();
+        self.refresh();
+    }
+
+    /// Lets Windows move the window with the mouse, as it does for the title bar.
+    fn move_window(&self) {
+        self.ui.borrow_mut().grab = None;
+        let mut point = POINT::default();
+        // SAFETY: `point` is writable. The capture is this thread's, and the message starts the
+        // usual move of the window.
+        unsafe {
+            ReleaseCapture().ok();
+            GetCursorPos(&mut point).ok();
+            let place = (point.y << 16) | (point.x & 0xffff);
+            SendMessageW(
+                self.window,
+                WM_NCLBUTTONDOWN,
+                Some(WPARAM(HTCAPTION as usize)),
+                Some(LPARAM(place as isize)),
+            );
+        }
+    }
+
+    pub(super) fn drag_seek(&self) {
+        let fraction = match &mut self.ui.borrow_mut().grab {
+            Some(Grab::Seek { fraction, sought }) => {
+                *sought = sys::now();
+
+                *fraction
+            }
+            _ => return,
+        };
+        self.seek_fraction(fraction);
+    }
+
+    fn drag_volume(&self, layout: &Layout, x: f32) {
+        if let Some(rect) = layout.part(Part::Volume) {
+            let volume = layout::fraction(Part::Volume, rect, x) as f32;
+            self.set_volume(volume, false);
+        }
+    }
+
+    pub(super) fn mouse_down(&self, lparam: LPARAM, double: bool) {
+        let (x, y) = self.client_point(lparam);
+        let layout = self.layout();
+        let in_menu = {
+            let mut ui = self.ui.borrow_mut();
+            ui.pointer = (x, y);
+            // The ring of the keyboard goes when the mouse takes over.
+            ui.focus = None;
+            ui.tooltip = None;
+
+            ui.menu.map(|_| choice(&layout, x, y).0)
+        };
+
+        match in_menu {
+            Some(true) => {
+                self.hold(Grab::Button, None);
+                return;
+            }
+            // A click beside the menu only closes it.
+            Some(false) => {
+                self.ui.borrow_mut().menu = None;
+                self.refresh();
+                return;
+            }
+            None => {}
+        }
+
+        let video = self.playing().0 == Kind::Video;
+
+        match layout.at(x, y) {
+            Some(Part::Seek) => {
+                if let (Some(rect), Some(_)) = (layout.part(Part::Seek), self.playing().1) {
+                    let fraction = layout::fraction(Part::Seek, rect, x);
+                    self.hold(
+                        Grab::Seek {
+                            fraction,
+                            sought: 0,
+                        },
+                        None,
+                    );
+                    self.drag_seek();
+                }
+            }
+            Some(Part::Volume) => {
+                self.hold(Grab::Volume, None);
+                self.drag_volume(&layout, x);
+            }
+            Some(part) => self.hold(Grab::Button, Some(part)),
+            None => {
+                // The first click of a double click has played or paused. This undoes it.
+                if double && video {
+                    self.command(Command::TogglePlay);
+                    self.command(Command::FullScreen);
+                }
+
+                let click = video && !double;
+                self.hold(Grab::Picture { x, y, click }, None);
+            }
+        }
+
+        self.refresh();
+    }
+
+    fn hold(&self, grab: Grab, pressed: Option<Part>) {
+        {
+            let mut ui = self.ui.borrow_mut();
+            ui.grab = Some(grab);
+            ui.pressed = pressed;
+        }
+
+        // SAFETY: the window is live.
+        unsafe { SetCapture(self.window) };
+    }
+
+    pub(super) fn mouse_up(&self, lparam: LPARAM) {
+        let (x, y) = self.client_point(lparam);
+        let layout = self.layout();
+        // Taken before the capture goes, which clears them.
+        let (grab, pressed) = {
+            let mut ui = self.ui.borrow_mut();
+
+            (ui.grab.take(), ui.pressed.take())
+        };
+        // SAFETY: fails only when this thread has no capture.
+        unsafe { ReleaseCapture().ok() };
+
+        match grab {
+            Some(Grab::Seek { fraction, .. }) => {
+                self.stop_timer(DRAG_TIMER);
+                self.seek_fraction(fraction);
+            }
+            Some(Grab::Button) => {
+                let menu_open = self.ui.borrow().menu.is_some();
+
+                if menu_open && pressed.is_none() {
+                    if let Some(index) = choice(&layout, x, y).1 {
+                        self.activate(Part::Choice(index));
+                    }
+                } else if let Some(part) = pressed.filter(|part| layout.at(x, y) == Some(*part)) {
+                    if part == Part::List {
+                        let count = self.files.borrow().names.len();
+                        let scroll = self.ui.borrow().scroll;
+                        let row = layout
+                            .list
+                            .and_then(|list| layout::row_at(list, y, scroll, count));
+
+                        if let Some(row) = row {
+                            self.start(row);
+                        }
+                    } else {
+                        self.activate(part);
+                    }
+                }
+            }
+            Some(Grab::Picture { click: true, .. }) if layout.at(x, y).is_none() => {
+                self.command(Command::TogglePlay);
+            }
+            Some(Grab::Picture { .. } | Grab::Volume) | None => {}
+        }
+
+        self.refresh();
+    }
+
+    pub(super) fn capture_lost(&self) {
+        {
+            let mut ui = self.ui.borrow_mut();
+            ui.grab = None;
+            ui.pressed = None;
+        }
+
+        self.refresh();
+    }
+
+    pub(super) fn mouse_left(&self) {
+        let mut point = POINT::default();
+        let mut window = RECT::default();
+
+        // The mouse also "leaves" the client area for the title bar, which is still the window.
+        // SAFETY: both are writable.
+        let inside = unsafe {
+            GetCursorPos(&mut point).is_ok()
+                && GetWindowRect(self.window, &mut window).is_ok()
+                && WindowFromPoint(point) == self.window
+        };
+
+        if inside || self.ui.borrow().grab.is_some() {
+            return;
+        }
+
+        self.hover(None, None);
+        {
+            let mut ui = self.ui.borrow_mut();
+            ui.moved = false;
+            // Not where any later move can be.
+            ui.pointer = (-1.0, -1.0);
+        }
+        self.stop_timer(IDLE_TIMER);
+        self.refresh();
+    }
+
+    pub(super) fn title_move(&self, code: WPARAM, lparam: LPARAM) {
+        let (x, y) = low_high(lparam);
+        let mut point = POINT { x, y };
+        // SAFETY: `point` is writable.
+        let _ = unsafe { ScreenToClient(self.window, &mut point) };
+        let place = self.point(point.x, point.y);
+
+        if self.ui.borrow().pointer == place {
+            return;
+        }
+
+        self.ui.borrow_mut().pointer = place;
+        self.watch_leave(true);
+        self.hover(caption(code), None);
+        self.stir();
+        self.refresh();
+    }
+
+    /// The caption buttons are drawn by Wren, so it presses them too.
+    pub(super) fn title_down(&self, code: WPARAM) -> Option<LRESULT> {
+        let part = caption(code)?;
+        self.ui.borrow_mut().pressed = Some(part);
+        self.refresh();
+
+        Some(LRESULT(0))
+    }
+
+    pub(super) fn title_up(&self, code: WPARAM) -> Option<LRESULT> {
+        let part = caption(code)?;
+        let pressed = self.ui.borrow_mut().pressed.take();
+
+        if pressed == Some(part) {
+            self.activate(part);
+        }
+
+        self.refresh();
+
+        Some(LRESULT(0))
+    }
+
+    pub(super) fn wheel(&self, wparam: WPARAM, lparam: LPARAM) {
+        let (x, y) = low_high(lparam);
+        let mut point = POINT { x, y };
+        // SAFETY: `point` is writable.
+        let _ = unsafe { ScreenToClient(self.window, &mut point) };
+        let (x, y) = self.point(point.x, point.y);
+        let notches = f32::from((wparam.0 >> 16) as i16) / WHEEL_DELTA as f32;
+        let layout = self.layout();
+
+        match layout.list.filter(|list| list.contains(x, y)) {
+            Some(list) => {
+                let count = self.files.borrow().names.len();
+                let mut ui = self.ui.borrow_mut();
+                let scroll = ui.scroll - notches * WHEEL_ROWS * layout::LIST_ROW;
+                ui.scroll = layout::clamp_scroll(list, scroll, count);
+                ui.list_hover = layout::row_at(list, y, ui.scroll, count);
+                ui.tooltip = None;
+            }
+            None => {
+                self.stop_timer(LABEL_TIMER);
+                self.command(Command::Volume(VOLUME_STEP * notches));
+            }
+        }
+
+        self.refresh();
+    }
+
+    pub(super) fn set_cursor_if_over(&self) {
+        let Some(point) = self.pointer_over() else {
+            return;
+        };
+        let (x, y) = self.point(point.x, point.y);
+        let hidden = !self.ui.borrow().shown && !self.layout().title.contains(x, y);
+        // SAFETY: the standard arrow always exists.
+        unsafe {
+            let arrow = LoadCursorW(None, IDC_ARROW).ok();
+            SetCursor(if hidden { None } else { arrow });
+        }
+    }
+
+    /// Whether WM_SETCURSOR asks for the cursor over a video whose controls are hidden.
+    pub(super) fn hides_cursor(&self, lparam: LPARAM) -> bool {
+        u32::from(lparam.0 as u16) == HTCLIENT && !self.ui.borrow().shown
+    }
+}

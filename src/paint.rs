@@ -1,0 +1,1149 @@
+//! Draws the window's own parts with Direct2D, over the picture or instead of one.
+
+use std::sync::Arc;
+
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
+use windows::core::{Interface, PCWSTR, Result, w};
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::layout::{self, Kind, Layout, Part, Rect, SPEEDS};
+use crate::media::Tags;
+use crate::video::Gpu;
+
+/// The files of the list and the name of where they are.
+#[derive(Default)]
+pub struct Files {
+    pub folder: String,
+    pub names: Vec<String>,
+}
+
+/// What the window wants to be seen, besides what the player knows.
+#[derive(Clone, Default)]
+pub struct View {
+    /// The file's name. Empty without a file.
+    pub name: String,
+    pub full_screen: bool,
+    pub maximized: bool,
+    pub files: Arc<Files>,
+    pub current: usize,
+    pub list: bool,
+    pub scroll: f32,
+    pub list_hover: Option<usize>,
+    pub list_focus: Option<usize>,
+    /// Whether the controls of a video are wanted. Everything else always shows its own.
+    pub shown: bool,
+    /// Controls fade, unless Windows has animations turned off.
+    pub fade: bool,
+    pub hover: Option<Part>,
+    pub pressed: Option<Part>,
+    pub focus: Option<Part>,
+    /// Where the mouse is, across the window.
+    pub pointer: f32,
+    /// Where the seek bar is being dragged to.
+    pub drag: Option<f64>,
+    /// The speed that is highlighted, while the speed menu is open.
+    pub menu: Option<usize>,
+    pub tooltip: Option<Part>,
+    /// Says what a key did, while the controls do not.
+    pub label: Option<String>,
+    pub time_left: bool,
+    pub volume: f32,
+    pub muted: bool,
+    pub speed: f64,
+}
+
+/// What the player knows at the moment of drawing.
+#[derive(Clone, Default)]
+pub struct Playback {
+    pub kind: Kind,
+    pub duration: Option<f64>,
+    pub position: f64,
+    /// Play starts it: it is paused or at its end.
+    pub stopped: bool,
+    pub message: String,
+    pub tags: Arc<Tags>,
+    pub cover: Option<Arc<Vec<u8>>>,
+}
+
+const fn colour(rgba: u32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: (rgba >> 24) as f32 / 255.0,
+        g: (rgba >> 16 & 0xff) as f32 / 255.0,
+        b: (rgba >> 8 & 0xff) as f32 / 255.0,
+        a: (rgba & 0xff) as f32 / 255.0,
+    }
+}
+
+const BACKGROUND: D2D1_COLOR_F = colour(0x121110ff);
+const PANEL: D2D1_COLOR_F = colour(0x1a1917ff);
+const POPUP: D2D1_COLOR_F = colour(0x1f1d1bf5);
+const TEXT: D2D1_COLOR_F = colour(0xf0ede8ff);
+const TITLE: D2D1_COLOR_F = colour(0xd8d4ccff);
+const WHITE: D2D1_COLOR_F = colour(0xffffffff);
+const DIM: D2D1_COLOR_F = colour(0xa19b92ff);
+const ACCENT: D2D1_COLOR_F = colour(0xe9a44cff);
+const LINE: D2D1_COLOR_F = colour(0xffffff14);
+
+fn area(rect: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Middle,
+}
+
+struct Formats {
+    body: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    heading: IDWriteTextFormat,
+    button: IDWriteTextFormat,
+    key: IDWriteTextFormat,
+    title: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+    large_icon: IDWriteTextFormat,
+    small_icon: IDWriteTextFormat,
+    note: IDWriteTextFormat,
+}
+
+/// The glyphs of the icon font. Windows 10 has the older font, without some of the filled ones.
+struct Glyphs {
+    play: &'static str,
+    pause: &'static str,
+    previous: &'static str,
+    next: &'static str,
+}
+
+const FLUENT: Glyphs = Glyphs {
+    play: "\u{f5b0}",
+    pause: "\u{f8ae}",
+    previous: "\u{f8ac}",
+    next: "\u{f8ad}",
+};
+const MDL2: Glyphs = Glyphs {
+    play: "\u{f5b0}",
+    pause: "\u{e769}",
+    previous: "\u{e892}",
+    next: "\u{e893}",
+};
+
+fn has_family(fonts: &IDWriteFactory, name: PCWSTR) -> bool {
+    let mut collection = None;
+    let mut index = 0;
+    let mut exists = Default::default();
+
+    // SAFETY: the pointers are writable and the name is a static string.
+    unsafe {
+        fonts
+            .GetSystemFontCollection(&mut collection, false)
+            .and_then(|()| match &collection {
+                Some(collection) => collection.FindFamilyName(name, &mut index, &mut exists),
+                None => Ok(()),
+            })
+            .is_ok()
+            && exists.as_bool()
+    }
+}
+
+fn format(
+    fonts: &IDWriteFactory,
+    family: PCWSTR,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> Result<IDWriteTextFormat> {
+    // SAFETY: plain creation calls with valid arguments.
+    unsafe {
+        let format = fonts.CreateTextFormat(
+            family,
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("en-us"),
+        )?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            ..Default::default()
+        };
+        format.SetTrimming(&trimming, &fonts.CreateEllipsisTrimmingSign(&format)?)?;
+
+        Ok(format)
+    }
+}
+
+/// A darkening from the top or the bottom of the picture, behind the controls.
+fn shade(context: &ID2D1DeviceContext, stops: &[(f32, u32)]) -> Result<ID2D1LinearGradientBrush> {
+    let stops: Vec<D2D1_GRADIENT_STOP> = stops
+        .iter()
+        .map(|(position, rgba)| D2D1_GRADIENT_STOP {
+            position: *position,
+            color: colour(*rgba),
+        })
+        .collect();
+
+    // SAFETY: the stops are a complete list, and the collection lives as long as the brush.
+    unsafe {
+        let stops = context.CreateGradientStopCollection(
+            &stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+        )?;
+        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
+
+        context.CreateLinearGradientBrush(
+            &line,
+            None,
+            &stops.cast::<ID2D1GradientStopCollection>()?,
+        )
+    }
+}
+
+pub struct Painter {
+    context: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    fonts: IDWriteFactory,
+    formats: Formats,
+    glyphs: Glyphs,
+    top_shade: ID2D1LinearGradientBrush,
+    bottom_shade: ID2D1LinearGradientBrush,
+    /// The cover's pixels and the brush that draws them.
+    cover: Option<(Arc<Vec<u8>>, ID2D1BitmapBrush1)>,
+    target: Option<ID2D1Bitmap1>,
+}
+
+impl Painter {
+    pub fn new(gpu: &Gpu) -> Result<Painter> {
+        // SAFETY: plain creation calls with valid arguments. The objects keep their parents alive.
+        let (context, brush, fonts) = unsafe {
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let device = factory.CreateDevice(&gpu.device.cast::<IDXGIDevice>()?)?;
+            let context = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let brush = context.CreateSolidColorBrush(&TEXT, None)?;
+            let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            (context, brush, fonts)
+        };
+        let text = match has_family(&fonts, w!("Segoe UI Variable Text")) {
+            true => w!("Segoe UI Variable Text"),
+            false => w!("Segoe UI"),
+        };
+        let (icons, glyphs) = match has_family(&fonts, w!("Segoe Fluent Icons")) {
+            true => (w!("Segoe Fluent Icons"), FLUENT),
+            false => (w!("Segoe MDL2 Assets"), MDL2),
+        };
+        let regular = DWRITE_FONT_WEIGHT_NORMAL;
+        let bold = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+        let formats = Formats {
+            body: format(&fonts, text, 13.0, regular)?,
+            small: format(&fonts, text, 12.0, regular)?,
+            heading: format(&fonts, text, 12.0, bold)?,
+            button: format(&fonts, text, 13.0, bold)?,
+            key: format(&fonts, text, 11.0, regular)?,
+            title: format(&fonts, text, 21.0, bold)?,
+            icon: format(&fonts, icons, 16.0, regular)?,
+            large_icon: format(&fonts, icons, 19.0, regular)?,
+            small_icon: format(&fonts, icons, 10.0, regular)?,
+            note: format(&fonts, icons, 40.0, regular)?,
+        };
+        let top_shade = shade(
+            &context,
+            &[
+                (0.0, 0x000000dd),
+                (0.45, 0x000000aa),
+                (0.78, 0x00000044),
+                (1.0, 0x00000000),
+            ],
+        )?;
+        let bottom_shade = shade(
+            &context,
+            &[(0.0, 0x00000000), (0.55, 0x000000cc), (1.0, 0x000000cc)],
+        )?;
+
+        Ok(Painter {
+            context,
+            brush,
+            fonts,
+            formats,
+            glyphs,
+            top_shade,
+            bottom_shade,
+            cover: None,
+            target: None,
+        })
+    }
+
+    /// Releases the hold on the back buffer, which a resize needs.
+    pub fn release_target(&mut self) {
+        self.target = None;
+    }
+
+    /// Draws over `back_buffer`. `controls` is how solid the controls of a video are, from 0 to 1,
+    /// and `picture` whether a picture is under them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        back_buffer: &ID3D11Texture2D,
+        dpi: f32,
+        view: &View,
+        playback: &Playback,
+        layout: &Layout,
+        controls: f32,
+        picture: bool,
+    ) -> Result<()> {
+        // SAFETY: the bitmap wraps the back buffer until `release_target`, and every draw happens
+        // between BeginDraw and EndDraw.
+        unsafe {
+            if self.target.is_none() {
+                let properties = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    ..Default::default()
+                };
+                let surface: IDXGISurface = back_buffer.cast()?;
+                self.target = Some(
+                    self.context
+                        .CreateBitmapFromDxgiSurface(&surface, Some(&properties))?,
+                );
+            }
+
+            self.context.SetTarget(self.target.as_ref().unwrap());
+            self.context.SetDpi(dpi, dpi);
+            self.context.BeginDraw();
+
+            if !picture {
+                let black = matches!(playback.kind, Kind::Video | Kind::Opening);
+                let background = if black {
+                    colour(0x000000ff)
+                } else {
+                    BACKGROUND
+                };
+                self.context.Clear(Some(&background));
+            }
+        }
+
+        let result = self.parts(view, playback, layout, controls);
+
+        // SAFETY: ends the drawing begun above.
+        unsafe {
+            let ended = self.context.EndDraw(None, None);
+            self.context.SetTarget(None);
+
+            result.and(ended)
+        }
+    }
+
+    fn parts(
+        &mut self,
+        view: &View,
+        playback: &Playback,
+        layout: &Layout,
+        controls: f32,
+    ) -> Result<()> {
+        let video = playback.kind == Kind::Video;
+        let opacity = if video { controls } else { 1.0 };
+
+        match playback.kind {
+            Kind::Empty => self.empty(view, layout)?,
+            Kind::Music => self.music(view, playback, layout)?,
+            Kind::Video | Kind::Opening => {}
+        }
+
+        self.title_bar(view, layout, opacity);
+
+        if opacity > 0.0 {
+            if video {
+                let stage = layout.stage;
+                let top = Rect {
+                    top: (stage.bottom - 104.0).max(stage.top),
+                    ..stage
+                };
+                self.gradient(&self.bottom_shade.clone(), top, opacity);
+            }
+
+            self.controls(view, playback, layout, opacity)?;
+        }
+
+        if video && !playback.message.is_empty() {
+            let lift = if opacity > 0.0 { 96.0 } else { 40.0 };
+            let middle = (layout.stage.left + layout.stage.right) / 2.0;
+            let width = self.width(&playback.message, &self.formats.body)? + 20.0;
+            let pill = Rect::new(
+                middle - width / 2.0,
+                layout.stage.bottom - lift,
+                width,
+                24.0,
+            );
+            self.round(pill, 4.0, colour(0x000000cc));
+            self.text(
+                &playback.message,
+                &self.formats.body,
+                pill,
+                TEXT,
+                Align::Middle,
+            );
+        }
+
+        if let Some(list) = layout.list {
+            self.list(view, list);
+        }
+
+        if let Some(label) = &view.label {
+            let width = self.width(label, &self.formats.body)? + 20.0;
+            let pill = Rect::new(12.0, layout.title.bottom + 8.0, width, 26.0);
+            self.round(pill, 4.0, colour(0x000000cc));
+            self.text(label, &self.formats.body, pill, WHITE, Align::Middle);
+        }
+
+        if opacity > 0.0 {
+            if let (Some(highlighted), Some(button)) = (view.menu, layout.part(Part::Speed)) {
+                self.menu(view, layout, button, highlighted);
+            }
+
+            self.tooltip(view, playback, layout)?;
+        }
+
+        Ok(())
+    }
+
+    fn fill(&self, rect: Rect, colour: D2D1_COLOR_F) {
+        // SAFETY: between BeginDraw and EndDraw, as for every call of this kind below.
+        unsafe {
+            self.brush.SetColor(&colour);
+            self.context.FillRectangle(&area(rect), &self.brush);
+        }
+    }
+
+    fn round(&self, rect: Rect, radius: f32, colour: D2D1_COLOR_F) {
+        let shape = D2D1_ROUNDED_RECT {
+            rect: area(rect),
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        // SAFETY: see `fill`.
+        unsafe {
+            self.brush.SetColor(&colour);
+            self.context.FillRoundedRectangle(&shape, &self.brush);
+        }
+    }
+
+    fn outline(&self, rect: Rect, radius: f32, colour: D2D1_COLOR_F, width: f32) {
+        let half = width / 2.0;
+        let shape = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left + half,
+                top: rect.top + half,
+                right: rect.right - half,
+                bottom: rect.bottom - half,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        // SAFETY: see `fill`.
+        unsafe {
+            self.brush.SetColor(&colour);
+            self.context
+                .DrawRoundedRectangle(&shape, &self.brush, width, None);
+        }
+    }
+
+    fn dot(&self, x: f32, y: f32, radius: f32, colour: D2D1_COLOR_F) {
+        let shape = D2D1_ELLIPSE {
+            point: Vector2 { x, y },
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        // SAFETY: see `fill`.
+        unsafe {
+            self.brush.SetColor(&colour);
+            self.context.FillEllipse(&shape, &self.brush);
+        }
+    }
+
+    fn gradient(&self, brush: &ID2D1LinearGradientBrush, rect: Rect, opacity: f32) {
+        // SAFETY: see `fill`.
+        unsafe {
+            brush.SetStartPoint(Vector2 {
+                x: 0.0,
+                y: rect.top,
+            });
+            brush.SetEndPoint(Vector2 {
+                x: 0.0,
+                y: rect.bottom,
+            });
+            brush.SetOpacity(opacity);
+            self.context.FillRectangle(&area(rect), brush);
+        }
+    }
+
+    fn text(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        rect: Rect,
+        colour: D2D1_COLOR_F,
+        align: Align,
+    ) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let alignment = match align {
+            Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            Align::Middle => DWRITE_TEXT_ALIGNMENT_CENTER,
+        };
+
+        // SAFETY: see `fill`.
+        unsafe {
+            // Only fails for a value that is not an alignment.
+            format.SetTextAlignment(alignment).ok();
+            self.brush.SetColor(&colour);
+            self.context.DrawText(
+                &units,
+                format,
+                &area(rect),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn width(&self, text: &str, format: &IDWriteTextFormat) -> Result<f32> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+
+        // SAFETY: the layout copies the text, and `metrics` is writable.
+        unsafe {
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            self.fonts
+                .CreateTextLayout(&units, format, 10_000.0, 100.0)?
+                .GetMetrics(&mut metrics)?;
+        }
+
+        Ok(metrics.widthIncludingTrailingWhitespace.ceil())
+    }
+
+    fn title_bar(&self, view: &View, layout: &Layout, opacity: f32) {
+        if opacity <= 0.0 {
+            return;
+        }
+
+        if layout.solid_title {
+            self.fill(layout.title, BACKGROUND);
+        } else {
+            let shaded = Rect {
+                bottom: 84.0,
+                ..layout.title
+            };
+            self.gradient(&self.top_shade, shaded, opacity);
+        }
+
+        // SAFETY: see `fill`.
+        unsafe { self.brush.SetOpacity(opacity) };
+        let name = match view.name.as_str() {
+            "" => "Wren",
+            name => name,
+        };
+        let colour = if layout.solid_title { TITLE } else { WHITE };
+        let text = Rect {
+            left: 12.0,
+            right: layout.title.right - 3.0 * layout::CAPTION_WIDTH - 8.0,
+            ..layout.title
+        };
+        self.text(name, &self.formats.small, text, colour, Align::Left);
+
+        for (part, glyph) in [
+            (Part::Minimize, "\u{e921}"),
+            (
+                Part::Maximize,
+                if view.maximized {
+                    "\u{e923}"
+                } else {
+                    "\u{e922}"
+                },
+            ),
+            (Part::Close, "\u{e8bb}"),
+        ] {
+            let Some(rect) = layout.part(part) else {
+                continue;
+            };
+
+            if view.hover == Some(part) {
+                let back = match part {
+                    Part::Close if view.pressed == Some(part) => colour_of_close(0xb0),
+                    Part::Close => colour_of_close(0xff),
+                    _ if view.pressed == Some(part) => colour_of_hover(0x2e),
+                    _ => colour_of_hover(0x1a),
+                };
+                self.fill(rect, back);
+            }
+
+            self.text(glyph, &self.formats.small_icon, rect, WHITE, Align::Middle);
+        }
+
+        // SAFETY: see `fill`.
+        unsafe { self.brush.SetOpacity(1.0) };
+    }
+
+    /// The back of a button, as the mouse and the keyboard leave it, and the focus ring.
+    fn button(&self, view: &View, part: Part, rect: Rect, on: bool) {
+        let back = if view.pressed == Some(part) && view.hover == Some(part) {
+            Some(colour_of_hover(0x2e))
+        } else if on {
+            Some(colour_of_hover(0x1f))
+        } else {
+            (view.hover == Some(part)).then(|| colour_of_hover(0x14))
+        };
+
+        if let Some(back) = back {
+            self.round(rect, 5.0, back);
+        }
+
+        if view.focus == Some(part) {
+            self.outline(rect, 5.0, ACCENT, 2.0);
+        }
+    }
+
+    fn controls(
+        &mut self,
+        view: &View,
+        playback: &Playback,
+        layout: &Layout,
+        opacity: f32,
+    ) -> Result<()> {
+        // SAFETY: see `fill`.
+        unsafe { self.brush.SetOpacity(opacity) };
+
+        for (part, rect) in &layout.parts {
+            let (part, rect) = (*part, *rect);
+
+            match part {
+                Part::Seek => self.seek_bar(view, playback, layout, rect)?,
+                Part::Play => {
+                    self.button(view, part, rect, false);
+                    let glyph = if playback.stopped {
+                        self.glyphs.play
+                    } else {
+                        self.glyphs.pause
+                    };
+                    self.text(glyph, &self.formats.large_icon, rect, WHITE, Align::Middle);
+                }
+                Part::Previous | Part::Next => {
+                    let (glyph, there) = if part == Part::Next {
+                        (self.glyphs.next, view.current + 1 < view.files.names.len())
+                    } else {
+                        (
+                            self.glyphs.previous,
+                            view.current > 0 || playback.position > 3.0,
+                        )
+                    };
+                    let colour = if there { WHITE } else { colour(0xffffff59) };
+
+                    // A dimmed button does not light up, but it shows that it has the focus.
+                    if there || view.focus == Some(part) {
+                        self.button(view, part, rect, false);
+                    }
+
+                    self.text(glyph, &self.formats.icon, rect, colour, Align::Middle);
+                }
+                Part::Mute => {
+                    self.button(view, part, rect, false);
+                    let glyph = match view.volume {
+                        _ if view.muted => "\u{e74f}",
+                        volume if volume <= 0.0 => "\u{e992}",
+                        volume if volume < 0.5 => "\u{e993}",
+                        _ => "\u{e767}",
+                    };
+                    self.text(glyph, &self.formats.icon, rect, WHITE, Align::Middle);
+                }
+                Part::Volume => self.volume_bar(view, rect),
+                Part::Time => {
+                    self.button(view, part, rect, false);
+                    let shown = view
+                        .drag
+                        .zip(playback.duration)
+                        .map_or(playback.position, |(at, duration)| at * duration);
+                    let duration = playback.duration.filter(|_| layout.length);
+                    let (position, rest) = layout::time_text(shown, duration, view.time_left);
+                    let split = rect.left + 4.0 + self.width(&position, &self.formats.body)?;
+                    let first = Rect {
+                        left: rect.left + 4.0,
+                        ..rect
+                    };
+                    self.text(&position, &self.formats.body, first, TEXT, Align::Left);
+                    let second = Rect {
+                        left: split,
+                        ..rect
+                    };
+                    let dim = colour(0xffffffa0);
+                    self.text(&rest, &self.formats.body, second, dim, Align::Left);
+                }
+                Part::Speed => {
+                    self.button(view, part, rect, view.menu.is_some());
+                    let text = layout::speed_text(view.speed);
+                    self.text(&text, &self.formats.body, rect, WHITE, Align::Middle);
+                }
+                Part::Files => {
+                    self.button(view, part, rect, view.list);
+                    self.text("\u{e8fd}", &self.formats.icon, rect, WHITE, Align::Middle);
+                }
+                Part::FullScreen => {
+                    self.button(view, part, rect, false);
+                    let glyph = if view.full_screen {
+                        "\u{e73f}"
+                    } else {
+                        "\u{e740}"
+                    };
+                    self.text(glyph, &self.formats.icon, rect, WHITE, Align::Middle);
+                }
+                Part::Minimize
+                | Part::Maximize
+                | Part::Close
+                | Part::Open
+                | Part::List
+                | Part::Choice(_) => {}
+            }
+        }
+
+        // SAFETY: see `fill`.
+        unsafe { self.brush.SetOpacity(1.0) };
+
+        Ok(())
+    }
+
+    fn seek_bar(
+        &self,
+        view: &View,
+        playback: &Playback,
+        layout: &Layout,
+        rect: Rect,
+    ) -> Result<()> {
+        let (start, length) = layout::track(Part::Seek, rect);
+        let top = rect.top + 10.0;
+        let bar = |from: f32, to: f32| Rect::new(start + from, top, (to - from).max(0.0), 4.0);
+
+        let Some(duration) = playback.duration.filter(|duration| *duration > 0.0) else {
+            self.round(bar(0.0, length), 2.0, colour(0xffffff30));
+            return Ok(());
+        };
+
+        let played = view
+            .drag
+            .unwrap_or(playback.position / duration)
+            .clamp(0.0, 1.0) as f32
+            * length;
+        self.round(bar(0.0, length), 2.0, colour(0xffffff66));
+        let pointed = (view.hover == Some(Part::Seek) || view.drag.is_some())
+            .then(|| layout::fraction(Part::Seek, rect, view.pointer));
+
+        if let Some(pointed) = pointed {
+            self.fill(bar(played, pointed as f32 * length), colour(0xffffff70));
+        }
+
+        self.round(bar(0.0, played), 2.0, ACCENT);
+
+        if view.focus == Some(Part::Seek) {
+            self.outline(
+                Rect::new(rect.left + 6.0, top - 6.0, rect.width() - 12.0, 16.0),
+                5.0,
+                ACCENT,
+                2.0,
+            );
+        }
+
+        if pointed.is_some() || view.focus == Some(Part::Seek) {
+            self.dot(start + played, top + 2.0, 6.0, WHITE);
+        }
+
+        if let Some(pointed) = pointed {
+            let text = layout::clock_text(pointed * duration);
+            let width = self.width(&text, &self.formats.small)? + 14.0;
+            let left = (start + pointed as f32 * length - width / 2.0)
+                .clamp(layout.stage.left + 2.0, layout.stage.right - width - 2.0);
+            let pill = Rect::new(left, top - 26.0, width, 20.0);
+            self.round(pill, 4.0, colour(0x000000cc));
+            self.text(&text, &self.formats.small, pill, WHITE, Align::Middle);
+        }
+
+        Ok(())
+    }
+
+    fn volume_bar(&self, view: &View, rect: Rect) {
+        let (start, length) = layout::track(Part::Volume, rect);
+        let middle = (rect.top + rect.bottom) / 2.0;
+        let filled = if view.muted {
+            0.0
+        } else {
+            view.volume * length
+        };
+        self.round(
+            Rect::new(start, middle - 2.0, length, 4.0),
+            2.0,
+            colour(0xffffff66),
+        );
+        self.round(Rect::new(start, middle - 2.0, filled, 4.0), 2.0, WHITE);
+
+        if view.focus == Some(Part::Volume) {
+            self.outline(rect, 5.0, ACCENT, 2.0);
+        }
+
+        if view.hover == Some(Part::Volume) || view.focus == Some(Part::Volume) {
+            self.dot(start + filled, middle, 6.0, WHITE);
+        }
+    }
+
+    fn empty(&self, view: &View, layout: &Layout) -> Result<()> {
+        let Some(button) = layout.part(Part::Open) else {
+            return Ok(());
+        };
+        let back = if view.hover == Some(Part::Open) {
+            colour(0xf2b766ff)
+        } else {
+            ACCENT
+        };
+        self.round(button, 5.0, back);
+        let ink = colour(0x1b1206ff);
+        self.text(
+            "Open file",
+            &self.formats.button,
+            button,
+            ink,
+            Align::Middle,
+        );
+
+        if view.focus == Some(Part::Open) {
+            let ring = Rect {
+                left: button.left - 3.0,
+                top: button.top - 3.0,
+                right: button.right + 3.0,
+                bottom: button.bottom + 3.0,
+            };
+            self.outline(ring, 7.0, TEXT, 2.0);
+        }
+
+        let middle = (button.top + button.bottom) / 2.0;
+        let width = self.width("Ctrl O", &self.formats.key)? + 14.0;
+        let key = Rect::new(button.right + 10.0, middle - 9.0, width, 18.0);
+        self.outline(key, 4.0, colour(0xffffff30), 1.0);
+        self.text("Ctrl O", &self.formats.key, key, DIM, Align::Middle);
+        let hint = Rect::new(key.right + 10.0, button.top, 200.0, button.height());
+        self.text(
+            "or drop it here",
+            &self.formats.body,
+            hint,
+            DIM,
+            Align::Left,
+        );
+
+        Ok(())
+    }
+
+    fn music(&mut self, view: &View, playback: &Playback, layout: &Layout) -> Result<()> {
+        let stage = layout.stage;
+        let room = stage.bottom - layout::BAR_HEIGHT - stage.top;
+        let top = stage.top + ((room - layout::COVER) / 2.0).max(8.0);
+        let cover = Rect::new(16.0, top, layout::COVER, layout::COVER);
+
+        match &playback.cover {
+            Some(pixels) => {
+                let brush = self.cover_brush(pixels)?;
+                // SAFETY: see `fill`.
+                unsafe {
+                    brush.SetTransform(&Matrix3x2::translation(cover.left, cover.top));
+                    let shape = D2D1_ROUNDED_RECT {
+                        rect: area(cover),
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    self.context.FillRoundedRectangle(&shape, &brush);
+                }
+            }
+            None => {
+                self.round(cover, 6.0, LINE);
+                self.text("\u{e8d6}", &self.formats.note, cover, DIM, Align::Middle);
+            }
+        }
+
+        let tags = &playback.tags;
+        let title = match tags.title.as_str() {
+            "" => view.name.as_str(),
+            title => title,
+        };
+        let by: Vec<&str> = [&tags.artist, &tags.album]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(String::as_str)
+            .collect();
+        let by = by.join(" \u{b7} ");
+        // The message of a damaged file takes the place of the format.
+        let (last, colour) = match playback.message.as_str() {
+            "" => (tags.format.as_str(), DIM),
+            message => (message, ACCENT),
+        };
+        // Each line with the space above it and its height.
+        let lines = [
+            (title, &self.formats.title, TEXT, 0.0, 28.0),
+            (by.as_str(), &self.formats.body, DIM, 2.0, 18.0),
+            (last, &self.formats.small, colour, 12.0, 16.0),
+        ];
+        let height: f32 = lines
+            .iter()
+            .filter(|line| !line.0.is_empty())
+            .map(|line| line.3 + line.4)
+            .sum();
+        let mut down = top + (layout::COVER - height) / 2.0;
+
+        for (text, format, colour, space, line) in lines {
+            if text.is_empty() {
+                continue;
+            }
+
+            let rect = Rect {
+                left: cover.right + 16.0,
+                top: down + space,
+                right: stage.right - 16.0,
+                bottom: down + space + line,
+            };
+            down = rect.bottom;
+            self.text(text, format, rect, colour, Align::Left);
+        }
+
+        Ok(())
+    }
+
+    /// The bitmap of the cover, made once for each cover.
+    fn cover_brush(&mut self, pixels: &Arc<Vec<u8>>) -> Result<ID2D1BitmapBrush1> {
+        if let Some((held, brush)) = &self.cover
+            && Arc::ptr_eq(held, pixels)
+        {
+            return Ok(brush.clone());
+        }
+
+        let side = (pixels.len() / 4).isqrt() as u32;
+        // This makes the bitmap `COVER` wide, whatever the screen's scaling is now.
+        let dpi = side as f32 * 96.0 / layout::COVER;
+        let properties = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let size = D2D_SIZE_U {
+            width: side,
+            height: side,
+        };
+
+        // SAFETY: `pixels` holds `side` rows of `side` BGRA pixels, which the bitmap copies.
+        let brush = unsafe {
+            let bitmap = self.context.CreateBitmap(
+                size,
+                Some(pixels.as_ptr().cast()),
+                side * 4,
+                &properties,
+            )?;
+            self.context.CreateBitmapBrush(&bitmap, None, None)?
+        };
+        self.cover = Some((pixels.clone(), brush.clone()));
+
+        Ok(brush)
+    }
+
+    fn list(&self, view: &View, list: Rect) {
+        self.fill(list, PANEL);
+
+        if list.left > 0.0 {
+            self.fill(Rect::new(list.left, list.top, 1.0, list.height()), LINE);
+        } else {
+            self.fill(Rect::new(list.left, list.top, list.width(), 1.0), LINE);
+        }
+
+        let names = &view.files.names;
+        let count = match names.len() {
+            1 => "1 file".into(),
+            count => format!("{count} files"),
+        };
+        let header = match view.files.folder.as_str() {
+            "" => count,
+            folder => format!("{folder} \u{b7} {count}"),
+        };
+        let text = Rect::new(list.left + 12.0, list.top + 6.0, list.width() - 24.0, 22.0);
+        self.text(&header, &self.formats.heading, text, DIM, Align::Left);
+        let rows = layout::rows(list);
+        let first = (view.scroll / layout::LIST_ROW) as usize;
+        let shown = (rows.height() / layout::LIST_ROW) as usize + 2;
+
+        // SAFETY: popped below, within the same drawing.
+        unsafe {
+            self.context
+                .PushAxisAlignedClip(&area(rows), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
+        for (index, name) in names.iter().enumerate().skip(first).take(shown) {
+            let row = layout::row(list, index, view.scroll);
+            let current = index == view.current;
+
+            if current {
+                self.fill(row, colour(0xe9a44c17));
+                self.fill(Rect::new(row.left, row.top, 2.0, row.height()), ACCENT);
+            } else if view.list_hover == Some(index) && view.hover == Some(Part::List) {
+                self.fill(row, colour_of_hover(0x14));
+            }
+
+            if view.focus == Some(Part::List) && view.list_focus == Some(index) {
+                self.outline(row, 3.0, ACCENT, 2.0);
+            }
+
+            let text = Rect {
+                left: row.left + 12.0,
+                right: row.right - 12.0,
+                ..row
+            };
+            let colour = if current { ACCENT } else { TEXT };
+            self.text(name, &self.formats.small, text, colour, Align::Left);
+        }
+
+        // SAFETY: pushed above.
+        unsafe { self.context.PopAxisAlignedClip() };
+    }
+
+    fn popup(&self, rect: Rect, radius: f32) {
+        self.round(rect, radius, POPUP);
+        self.outline(rect, radius, colour(0xffffff1c), 1.0);
+    }
+
+    fn menu(&self, view: &View, layout: &Layout, button: Rect, highlighted: usize) {
+        let height = layout.stage.bottom;
+        let menu = layout::menu(button, height);
+        self.popup(menu, 7.0);
+
+        for (index, speed) in SPEEDS.into_iter().enumerate() {
+            let item = layout::menu_item(menu, index);
+
+            if index == highlighted {
+                self.round(item, 4.0, colour_of_hover(0x14));
+            }
+
+            let text = Rect {
+                left: item.left + 9.0,
+                ..item
+            };
+            let label = layout::speed_text(speed);
+            self.text(&label, &self.formats.body, text, TEXT, Align::Left);
+
+            if speed == view.speed {
+                let check = Rect {
+                    left: item.right - 24.0,
+                    ..item
+                };
+                self.text(
+                    "\u{e73e}",
+                    &self.formats.small_icon,
+                    check,
+                    ACCENT,
+                    Align::Middle,
+                );
+            }
+        }
+    }
+
+    fn tooltip(&self, view: &View, playback: &Playback, layout: &Layout) -> Result<()> {
+        let Some(part) = view.tooltip else {
+            return Ok(());
+        };
+
+        // A row of the list: its whole name, when it did not fit.
+        if part == Part::List {
+            let (Some(list), Some(index)) = (layout.list, view.list_hover) else {
+                return Ok(());
+            };
+            let Some(name) = view.files.names.get(index) else {
+                return Ok(());
+            };
+            let width = self.width(name, &self.formats.small)? + 16.0;
+
+            if width - 16.0 <= list.width() - 24.0 {
+                return Ok(());
+            }
+
+            let row = layout::row(list, index, view.scroll);
+            let width = width.min(layout.title.right - 8.0);
+            let rect = Rect::new(list.right - width - 4.0, row.top - 24.0, width, 22.0);
+            self.popup(rect, 4.0);
+            self.text(name, &self.formats.small, rect, TEXT, Align::Middle);
+
+            return Ok(());
+        }
+
+        let Some(button) = layout.part(part) else {
+            return Ok(());
+        };
+        let (name, key) = match part {
+            Part::Play if playback.stopped => ("Play", "Space"),
+            Part::Play => ("Pause", "Space"),
+            Part::Previous => ("Previous file", "P"),
+            Part::Next => ("Next file", "N"),
+            Part::Mute if view.muted => ("Unmute", "M"),
+            Part::Mute => ("Mute", "M"),
+            Part::Speed => ("Speed", "[ ]"),
+            Part::Files => ("Files in this folder", "L"),
+            Part::FullScreen if view.full_screen => ("Leave full screen", "F"),
+            Part::FullScreen => ("Full screen", "F"),
+            _ => return Ok(()),
+        };
+        let name_width = self.width(name, &self.formats.small)?;
+        let key_width = self.width(key, &self.formats.small)?;
+        let width = name_width + 6.0 + key_width + 16.0;
+        let left = ((button.left + button.right - width) / 2.0)
+            .min(layout.stage.right - width - 4.0)
+            .max(4.0);
+        // Above the seek bar, which the row of buttons lies under.
+        let rect = Rect::new(left, button.top - 30.0, width, 22.0);
+        self.popup(rect, 4.0);
+        let text = Rect {
+            left: rect.left + 8.0,
+            ..rect
+        };
+        self.text(name, &self.formats.small, text, TEXT, Align::Left);
+        let text = Rect {
+            left: rect.left + 8.0 + name_width + 6.0,
+            ..rect
+        };
+        self.text(key, &self.formats.small, text, DIM, Align::Left);
+
+        Ok(())
+    }
+}
+
+fn colour_of_hover(alpha: u32) -> D2D1_COLOR_F {
+    colour(0xffffff00 | alpha)
+}
+
+fn colour_of_close(alpha: u32) -> D2D1_COLOR_F {
+    colour(0xc42b1c00 | alpha)
+}

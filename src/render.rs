@@ -1,16 +1,13 @@
 //! The thread that owns the swap chain. It shows each picture when the sound reaches it, so that
-//! moving or resizing the window does not stop the picture.
+//! moving or resizing the window does not stop the picture. It also draws the window's controls.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Power::{
@@ -19,30 +16,36 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjects, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, PostMessageW,
-    QS_SENDMESSAGE,
+    QS_SENDMESSAGE, WM_APP,
 };
-use windows::core::{Interface, Result, w};
+use windows::core::{Interface, Result};
 
+use crate::layout::{self, Kind, Layout, Shape};
 use crate::media::Picture;
+use crate::paint::{Painter, Playback, View};
 use crate::player::{Clock, Shared, Shown, State};
 use crate::sys::{self, Event, SECOND, Timer};
 use crate::video::{Blitter, Gpu};
 
 /// The message that tells the window the graphics device is gone.
-pub const DEVICE_LOST: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP;
-
-#[derive(Clone)]
-struct Playing {
-    shared: Arc<Shared>,
-    name: String,
-}
+pub const DEVICE_LOST: u32 = WM_APP;
+/// The message that tells the window that the file became known, ended or failed.
+pub const STATE_CHANGED: u32 = WM_APP + 1;
+/// How long the controls of a video take to fade, in seconds.
+const FADE: f32 = 0.15;
+/// A picture that is due this soon takes a change of the controls with it, so that drawing them
+/// never makes it wait.
+const SOON: f64 = 0.05;
 
 struct Control {
     size: (u32, u32),
     dpi: f32,
-    playing: Option<Playing>,
+    playing: Option<Arc<Shared>>,
     /// Counts changes of `playing`.
     generation: u64,
+    view: View,
+    /// Counts changes of `view`.
+    version: u64,
     redraw: bool,
 }
 
@@ -80,6 +83,8 @@ impl Renderer {
                 dpi,
                 playing: None,
                 generation: 0,
+                view: View::default(),
+                version: 0,
                 redraw: true,
             }),
             wake: Arc::new(Event::new()?),
@@ -94,10 +99,7 @@ impl Renderer {
             if run(&thread_link, &target, &timer).is_err()
                 && !thread_link.quit.load(Ordering::Relaxed)
             {
-                // SAFETY: posting to a window that is gone only fails.
-                unsafe {
-                    PostMessageW(Some(target.window), DEVICE_LOST, WPARAM(0), LPARAM(0)).ok()
-                };
+                post(target.window, DEVICE_LOST);
             }
         });
 
@@ -111,10 +113,18 @@ impl Renderer {
         self.link.wake.clone()
     }
 
-    pub fn play(&self, shared: Arc<Shared>, name: String) {
+    pub fn play(&self, shared: Option<Arc<Shared>>) {
         let mut control = self.link.control();
-        control.playing = Some(Playing { shared, name });
+        control.playing = shared;
         control.generation += 1;
+        drop(control);
+        self.link.wake.set();
+    }
+
+    pub fn show(&self, view: View) {
+        let mut control = self.link.control();
+        control.view = view;
+        control.version += 1;
         drop(control);
         self.link.wake.set();
     }
@@ -159,180 +169,94 @@ impl Drop for Renderer {
     }
 }
 
-/// The text drawn over the picture, or instead of one.
+fn post(window: HWND, message: u32) {
+    // SAFETY: posting to a window that is gone only fails.
+    unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)).ok() };
+}
+
+/// What kind of window a file needs, as far as it is known.
+pub fn kind(state: &State) -> Kind {
+    match state.info {
+        _ if state.failed => Kind::Music,
+        None => Kind::Opening,
+        Some(info) if info.has_video => Kind::Video,
+        Some(_) => Kind::Music,
+    }
+}
+
+fn playback(state: &State) -> Playback {
+    Playback {
+        kind: kind(state),
+        duration: state.info.and_then(|info| info.duration),
+        position: state.position(),
+        stopped: state.paused || state.ended || state.failed,
+        message: state.message.clone().unwrap_or_default(),
+        tags: state.tags.clone(),
+        cover: state.cover.clone(),
+    }
+}
+
+/// Moves the controls of a video towards shown or hidden. `elapsed` is in seconds.
+fn fade(alpha: f32, shown: bool, animate: bool, elapsed: f32) -> f32 {
+    let target = if shown { 1.0 } else { 0.0 };
+
+    if !animate {
+        return target;
+    }
+
+    // After a long rest, the first step is that of one refresh.
+    let step = elapsed.min(1.0 / 60.0) / FADE;
+
+    match shown {
+        true => (alpha + step).min(1.0),
+        false => (alpha - step).max(0.0),
+    }
+}
+
+/// What of the player's state shows in the controls, to draw them again when it changes.
 #[derive(Default, PartialEq)]
-struct Words {
-    title: String,
-    line: String,
+struct Appearance {
+    kind: Kind,
+    /// Fifths of a second.
+    position: i64,
+    duration: Option<f64>,
+    stopped: bool,
     message: String,
 }
 
-fn clock_text(seconds: f64) -> String {
-    let seconds = seconds.max(0.0) as u64;
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-
-    if hours > 0 {
-        return format!("{hours}:{minutes:02}:{seconds:02}");
-    }
-
-    format!("{minutes:02}:{seconds:02}")
-}
-
-fn words(state: &State, name: &str) -> Words {
-    // The name must not flash over a video that is still opening.
-    if state.info.is_none() && !state.failed {
-        return Words::default();
-    }
-
-    let mut words = Words {
-        message: state.message.clone().unwrap_or_default(),
-        ..Words::default()
-    };
-
-    // A video shows only what is wrong with it. Its controls are still to come.
-    if state.info.is_some_and(|info| info.has_video) {
-        return words;
-    }
-
-    words.title = name.to_string();
-    let Some(info) = state.info else {
-        return words;
-    };
-    let length = info.duration.map_or("--:--".into(), clock_text);
-    words.line = format!("{} / {length}", clock_text(state.position()));
-
-    if state.paused {
-        words.line += "   Paused";
-    }
-
-    if state.muted {
-        words.line += "   Muted";
-    } else if state.volume < 0.995 {
-        words.line += &format!("   Volume {:.0}%", state.volume * 100.0);
-    }
-
-    words
-}
-
-/// Direct2D, created only when there is text to show.
-struct Text {
-    context: ID2D1DeviceContext,
-    brush: ID2D1SolidColorBrush,
-    format: IDWriteTextFormat,
-    target: Option<ID2D1Bitmap1>,
-}
-
-impl Text {
-    fn new(gpu: &Gpu) -> Result<Text> {
-        // SAFETY: plain creation calls with valid arguments. The objects keep their parents alive.
-        unsafe {
-            let factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let device = factory.CreateDevice(&gpu.device.cast::<IDXGIDevice>()?)?;
-            let context = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let white = D2D1_COLOR_F {
-                r: 0.92,
-                g: 0.92,
-                b: 0.92,
-                a: 1.0,
-            };
-            let brush = context.CreateSolidColorBrush(&white, None)?;
-            let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = fonts.CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                15.0,
-                w!("en-us"),
-            )?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-
-            Ok(Text {
-                context,
-                brush,
-                format,
-                target: None,
-            })
+impl Appearance {
+    fn new(playback: &Playback, controls: bool) -> Appearance {
+        Appearance {
+            kind: playback.kind,
+            position: if controls {
+                (playback.position * 5.0) as i64
+            } else {
+                0
+            },
+            duration: playback.duration,
+            stopped: controls && playback.stopped,
+            message: playback.message.clone(),
         }
     }
+}
 
-    fn draw(
-        &mut self,
-        words: &Words,
-        back_buffer: &ID3D11Texture2D,
-        size: (u32, u32),
-        dpi: f32,
-        clear: bool,
-    ) -> Result<()> {
-        // SAFETY: the bitmap wraps the back buffer until `release_target`, and every draw happens
-        // between BeginDraw and EndDraw.
-        unsafe {
-            if self.target.is_none() {
-                let properties = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                    ..Default::default()
-                };
-                let surface: IDXGISurface = back_buffer.cast()?;
-                self.target = Some(
-                    self.context
-                        .CreateBitmapFromDxgiSurface(&surface, Some(&properties))?,
-                );
-            }
+/// What is drawn besides the picture.
+struct Scene<'a> {
+    view: &'a View,
+    playback: &'a Playback,
+    layout: &'a Layout,
+    /// How solid the controls of a video are.
+    controls: f32,
+}
 
-            self.context.SetTarget(self.target.as_ref().unwrap());
-            self.context.SetDpi(dpi, dpi);
-            self.context.BeginDraw();
-
-            if clear {
-                self.context.Clear(Some(&D2D1_COLOR_F {
-                    a: 1.0,
-                    ..Default::default()
-                }));
-            }
-
-            let width = size.0 as f32 * 96.0 / dpi;
-            let height = size.1 as f32 * 96.0 / dpi;
-            let lines = [
-                (&words.title, height / 2.0 - 24.0),
-                (&words.line, height / 2.0 + 4.0),
-                (&words.message, height - 40.0),
-            ];
-
-            for (line, top) in lines {
-                if line.is_empty() {
-                    continue;
-                }
-
-                let units: Vec<u16> = line.encode_utf16().collect();
-                let area = D2D_RECT_F {
-                    left: 12.0,
-                    top,
-                    right: (width - 12.0).max(13.0),
-                    bottom: top + 24.0,
-                };
-                self.context.DrawText(
-                    &units,
-                    &self.format,
-                    &area,
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-
-            let result = self.context.EndDraw(None, None);
-            self.context.SetTarget(None);
-
-            result
-        }
+impl Scene<'_> {
+    /// A video without controls, message or list is only its picture.
+    fn is_empty(&self) -> bool {
+        matches!(self.playback.kind, Kind::Video | Kind::Opening)
+            && self.controls <= 0.0
+            && self.playback.message.is_empty()
+            && self.view.label.is_none()
+            && self.layout.list.is_none()
     }
 }
 
@@ -341,7 +265,7 @@ struct Screen<'a> {
     chain: IDXGISwapChain1,
     size: (u32, u32),
     blitter: Option<Blitter>,
-    text: Option<Text>,
+    painter: Option<Painter>,
 }
 
 impl<'a> Screen<'a> {
@@ -375,7 +299,7 @@ impl<'a> Screen<'a> {
                 chain,
                 size,
                 blitter: None,
-                text: None,
+                painter: None,
             })
         }
     }
@@ -385,8 +309,8 @@ impl<'a> Screen<'a> {
             blitter.release_target();
         }
 
-        if let Some(text) = &mut self.text {
-            text.target = None;
+        if let Some(painter) = &mut self.painter {
+            painter.release_target();
         }
 
         // SAFETY: every reference to the back buffers was dropped above, and Flush ends the deferred
@@ -408,7 +332,7 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
-    fn present(&mut self, picture: Option<&Picture>, words: &Words, dpi: f32) -> Result<()> {
+    fn present(&mut self, picture: Option<&Picture>, scene: &Scene, dpi: f32) -> Result<()> {
         // SAFETY: buffer 0 of a flip swap chain is the one to draw into.
         let back_buffer: ID3D11Texture2D = unsafe { self.chain.GetBuffer(0)? };
         let mut drawn = false;
@@ -419,17 +343,33 @@ impl<'a> Screen<'a> {
             }
 
             let blitter = self.blitter.as_mut().unwrap();
-            blitter.draw(&self.gpu.context, picture, &back_buffer, self.size)?;
+            let pixels = |value: f32| (value * dpi / 96.0).round() as i32;
+            let stage = scene.layout.stage;
+            let area = RECT {
+                left: pixels(stage.left),
+                top: pixels(stage.top),
+                right: pixels(stage.right).min(self.size.0 as i32),
+                bottom: pixels(stage.bottom).min(self.size.1 as i32),
+            };
+            blitter.draw(&self.gpu.context, picture, &back_buffer, self.size, area)?;
             drawn = true;
         }
 
-        if *words != Words::default() {
-            if self.text.is_none() {
-                self.text = Some(Text::new(self.gpu)?);
+        if !scene.is_empty() {
+            if self.painter.is_none() {
+                self.painter = Some(Painter::new(self.gpu)?);
             }
 
-            let text = self.text.as_mut().unwrap();
-            text.draw(words, &back_buffer, self.size, dpi, !drawn)?;
+            let painter = self.painter.as_mut().unwrap();
+            painter.draw(
+                &back_buffer,
+                dpi,
+                scene.view,
+                scene.playback,
+                scene.layout,
+                scene.controls,
+                drawn,
+            )?;
         } else if !drawn {
             // SAFETY: the view is made for this buffer and released at the end of this block.
             unsafe {
@@ -464,6 +404,8 @@ struct Reached {
     at: i64,
     /// Whether `at` is the display's own report, not an estimate.
     from_display: bool,
+    /// Whether a report of the display proves that it was on the screen.
+    on_screen: bool,
 }
 
 /// Writes down where the sound was when each picture reached the screen. A picture that was shown
@@ -482,7 +424,7 @@ fn record(state: &mut State, reached: &mut Vec<Reached>, clock: Option<Clock>) {
             sound: clock.at(reached.at),
             speed: clock.speed,
             from_display: reached.from_display,
-            on_screen: reached.from_display,
+            on_screen: reached.on_screen,
         }));
     }
 
@@ -525,24 +467,11 @@ impl Display {
 
             self.refresh = Some((statistics.SyncRefreshCount, at));
 
-            if let Some(index) = self
-                .sent
-                .iter()
-                .position(|sent| sent.count == statistics.PresentCount)
-            {
-                let sent = self.sent.remove(index);
-                let earlier = statistics
-                    .SyncRefreshCount
-                    .saturating_sub(statistics.PresentRefreshCount);
-                let displayed = at - (f64::from(earlier) * self.period) as i64;
-                let delay = ((displayed - sent.at) as f64 / SECOND).clamp(0.0, 0.05);
-                self.delay += (delay - self.delay) / 8.0;
-                shown.push(Reached {
-                    sent,
-                    at: displayed,
-                    from_display: true,
-                });
-            }
+            let earlier = statistics
+                .SyncRefreshCount
+                .saturating_sub(statistics.PresentRefreshCount);
+            let displayed = at - (f64::from(earlier) * self.period) as i64;
+            shown = self.reported(statistics.PresentCount, displayed);
         }
 
         let now = sys::now();
@@ -558,6 +487,39 @@ impl Display {
                 at: sent.at + delay,
                 sent,
                 from_display: false,
+                on_screen: false,
+            });
+        }
+
+        shown
+    }
+
+    /// Takes the pictures that the display's report proves: present number `count` reached the
+    /// screen at `displayed`.
+    fn reported(&mut self, count: u32, displayed: i64) -> Vec<Reached> {
+        let mut shown = Vec::new();
+
+        // With a sync interval of 1 no present is skipped, so the earlier ones were on the screen
+        // too. A redraw of the controls right after a picture hides that picture's own report.
+        while let Some(index) = self.sent.iter().position(|sent| sent.count < count) {
+            let sent = self.sent.remove(index);
+            shown.push(Reached {
+                at: (sent.at + (self.delay * SECOND) as i64).min(displayed),
+                sent,
+                from_display: false,
+                on_screen: true,
+            });
+        }
+
+        if let Some(index) = self.sent.iter().position(|sent| sent.count == count) {
+            let sent = self.sent.remove(index);
+            let delay = ((displayed - sent.at) as f64 / SECOND).clamp(0.0, 0.05);
+            self.delay += (delay - self.delay) / 8.0;
+            shown.push(Reached {
+                sent,
+                at: displayed,
+                from_display: true,
+                on_screen: true,
             });
         }
 
@@ -586,8 +548,10 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
         delay: 0.008,
         ..Display::default()
     };
-    let mut playing: Option<Playing> = None;
+    let mut playing: Option<Arc<Shared>> = None;
     let mut generation = 0;
+    let mut view = View::default();
+    let mut version = 0;
     let mut current: Option<Picture> = None;
     let mut serial = 0;
     // The first picture after a seek is shown at once, also while paused.
@@ -595,7 +559,13 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
     // The latest running clock of this position, and the pictures that wait for one.
     let mut ran: Option<Clock> = None;
     let mut reached: Vec<Reached> = Vec::new();
-    let mut drawn = Words::default();
+    let mut drawn = Appearance::default();
+    // The controls changed since they were last drawn.
+    let mut stale = false;
+    let mut alpha = 0.0;
+    let mut faded = sys::now();
+    // Whether the file was known, over and failed when the window was last told.
+    let mut told = (false, false, false);
     let mut awake = EXECUTION_STATE(0);
 
     while !link.quit.load(Ordering::Relaxed) {
@@ -613,7 +583,14 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 display.sent.clear();
                 ran = None;
                 reached.clear();
+                told = (false, false, false);
                 dirty = true;
+            }
+
+            if control.version != version {
+                version = control.version;
+                view = control.view.clone();
+                stale = true;
             }
 
             dirty |= std::mem::take(&mut control.redraw) || control.dpi != dpi;
@@ -629,12 +606,13 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
 
         let mut limit = None;
         let mut new_picture = None;
-        let mut words_now = Words::default();
+        let mut seen = Playback::default();
+        let mut soon = false;
         let mut keep_awake = EXECUTION_STATE(0);
 
-        if let Some(playing) = &playing {
+        if let Some(shared) = &playing {
             reached.extend(display.shown(&screen.chain));
-            let mut state = playing.shared.state();
+            let mut state = shared.state();
 
             if state.serial != serial {
                 // What was shown before the seek belongs to the clock of before.
@@ -648,7 +626,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
             // The sound waits for this.
             if reached.iter().any(|reached| reached.sent.first.is_some()) {
                 state.picture_visible = true;
-                playing.shared.audio_wake.set();
+                shared.audio_wake.set();
             }
 
             let clock = state.clock;
@@ -659,7 +637,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
 
             record(&mut state, &mut reached, ran);
             let now = clock.at(sys::now());
-            let due = now + display.lead();
+            let due = now + display.lead() * clock.speed;
 
             if waiting_for_first && !state.pictures.is_empty() {
                 current = state.pictures.pop_front();
@@ -668,6 +646,12 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                     .map(|first| (first, Some(state.target)))
                     .map(sent);
                 waiting_for_first = false;
+                dirty = true;
+            } else if state.step && state.paused && !state.pictures.is_empty() {
+                current = state.pictures.pop_front();
+                state.step = false;
+                state.stepped = true;
+                state.clock = Clock::stopped(current.as_ref().map_or(now, Picture::time));
                 dirty = true;
             } else if clock.running {
                 while state.pictures.len() >= 2 && state.pictures[1].time() <= due {
@@ -686,8 +670,18 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 }
             }
 
-            words_now = words(&state, &playing.name);
+            if let Some(picture) = &current {
+                state.picture_time = picture.time();
+            }
+
+            seen = playback(&state);
             let has_video = state.info.is_some_and(|info| info.has_video);
+            let known = (state.info.is_some(), state.ended, state.failed);
+
+            if known != told {
+                told = known;
+                post(target.window, STATE_CHANGED);
+            }
 
             if !state.paused && !state.ended && !state.failed {
                 keep_awake = if has_video {
@@ -697,8 +691,12 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 };
                 let next = state.pictures.front().filter(|_| clock.running);
                 let seconds = match next {
-                    Some(next) => (next.time() - due).clamp(0.0005, 0.1),
-                    // The position text changes once a second.
+                    Some(next) => {
+                        let wait = (next.time() - due) / clock.speed;
+                        soon = wait < SOON;
+                        wait.clamp(0.0005, 0.1)
+                    }
+                    // The position of music moves a few times a second.
                     None if clock.running && !has_video => 0.2,
                     None => 0.01,
                 };
@@ -706,7 +704,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
             }
 
             drop(state);
-            playing.shared.decode_wake.set();
+            shared.decode_wake.set();
         }
 
         if keep_awake != awake {
@@ -715,20 +713,58 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
             unsafe { SetThreadExecutionState(ES_CONTINUOUS | keep_awake) };
         }
 
-        if dirty || words_now != drawn {
-            if let Err(error) = screen.present(current.as_ref(), &words_now, dpi) {
+        let now = sys::now();
+        let video = matches!(seen.kind, Kind::Video | Kind::Opening);
+        let before = alpha;
+        alpha = fade(
+            alpha,
+            view.shown,
+            view.fade,
+            ((now - faded) as f64 / SECOND) as f32,
+        );
+        faded = now;
+        let fading = video && alpha != if view.shown { 1.0 } else { 0.0 };
+
+        if fading {
+            let frame = Duration::from_millis(5);
+            limit = Some(limit.map_or(frame, |limit| limit.min(frame)));
+        }
+
+        let controls = !video || alpha > 0.0;
+        let appearance = Appearance::new(&seen, controls);
+        stale |= appearance != drawn || (video && alpha != before);
+
+        if dirty || (stale && !soon) {
+            let shape = Shape {
+                width: size.0 as f32 * 96.0 / dpi,
+                height: size.1 as f32 * 96.0 / dpi,
+                kind: seen.kind,
+                duration: seen.duration,
+                list: view.list,
+                full_screen: view.full_screen,
+            };
+            let layout = layout::layout(&shape);
+            let scene = Scene {
+                view: &view,
+                playback: &seen,
+                layout: &layout,
+                controls: alpha,
+            };
+
+            if let Err(error) = screen.present(current.as_ref(), &scene, dpi) {
                 // SAFETY: the device is live. It only reports whether the driver dropped it.
                 unsafe { target.gpu.device.GetDeviceRemovedReason()? };
 
                 // The device is fine, so it is this picture that it cannot draw. Sound goes on.
-                let Some(playing) = playing.as_ref().filter(|_| current.take().is_some()) else {
+                let Some(shared) = playing.as_ref().filter(|_| current.take().is_some()) else {
                     return Err(error);
                 };
-                playing.shared.state().message = Some("The picture cannot be shown".into());
+                shared.state().message = Some("The picture cannot be shown".into());
                 continue;
             }
 
-            drawn = words_now;
+            drawn = appearance;
+            stale = false;
 
             if let Some(mut picture) = new_picture {
                 picture.at = sys::now();
@@ -737,8 +773,8 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 display.sent.push(picture);
             }
 
-            if let Some(playing) = playing.as_ref().filter(|_| !drawn.message.is_empty()) {
-                playing.shared.state().presented = Some(drawn.message.clone());
+            if let Some(shared) = playing.as_ref().filter(|_| !drawn.message.is_empty()) {
+                shared.state().presented = Some(drawn.message.clone());
             }
         }
 
@@ -751,6 +787,35 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_present_on_the_screen_proves_an_earlier_one() {
+        let present = |count, at| Sent {
+            count,
+            at,
+            picture: f64::from(count),
+            duration: 0.04,
+            first: None,
+        };
+        let mut display = Display {
+            delay: 0.008,
+            sent: vec![present(1, 0), present(2, 200_000), present(3, 400_000)],
+            ..Display::default()
+        };
+
+        let shown = display.reported(2, 370_000);
+
+        let proven: Vec<(u32, i64, bool, bool)> = shown
+            .iter()
+            .map(|reached| {
+                let count = reached.sent.count;
+                (count, reached.at, reached.from_display, reached.on_screen)
+            })
+            .collect();
+        let expected = [(1, 80_000, false, true), (2, 370_000, true, true)];
+        assert_eq!(proven, expected);
+        assert_eq!(display.sent.len(), 1);
+    }
 
     /// The first picture after a seek is shown before the sound moves. It must still be written down.
     #[test]
@@ -766,6 +831,7 @@ mod tests {
             },
             at: 20_000_000,
             from_display: true,
+            on_screen: true,
         }];
 
         record(&mut state, &mut reached, None);
@@ -782,5 +848,20 @@ mod tests {
         let shown = state.shown.unwrap();
         assert!(reached.is_empty());
         assert_eq!((shown[0].first, shown[0].sound), (Some(10.0), 10.0));
+    }
+
+    #[test]
+    fn controls_fade_in_steps_and_turn_back_from_where_they_are() {
+        // A rest of a second still starts with one small step.
+        let started = fade(0.0, true, true, 1.0);
+        assert!(started > 0.0 && started < 0.2);
+
+        let turned = fade(started, false, true, 0.001);
+        assert!(turned < started && turned > 0.0);
+        assert_eq!(fade(0.9, true, true, 0.016), 1.0);
+        assert_eq!(
+            (fade(0.3, true, false, 0.0), fade(0.3, false, false, 0.0)),
+            (1.0, 0.0)
+        );
     }
 }

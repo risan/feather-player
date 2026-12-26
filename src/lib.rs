@@ -3,6 +3,7 @@ mod frame;
 mod input;
 mod layout;
 pub mod media;
+mod paint;
 mod player;
 mod playlist;
 mod render;

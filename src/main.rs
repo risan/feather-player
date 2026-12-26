@@ -8,34 +8,41 @@ use windows::Win32::System::Console::{
 use wren::selftest::SelfTest;
 use wren::window::{self, Options};
 
-const USAGE: &str = "usage: wren [file] | wren --self-test <file> --seconds N [--seeks N]";
+const USAGE: &str =
+    "usage: wren [file] | wren --self-test <file> --seconds N [--seeks N] [--speed X]";
 
 fn options(arguments: &[String]) -> Option<Options> {
+    let mut options = Options {
+        file: None,
+        test: None,
+        speed: 1.0,
+    };
+
     match arguments {
-        [] => Some(Options {
-            file: None,
-            test: None,
-        }),
+        [] => {}
         [test, file, seconds_name, seconds, rest @ ..]
             if test == "--self-test" && seconds_name == "--seconds" =>
         {
-            let seeks = match rest {
-                [] => 0,
-                [name, seeks] if name == "--seeks" => seeks.parse().ok()?,
-                _ => return None,
-            };
+            let mut seeks = 0;
 
-            Some(Options {
-                file: Some(PathBuf::from(file)),
-                test: Some(SelfTest::new(seconds.parse().ok()?, seeks)),
-            })
+            for pair in rest.chunks(2) {
+                match pair {
+                    [name, value] if name == "--seeks" => seeks = value.parse().ok()?,
+                    [name, value] if name == "--speed" => {
+                        options.speed = value.parse().ok().filter(|x| (0.5..=2.0).contains(x))?;
+                    }
+                    _ => return None,
+                }
+            }
+
+            options.file = Some(PathBuf::from(file));
+            options.test = Some(SelfTest::new(seconds.parse().ok()?, seeks));
         }
-        [file] if !file.starts_with("--") => Some(Options {
-            file: Some(PathBuf::from(file)),
-            test: None,
-        }),
-        _ => None,
+        [file] if !file.starts_with("--") => options.file = Some(PathBuf::from(file)),
+        _ => return None,
     }
+
+    Some(options)
 }
 
 /// A program of the window subsystem has no console. Its output still works when redirected, and

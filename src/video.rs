@@ -210,13 +210,15 @@ impl Blitter {
         Ok(texture)
     }
 
-    /// Draws `picture` over the whole of `back_buffer`, with black bars where its shape differs.
+    /// Draws `picture` into `area` of `back_buffer`, which is `window` large, with black around it
+    /// where its shape differs.
     pub fn draw(
         &mut self,
         context: &ID3D11DeviceContext,
         picture: &Picture,
         back_buffer: &ID3D11Texture2D,
         window: (u32, u32),
+        area: RECT,
     ) -> Result<()> {
         self.set_up(picture.storage(), window)?;
         let (texture, slice) = match picture.pixels() {
@@ -231,11 +233,21 @@ impl Blitter {
             right: left + width,
             bottom: top + height,
         };
-        let destination = fit(
+        let room = (
+            (area.right - area.left).max(1) as u32,
+            (area.bottom - area.top).max(1) as u32,
+        );
+        let inside = fit(
             f64::from(width) * picture.pixel_aspect(),
             f64::from(height),
-            window,
+            room,
         );
+        let destination = RECT {
+            left: area.left + inside.left,
+            top: area.top + inside.top,
+            right: area.left + inside.right,
+            bottom: area.top + inside.bottom,
+        };
 
         // SAFETY: every structure is complete, the views belong to this enumerator, and the input
         // view is released after the blit that uses it.
