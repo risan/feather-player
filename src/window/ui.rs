@@ -1,6 +1,7 @@
 //! What the mouse and the keyboard hold in the window, and how it is kept in line with what is
 //! there.
 
+use super::update::State;
 use crate::layout::{self, Action, Kind, Layout, MenuKind, Part, Row, Situation};
 
 /// The shortest time between two jumps while the seek bar is dragged, in milliseconds.
@@ -80,6 +81,8 @@ pub struct Ui {
     /// The mouse is over the title bar.
     pub over_title: bool,
     pub pressed: Option<Part>,
+    /// What the update button said when the mouse button went down.
+    pub update_held: State,
     pub focus: Option<Part>,
     pub pointer: (f32, f32),
     pub grab: Option<Grab>,

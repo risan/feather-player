@@ -62,7 +62,7 @@ const DRAG_TIMER: usize = 5;
 /// Notes where the playing file is, so that a crash or a power cut loses little.
 const KEEP_TIMER: usize = 6;
 const KEEP_PERIOD: u32 = 5000;
-/// Runs out once, when the start is over.
+/// Runs out when the start is over, and then every hour.
 const SETTLE_TIMER: usize = 7;
 const SETTLE: u32 = 5000;
 /// How much higher the list makes a music window, in DIP.

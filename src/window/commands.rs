@@ -577,7 +577,7 @@ impl App {
                 ui.tooltip = None;
             }
             Part::Tracks => self.command(Command::Tracks),
-            Part::Update => self.press_update(),
+            Part::Update => self.press_update(self.update.get()),
             Part::Choice(index) => {
                 let Some((kind, _)) = self.ui.borrow_mut().menu.take() else {
                     return;
@@ -774,6 +774,7 @@ impl App {
 
         let (kind, _) = self.playing();
         let situation = self.situation();
+        let offered = self.update.get();
         let state = {
             MenuState {
                 file: kind != Kind::Empty,
@@ -786,7 +787,7 @@ impl App {
                 full_screen: self.windowed.get().is_some(),
                 speed: self.speed.get(),
                 tracks: self.rows(),
-                update: self.update.get().button(),
+                update: offered.button(),
                 can_check: !self.checking.get(),
                 daily: self.memory.borrow().updates,
             }
@@ -812,7 +813,7 @@ impl App {
                     shell::show_in_explorer(path);
                 }
             }
-            Some(Chosen::Update) => self.press_update(),
+            Some(Chosen::Update) => self.press_update(offered),
             Some(Chosen::CheckForUpdates) => self.check_for_updates(),
             Some(Chosen::CheckDaily) => self.toggle_daily(),
             Some(Chosen::Track(_)) | None => {}
