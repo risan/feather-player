@@ -412,7 +412,10 @@ impl<'a> Screen<'a> {
             ));
         }
 
-        let mut report = Report::default();
+        let mut report = Report {
+            picture: drawn.unwrap_or_default(),
+            ..Report::default()
+        };
 
         if !scene.is_empty() {
             if self.painter.is_none() {

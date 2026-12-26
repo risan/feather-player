@@ -97,6 +97,8 @@
   190 to 330 ms late. It gets there where the file has few pictures that nothing else needs.
 
 ## Left open
+- For slice 5: `src/languages.txt` was made from the iso-codes package (LGPL 2.1 or later). Name it in
+  the notices, next to FFmpeg.
 - Music right after a video is at about 25 MB for the first seconds, until the driver lets go.
 - Memory with a video is the driver's own: fewer surfaces, a smaller probe and a trim gave nothing.
 - After a jump back of the timestamps the length is not known. A seek past a join reads on from

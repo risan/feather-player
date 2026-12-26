@@ -508,9 +508,15 @@ function Choose([string] $line, [switch] $Subtitle, [switch] $Posted) {
     $w.Post(0x0201, 1, $place)
     $w.Post(0x0202, 0, $place)
 }
+# Tells a window that never closed from a process that does not end.
+function How-It-Is([int] $code) {
+    if ($code -ne -1) { return "exit code $code" }
+    if ($w.Find('Wren') -ne [IntPtr]::Zero) { return "the window is there, '$($w.Title())'" }
+    "the window is gone, $((Get-Process -Id $w.Id).Threads.Count) threads are left"
+}
 function Close-Wren {
     Caption Close 20
-    Check 'it closes' ($w.ExitCode(5000) -eq 0)
+    Check 'it closes' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
     $w.Dispose()
 }
 function Show-Controls { Move-Mouse 5 100; Move-Mouse 6 100; $null = Wait-For { (Alpha) -eq 100 } }
@@ -968,7 +974,7 @@ try {
 
     Write-Host 'Close'
     Caption Close 20
-    Check 'the close button ends Wren' ($w.ExitCode(5000) -eq 0)
+    Check 'the close button ends Wren' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
 }
 finally {
     $w.Dispose()

@@ -542,8 +542,8 @@ impl State {
 
         if forward {
             self.step += 1;
-        } else if self.picture_visible {
-            // The middle of the picture before.
+        } else if self.picture_visible || self.stepped {
+            // The middle of the picture before. After a step forward that is not the seek's.
             self.go_to(self.picture_time - info.frame_duration / 2.0);
         } else {
             // The last step back is not on the screen yet: one more from where it goes.
@@ -1507,6 +1507,19 @@ mod tests {
         state.stepped = true;
         state.toggle_pause();
         assert_eq!(state.seek, Some(9.96));
+    }
+
+    #[test]
+    fn a_step_back_goes_from_the_picture_of_a_step_forward() {
+        let mut state = film();
+        state.seek_to(5.0);
+        // The renderer took the next picture before the display reported the first.
+        state.picture_time = 5.04;
+        state.stepped = true;
+
+        state.step(false);
+
+        assert!((state.target - 5.02).abs() < 1e-9, "{}", state.target);
     }
 
     #[test]
