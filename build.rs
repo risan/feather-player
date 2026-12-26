@@ -44,6 +44,8 @@ fn main() {
     // Loading FFmpeg only when a file is opened keeps it out of the start time and of the memory
     // of an empty window.
     println!("cargo:rustc-link-lib=delayimp");
+    // Only the process that looks for updates needs it.
+    println!("cargo:rustc-link-arg=/DELAYLOAD:winhttp.dll");
     // A test that decodes nothing imports nothing from FFmpeg.
     println!("cargo:rustc-link-arg=/IGNORE:4199");
 

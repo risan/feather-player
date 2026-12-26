@@ -13,10 +13,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "feather-player"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "minisign-verify",
+ "windows",
+ "windows-numerics",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "minisign-verify"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beec7eed7f5c4e28fcd0d431e33deda1cc005573e05cf652d00039e7a8877075"
 
 [[package]]
 name = "proc-macro2"
@@ -187,13 +203,4 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "186ef23b1710095987bf5281bd19e3669934d4353946f24cbdcfd0ed4f2deff6"
 dependencies = [
  "windows-core",
-]
-
-[[package]]
-name = "feather-player"
-version = "0.1.0"
-dependencies = [
- "cc",
- "windows",
- "windows-numerics",
 ]
