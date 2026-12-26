@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-const CANNOT_OPEN: &str = "The file cannot be opened";
+const NOT_MEDIA: &str = "This file is damaged, or it is not a video or music file";
 const ENDS_EARLY: &str = "The file ends early";
 const DAMAGED: &str = "Parts of this file are damaged";
 
@@ -140,11 +140,11 @@ impl Drop for Player {
 #[test]
 fn a_damaged_file_shows_a_message() {
     let cases = [
-        ("broken_empty.mkv", CANNOT_OPEN),
-        ("broken_text.mp4", CANNOT_OPEN),
-        ("broken_noise.mkv", CANNOT_OPEN),
+        ("broken_empty.mkv", NOT_MEDIA),
+        ("broken_text.mp4", NOT_MEDIA),
+        ("broken_noise.mkv", NOT_MEDIA),
         // Its index is at the end, which is cut off.
-        ("broken_cut.mp4", CANNOT_OPEN),
+        ("broken_cut.mp4", NOT_MEDIA),
         ("broken_header.mkv", ENDS_EARLY),
         ("broken_cut.mkv", ENDS_EARLY),
         ("broken_cut.flac", ENDS_EARLY),

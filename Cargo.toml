@@ -37,7 +37,7 @@ windows-numerics = "0.101"
 
 # Only the tests make pipes.
 [dev-dependencies]
-windows = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
+windows = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_ProcessStatus"] }
 
 [build-dependencies]
 cc = "1.16"

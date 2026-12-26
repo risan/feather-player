@@ -101,9 +101,12 @@ make whole.mp4 -i sync_1080p.mkv -t 30 -c copy
 make whole_faststart.mp4 -i sync_1080p.mkv -t 30 -c copy -movflags +faststart
 # cut <name> <source>: the first half of a file.
 cut() {
+    local part
+    part="$(dirname "$1")/part-$(basename "$1")"
+
     if [[ ! -s $1 ]]; then
-        head -c $(($(stat -c %s "$2") / 2)) "$2" > "part-$1"
-        mv "part-$1" "$1"
+        head -c $(($(stat -c %s "$2") / 2)) "$2" > "$part"
+        mv "$part" "$1"
     fi
 }
 
@@ -162,6 +165,28 @@ make cover_big.jpg -f lavfi -i "nullsrc=size=3500x3500,geq=r='random(1)*255':g='
 make music_big_cover.mp3 "${STEREO[@]}" -i cover_big.jpg -map 0:a -map 1:v -t 90 -c:a libmp3lame -c:v copy \
     -id3v2_version 3 -disposition:v attached_pic
 
+# Covers that are not square, and whose middle square starts at an odd column or row. The sides are
+# red and blue, and only the middle is green.
+# cover <name> <size> <box of one side> <box of the other> <pixel format> <cover file>
+cover() {
+    make "$6" -f lavfi -i "color=c=0x00ff00:size=$2,format=rgb24,drawbox=$3:color=red:t=fill,drawbox=$4:color=blue:t=fill" \
+        -frames:v 1 -pix_fmt "$5"
+    make "$1" "${STEREO[@]}" -i "$6" -map 0:a -map 1:v -t 1 -c:a libmp3lame -c:v copy -id3v2_version 3 \
+        -disposition:v attached_pic
+}
+cover cover_wide.mp3 903x600 x=0:y=0:w=150:h=600 x=753:y=0:w=150:h=600 rgb24 cover_wide.png
+cover cover_wide_jpeg.mp3 903x600 x=0:y=0:w=150:h=600 x=753:y=0:w=150:h=600 yuvj420p cover_wide.jpg
+cover cover_tall.mp3 600x903 x=0:y=0:w=600:h=150 x=0:y=753:w=600:h=150 pal8 cover_tall.png
+
+# A cover of a few bytes that takes 147 MB to decode, more than the player accepts.
+make cover_huge.png -f lavfi -i "color=c=red:size=7000x7000" -frames:v 1 -pix_fmt rgb24
+make music_huge_cover.mp3 "${STEREO[@]}" -i cover_huge.png -map 0:a -map 1:v -t 3 -c:a libmp3lame -c:v copy \
+    -id3v2_version 3 -disposition:v attached_pic
+
+# A tone whose times jump 1 s ahead half way.
+make sound_gap.mkv -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=4" -af "asetpts='if(gte(T,2),PTS+1/TB,PTS)'" \
+    -ac 2 -c:a flac
+
 # Two folders with made-up names for scripts/drive.ps1. Their sound is silent.
 SILENCE=(-f lavfi -i "anullsrc=sample_rate=48000:channel_layout=stereo")
 mkdir -p drive/Trips drive/Songs
@@ -187,3 +212,15 @@ song "01 Rainy Terrace.flac" 4 "Rainy Terrace" "The Paper Lanterns" "Small Hours
 song "02 Quiet Harbour.flac" 247 "Quiet Harbour" "The Paper Lanterns" "Small Hours"
 make "drive/Songs/03 untitled recording.flac" "${SILENCE[@]}" -t 60 -c:a flac
 text "drive/Songs/04 broken take.mp3" "This is not music."
+
+# A track that is cut off half way, and one that follows it.
+mkdir -p drive/Cut drive/Odd
+make whole_silent.mka "${SILENCE[@]}" -t 6 -c:a pcm_s16le
+cut "drive/Cut/01 cut short.mka" whole_silent.mka
+make "drive/Cut/02 next.flac" "${SILENCE[@]}" -t 30 -c:a flac
+# A video that does not say how long it is, as one written to a pipe.
+if [[ ! -s "drive/Odd/no length.mkv" ]]; then
+    "${FFMPEG[@]}" -f lavfi -i "$(picture 640x360 30)" "${SILENCE[@]}" -t 60 -c:v libx264 -preset veryfast \
+        -pix_fmt yuv420p -c:a aac -f matroska pipe:1 > "drive/Odd/part.mkv"
+    mv "drive/Odd/part.mkv" "drive/Odd/no length.mkv"
+fi

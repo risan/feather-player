@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::pipe::{AT_ONCE, Pipe};
 use wren::media::{Media, Next, Pixels, Sought, SoundFormat, Stop};
 use wren::video::Gpu;
 
@@ -80,6 +81,92 @@ fn a_cover_comes_in_the_size_that_it_is_shown() {
     assert_eq!(cover.len(), 130 * 130 * 4);
     assert!(cover.chunks(4).any(|pixel| pixel[..3] != [0, 0, 0]));
     assert!(media.cover(130).is_none(), "the big one is still there");
+}
+
+/// The sides of these covers are red and blue, and their middle square is green.
+#[test]
+fn a_cover_that_is_not_square_is_cut_to_its_middle() {
+    for name in ["cover_wide.mp3", "cover_wide_jpeg.mp3", "cover_tall.mp3"] {
+        let (mut media, _) = Media::open(&common::media(name), &Stop::default()).unwrap();
+
+        let cover = media.cover(100).expect(name);
+
+        // BGRA.
+        assert!(
+            cover
+                .chunks(4)
+                .all(|pixel| pixel[0] < 60 && pixel[1] > 200 && pixel[2] < 60),
+            "{name}"
+        );
+    }
+}
+
+/// A file that cannot go back is opened again, which reads its cover again.
+#[test]
+fn a_cover_does_not_stay_when_a_file_is_opened_again() {
+    let data = std::fs::read(common::media("music_big_cover.mp3")).unwrap();
+    let pipe = Pipe::serve(data, AT_ONCE, ".mp3");
+    let (mut media, _) = Media::open(&pipe.path, &Stop::default()).unwrap();
+    assert!(media.open_audio(MONO));
+    assert!(media.cover(130).is_some());
+
+    assert_eq!(media.seek(10.0), Sought::AtStart);
+
+    assert_eq!(pipe.readers(), 2);
+    assert!(media.cover(130).is_none(), "the big one is back");
+    assert!(matches!(media.next_sound(), Next::Data(_)));
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_is_explained_in_plain_words() {
+    let why = |path: &std::path::Path| match Media::open(path, &Stop::default()) {
+        Ok(_) => panic!("{} opens", path.display()),
+        Err(why) => why,
+    };
+    let nowhere = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("media/nowhere.mp4");
+
+    assert_eq!(
+        why(&nowhere),
+        "Wren cannot find this file. It may have been moved or deleted"
+    );
+    assert_eq!(
+        why(nowhere.parent().unwrap()),
+        "Wren may not open this file. You may lack permission, or another program uses it"
+    );
+    assert_eq!(
+        why(&common::media("broken_noise.mkv")),
+        "This file is damaged, or it is not a video or music file"
+    );
+    assert_eq!(
+        why(&common::media("names_hls.m3u8")),
+        "Wren does not play this kind of file"
+    );
+}
+
+/// The filter that changes the speed holds sound back. A jump of the times must not lose it.
+#[test]
+fn another_speed_keeps_the_sound_before_a_jump_of_the_times() {
+    // Seconds of the file that the sound before the jump covers.
+    let before_the_jump = |speed: f64| {
+        let (mut media, _) = Media::open(&common::media("sound_gap.mkv"), &Stop::default()).unwrap();
+        assert!(media.open_audio(MONO));
+        media.set_speed(speed);
+        let mut seconds = 0.0;
+
+        while let Next::Data(sound) = media.next_sound() {
+            if sound.time < 2.5 {
+                seconds += sound.samples.len() as f64 / f64::from(MONO.rate) * speed;
+            }
+        }
+
+        seconds
+    };
+    let all = before_the_jump(1.0);
+
+    for speed in [0.5, 2.0] {
+        let kept = before_the_jump(speed);
+        assert!((kept - all).abs() < 0.03, "{kept} s of {all} s at {speed}");
+    }
 }
 
 #[test]
