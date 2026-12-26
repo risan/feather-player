@@ -225,3 +225,122 @@ if [[ ! -s "drive/Odd/no length.mkv" ]]; then
         perl -0777 -pe 's/\x44\x89\x88.{8}/\xec\x89\0\0\0\0\0\0\0\0\0/s' > "drive/Odd/part.mkv"
     mv "drive/Odd/part.mkv" "drive/Odd/no length.mkv"
 fi
+
+# A picture that the file marks as turned, as phones do. A red band marks the side that is up when it
+# is turned right.
+# band <name> <box>
+band() {
+    make "$1" -f lavfi -i "color=c=0x2040a0:size=640x360:rate=30,drawbox=$2:color=red:t=fill" -t 4 -c:v libx264 \
+        -preset veryfast -pix_fmt yuv420p
+}
+band band_left.mp4 x=0:y=0:w=80:h=360
+band band_bottom.mp4 x=0:y=280:w=640:h=80
+band band_right.mp4 x=560:y=0:w=80:h=360
+# ffmpeg counts the turn against the clock.
+make turn_90.mp4 -display_rotation -90 -i band_left.mp4 -c copy
+make turn_180.mp4 -display_rotation 180 -i band_bottom.mp4 -c copy
+make turn_270.mp4 -display_rotation 90 -i band_right.mp4 -c copy
+
+# Interlaced: each field has its own brightness, so lines that are woven together make stripes.
+make interlaced.mkv -f lavfi -i "color=c=black:size=720x576:rate=50,format=gray,geq=lum='mod(N\,4)*60+30'" -t 20 \
+    -vf tinterlace=interleave_top -c:v libx264 -preset veryfast -pix_fmt yuv420p -flags +ildct+ilme \
+    -x264-params tff=1
+
+# Timestamps that jump 100 s forwards and back, as where a recording was joined.
+JOINED=(-f lavfi -i "$(picture 320x180 30)" "${STEREO[@]}" -t 6 -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac)
+make jump_0.ts "${JOINED[@]}"
+make jump_100.ts "${JOINED[@]}" -output_ts_offset 100
+# join <name> <first> <second>
+join() {
+    [[ -s $1 ]] || { cat "$2" "$3" > "part-$1" && mv "part-$1" "$1"; }
+}
+join jump_forward.ts jump_0.ts jump_100.ts
+join jump_back.ts jump_100.ts jump_0.ts
+
+# Subtitles with made-up words. A cue covers each 10 s, so a picture tells which one shows.
+mkdir -p drive/Film drive/Other drive/Long
+python3 -I - <<'PY'
+import os
+import struct
+
+
+def write(name, data):
+    if not os.path.exists(name):
+        print("making", name)
+        with open(name + ".part", "wb") as out:
+            out.write(data)
+        os.replace(name + ".part", name)
+
+
+def time(seconds, mark):
+    return f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}{mark}000"
+
+
+def srt(language, more=""):
+    cues = []
+
+    for n in range(9):
+        words = f"{language} {n + 1}" + (more if n == 0 else "")
+        cues.append(f"{n + 1}\n{time(10 * n, ',')} --> {time(10 * n + 10, ',')}\n{words}\n")
+
+    return "\n".join(cues).encode()
+
+
+def vtt(language):
+    cues = [f"{time(10 * n, '.')} --> {time(10 * n + 10, '.')}\n{language} {n + 1}\n" for n in range(9)]
+
+    return ("WEBVTT\n\n" + "\n".join(cues)).encode()
+
+
+def ass(language):
+    head = (
+        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    lines = []
+
+    for n in range(9):
+        start, end = time(10 * n, "."), time(10 * n + 10, ".")
+        words = "{\\pos(3,4)}" + f"{language} {n + 1}" + "{\\p1}m 0 0 l 9 9{\\p0}"
+        lines.append(f"Dialogue: 0,{start[1:-1]},{end[1:-1]},Default,,0,0,0,,{words}\n")
+
+    return (head + "".join(lines)).encode()
+
+
+# Picture subtitles with nothing in them: Wren lists them and cannot show them.
+def pgs():
+    def segment(seconds, kind, content):
+        return b"PG" + struct.pack(">IIBH", seconds * 90000, 0, kind, len(content)) + content
+
+    out = b""
+
+    for seconds in (1, 5):
+        composition = struct.pack(">HHBHBBBB", 1280, 720, 0x10, seconds, 0x80, 0, 0, 0)
+        out += segment(seconds, 0x16, composition) + segment(seconds, 0x80, b"")
+
+    return out
+
+
+write("english.srt", srt("English", "\n<i>over two lines</i>"))
+write("signs.ass", ass("Signs"))
+write("french.vtt", vtt("French"))
+write("picture.sup", pgs())
+write("drive/Film/Evening ferry.de.srt", srt("Deutsch"))
+write("drive/Other/extra words.srt", srt("Extra"))
+PY
+
+# Two sound tracks and four subtitle tracks, none of them flagged.
+make "drive/Film/Evening ferry.mkv" -f lavfi -i "gradients=size=1280x720:rate=30:c0=0x23507a:c1=0xd79a5b:speed=0.01" \
+    "${SILENCE[@]}" "${SILENCE[@]}" -i english.srt -i signs.ass -i french.vtt -i picture.sup \
+    -map 0 -map 1 -map 2 -map 3 -map 4 -map 5 -map 6 -t 90 -c:v libx264 -preset veryfast -pix_fmt yuv420p \
+    -c:a aac -c:s:0 srt -c:s:1 ass -c:s:2 webvtt -c:s:3 copy -default_mode passthrough -disposition 0 \
+    -metadata:s:a:0 language=eng -metadata:s:a:1 language=deu -metadata:s:a:1 title=Commentary \
+    -metadata:s:s:0 language=eng -metadata:s:s:1 language=deu -metadata:s:s:1 title=Signs \
+    -metadata:s:s:2 language=fra -metadata:s:s:3 language=jpn
+# The subtitles that MP4 has.
+make mov_text.mp4 -i whole_small.mkv -i english.srt -map 0 -map 1 -c copy -c:s mov_text
+
+# Long enough for its position to be remembered.
+make "drive/Long/Long crossing.mkv" -f lavfi -i "$(picture 320x180 10)" "${SILENCE[@]}" -t 420 -c:v libx264 \
+    -preset veryfast -pix_fmt yuv420p -c:a aac -b:a 32k

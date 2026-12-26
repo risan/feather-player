@@ -6,6 +6,16 @@ $root = Split-Path $PSScriptRoot
 $wren = Join-Path $root 'target\release\wren.exe'
 $media = Join-Path $root 'media'
 
+# Wren remembers things in a folder of this script's own, never in the user's. It starts with as many
+# files as Wren keeps, all made up, which the empty window lists.
+$env:WREN_DATA = Join-Path $root 'target\measure-data'
+Remove-Item $env:WREN_DATA -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $env:WREN_DATA | Out-Null
+$remembered = @('wren 1') + @(1..50 | ForEach-Object {
+        "file`t`t2538`t`t`tC:\made-up\A film with a name of a usual length $_.mkv"
+    })
+Set-Content -Path (Join-Path $env:WREN_DATA 'memory.txt') -Value $remembered -Encoding Ascii
+
 Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
@@ -264,3 +274,4 @@ function Measure-Playing([string] $file, [string] $video, [string] $decoder) {
 '  1080p H.264       ' + (Measure-Playing 'sync_1080p.mkv' 'true' 'graphics-card')
 '  4K HEVC 10-bit    ' + (Measure-Playing 'sync_4k10.mkv' 'true' 'graphics-card')
 '  1080p, processor  ' + (Measure-Playing 'h264_10bit.mkv' 'true' 'processor')
+Remove-Item $env:WREN_DATA -Recurse -Force

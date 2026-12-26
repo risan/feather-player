@@ -5,7 +5,9 @@
   after a seek are fixed.
 - Slice 2 (`feat/controls`) is built: everything in `controls.md` that is not marked (3). The 33
   findings of its external review are fixed, except that music after a video does not fit the memory
-  limit (see Left open). Slices 3 and 4 are not started.
+  limit (see Left open).
+- Slice 3 (`feat/tracks`) is built: `tracks.md` and the items marked (3). Its external review has not
+  run. Slice 4 is not started.
 
 ## Build and check (Windows toolchain, from PowerShell)
 - A fresh clone: `scripts\get-ffmpeg.ps1`, then `cargo build --release`.
@@ -16,9 +18,12 @@
   Music or a video without sound therefore ends with 1; `reasons=` says why. `--speed 1.5` tests
   another speed; the 40 ms are then measured in the viewer's time.
 - `scripts\measure.ps1` needs a release build.
-- `scripts\drive.ps1` needs a release build and takes about 4 minutes. It posts messages to Wren's own
+- `scripts\drive.ps1` needs a release build and takes about 10 minutes. It posts messages to Wren's own
   window and asks it for its state with the window message `Wren.Query`. Keep the mouse away from the
   window. `-Shots <folder>` writes pictures of the window.
+- Wren remembers in `%LOCALAPPDATA%\Wren\memory.txt`. `WREN_DATA` (a full path) names another folder;
+  set to anything else, nothing is remembered. `drive.ps1` and `measure.ps1` set it to a folder under
+  `target`, and the self test remembers nothing. Set it too when you try a build by hand.
 
 ## Facts that cost time
 - Cargo 1.100 puts test programs in `target\<profile>\build\<pkg>\<hash>\out`. `build.rs` copies the
@@ -45,6 +50,9 @@
 - A media key that is posted as `WM_KEYDOWN` does not become `WM_APPCOMMAND`. Wren maps the keys.
 - `drive.ps1` asks what the latest present drew (`Renderer::drawn`), not what the window wanted.
 - The self test must not ask whether its file is a folder: asking opens a named pipe.
+- A click that opens a dialog must be posted: the dialog runs inside the click, so a sent one does
+  not return.
+- A window size only counts as the user's own after `WM_SIZING`, so `drive.ps1` sends that message.
 - The sync test fails now and then while other programs use the graphics card or the processor:
   `Present` then blocks for up to 280 ms. Run it on a quiet machine.
 
@@ -58,6 +66,9 @@
   hold, and `Ui::settle` is the one place that drops it when the file, list or size changes. `frame.rs`
   title bar and size, `shell.rs` dialog, drop, menu and Explorer, `playlist.rs` folder order,
   `folder.rs` the thread that reads folders, `input.rs` keys.
+- `src/subtitle.rs`: the parser of SRT, ASS, WebVTT and mov_text (our own, no FFmpeg subtitle
+  decoder). `src/tracks.rs`: names of tracks and which one is on. `src/memory.rs`: what is remembered,
+  and the thread that writes it. Subtitle files are read on threads of their own.
 
 ## Measured on 2026-12-26 (RTX 5070 Ti, 143 Hz, 125 % scaling, private working set), slice 2
 - Start to a visible window: 27 ms median, 32 ms worst.
@@ -72,21 +83,28 @@
   about a second, so no cause is known. The 1.2 s of p99 and the 103 underruns of that run point at
   the whole PC being busy.
 
+## Measured on 2026-12-26, slice 3
+- Start to a visible window: 27 ms median, 41 ms worst.
+- Memory, with 50 remembered files: empty 15.2 MB, MP3 18.6, FLAC 18.2, MP3 with a big cover 18.7, a
+  folder of 10,000 names 19.7, music after a video 29.5, 1080p 51.8, 4K 94.3, 1080p on the processor
+  76.5.
+- With a decoder that takes 45 ms more for each picture of 33 ms (`--slow 45`), the picture is at most
+  190 to 330 ms late. It gets there where the file has few pictures that nothing else needs.
+
 ## Left open
 - Music after a video stays at 28 to 29 MB, over the 20 MB of AC3. Music alone is 19. What the video
   drew with is released, and a new graphics device only gets it to 26 MB. The rest stays in the process
   (driver and FFmpeg libraries, freed memory that Windows keeps resident).
-- A folder of 10,000 names leaves 0.4 MB to the limit.
+- A folder of 10,000 names leaves 0.3 MB to the limit.
+- After a jump back of the timestamps the length is not known. A seek past a join reads on from
+  before it. A joined TS file also says "Parts of this file are damaged".
 - One thread reads folders. A lost network folder delays every later listing, not the window.
 - Not driven, because it needs a real mouse or changes the PC: dragging the window by the picture, "Show
   in Explorer", the snap layouts themselves (only that Windows is told where the button is), dragging an
   edge, a taskbar that hides itself, animations turned off, moving between screens of different scaling.
 - Never run: Windows 10 (the older icon font), a scaling of 150 %.
-- Video that is rotated by its metadata (phones) is shown unrotated. Interlaced video is not deinterlaced.
+- Mirrored video stays mirrored. Interlaced video with the bottom field first has no test file.
 - Not tested on real hardware events: switching or removing the sound device, a PC with none, a
   reset of the graphics driver (only its message, posted by hand, WM_APP), HDR colours, moving the
   window by hand while it plays.
-- A decoder on the processor that is slower than real time does not skip pictures to catch up.
 - The path for a picture that the card cannot draw has never run.
-- A file whose timestamps jump far ahead for sound and picture together (joined TS recordings) plays
-  silence for the length of the jump. Not seen, read from the code. Fix it in slice 3 at the latest.

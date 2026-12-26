@@ -1,4 +1,4 @@
-# Drives the release window with keyboard and mouse messages, and checks what happens (AC5).
+# Drives the release window with keyboard and mouse messages, and checks what happens (AC5, AC6).
 # Needs a release build and the files of scripts/make-media.sh. Every message goes to Wren's own
 # window: the real mouse is not moved, nothing is typed into other programs, and the window never
 # takes the focus. All sound in these files is silent. Keep the mouse away from the window.
@@ -10,6 +10,19 @@ $root = Split-Path $PSScriptRoot
 $wren = Join-Path $root 'target\release\wren.exe'
 $trips = Join-Path $root 'media\drive\Trips'
 $songs = Join-Path $root 'media\drive\Songs'
+$film = Join-Path $root 'media\drive\Film\Evening ferry.mkv'
+$words = Join-Path $root 'media\drive\Other\extra words.srt'
+$long = Join-Path $root 'media\drive\Long\Long crossing.mkv'
+
+# Wren remembers things in a folder of this script's own, never in the user's. Each window that this
+# script starts, and every process that it starts itself, gets it.
+$data = Join-Path $root 'target\drive-data'
+$env:WREN_DATA = $data
+$remembered = Join-Path $data 'memory.txt'
+# The user's own file, which must not be touched. Only its time is looked at.
+$own = Join-Path $env:LOCALAPPDATA 'Wren\memory.txt'
+function Own-Time { if (Test-Path $own) { (Get-Item $own).LastWriteTimeUtc.Ticks } else { 'none' } }
+$ownBefore = Own-Time
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -92,6 +105,9 @@ public sealed class Wren : IDisposable {
         uint timeout, out IntPtr result);
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
     static extern IntPtr SendText(IntPtr window, uint message, IntPtr w, string text, uint flags,
+        uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    static extern IntPtr SendRect(IntPtr window, uint message, IntPtr w, ref Rect l, uint flags,
         uint timeout, out IntPtr result);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
@@ -195,6 +211,16 @@ public sealed class Wren : IDisposable {
     }
 
     public long Query(int what, long which) { return Send(query, what, which); }
+
+    // Tells the window that the user drags its right edge.
+    public void Sizing() {
+        Rect rect;
+        IntPtr result;
+        GetWindowRect(Window, out rect);
+        if (SendRect(Window, 0x0214, (IntPtr)2, ref rect, 2, 5000, out result) == IntPtr.Zero) {
+            throw new Exception("the window does not answer");
+        }
+    }
 
     public string Title() {
         var text = new StringBuilder(512);
@@ -354,11 +380,12 @@ function Plays([string] $name) {
 function Px([double] $units) { [int][math]::Round($units * $w.Scale) }
 
 $parts = @{ Minimize = 1; Maximize = 2; Close = 3; Seek = 4; Play = 5; Previous = 6; Next = 7; Mute = 8
-    Volume = 9; Time = 10; Speed = 11; Files = 12; FullScreen = 13; Open = 14; List = 15
+    Volume = 9; Time = 10; Speed = 11; Files = 12; FullScreen = 13; Open = 14; List = 15; Tracks = 16
 }
 $keys = @{ Space = 0x20; Left = 0x25; Up = 0x26; Right = 0x27; Down = 0x28; Home = 0x24; Escape = 0x1B
     Return = 0x0D; Tab = 0x09; Back = 0x08; PageUp = 0x21; PageDown = 0x22; F11 = 0x7A
-    K = 0x4B; M = 0x4D; F = 0x46; N = 0x4E; P = 0x50; L = 0x4C; O = 0x4F
+    K = 0x4B; M = 0x4D; F = 0x46; N = 0x4E; P = 0x50; L = 0x4C; O = 0x4F; T = 0x54; S = 0x53; A = 0x41
+    G = 0x47; H = 0x48
 }
 
 function Get-Part($name) {
@@ -416,15 +443,87 @@ function Step-Aside($player) {
         $player.MoveTo($place[0], $place[1])
     }
 }
-function Start-Wren([string] $arguments, [string] $log = '') {
+# Each window starts with nothing remembered, unless it is told to keep what the last one left.
+# -InPlace leaves the window where it opens, even under the real pointer.
+function Start-Wren([string] $arguments, [string] $log = '', [switch] $Keep, [switch] $InPlace) {
+    if (-not $Keep) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
     $player = [Wren]::new($wren, $arguments, $log)
-    Step-Aside $player
+    if (-not $InPlace) { Step-Aside $player }
     return $player
 }
 function Loaded([string] $module) {
     @(Get-Process -Id $w.Id | ForEach-Object Modules | Where-Object ModuleName -like "$module*").Count -gt 0
 }
 function Title-Is([string] $name) { $w.Title() -eq "$name - Wren" }
+# Words that the latest present drew, and not what was asked for.
+function Drawn-Text([int] $which) {
+    $text = New-Object System.Text.StringBuilder
+    foreach ($at in 0..2000) {
+        $unit = $w.Query(21, ($which -shl 16) -bor $at)
+        if ($unit -lt 0) { break }
+        $null = $text.Append([char] $unit)
+    }
+    $text.ToString().TrimEnd("`n")
+}
+function Subtitle { Drawn-Text 0 }
+function Menu-Text { Drawn-Text 1 }
+function Recent-Text { Drawn-Text 2 }
+function Label-Text { Drawn-Text 3 }
+function Menu-Lines { @((Menu-Text) -split "`n") }
+# Where the latest present drew the subtitle (0) or the picture (1).
+function Drawn-Box([int] $which) {
+    $packed = $w.Query(22, $which)
+    [pscustomobject]@{
+        x = $packed -band 0xffff; y = ($packed -shr 16) -band 0xffff
+        width = ($packed -shr 32) -band 0xffff; height = ($packed -shr 48) -band 0xffff
+    }
+}
+# Clicks the line of the tracks menu with these words. -Subtitle takes the one among the subtitles.
+# -Posted is for a line that opens a dialog, which runs inside the handling of the click.
+function Choose([string] $line, [switch] $Subtitle, [switch] $Posted) {
+    Click-Part Tracks
+    $null = Wait-For { (Menu-Text) -match 'Subtitles' }
+    $lines = Menu-Lines
+    $second = [Array]::IndexOf($lines, 'Subtitles')
+    $from = if ($Subtitle) { $second } else { 0 }
+    $row = [Array]::IndexOf($lines, $line, $from)
+    # The line between sound and subtitles is a row without words.
+    if ($row -ge 0 -and $lines[0] -eq 'Sound' -and $row -ge $second) { $row++ }
+    $item = if ($row -ge 0) { Get-Part (100 + $row) }
+    if (-not $item) { Check "the menu has $line" $false (Menu-Text); Key Escape; return }
+    if (-not $Posted) { Click ($item.x + 20) ($item.y + $item.height / 2); return }
+    $place = At ($item.x + 20) ($item.y + $item.height / 2)
+    $w.Post(0x0201, 1, $place)
+    $w.Post(0x0202, 0, $place)
+}
+function Close-Wren {
+    Caption Close 20
+    Check 'it closes' ($w.ExitCode(5000) -eq 0)
+    $w.Dispose()
+}
+function Show-Controls { Move-Mouse 5 100; Move-Mouse 6 100; $null = Wait-For { (Alpha) -eq 100 } }
+function Hide-Controls { $null = $w.Send(0x02A3, 0, 0); $null = Wait-For { (Alpha) -eq 0 } 6 }
+function Right-Click([int] $x, [int] $y) {
+    $w.Post(0x0204, 2, (At $x $y))
+    $w.Post(0x0205, 0, (At $x $y))
+    Check 'a right click opens a menu' (Wait-For { $w.Find('#32768') -ne [IntPtr]::Zero })
+}
+function Menu-Keys([string[]] $names) {
+    foreach ($name in $names) { $w.Post(0x0100, $keys[$name], 0) }
+}
+# The colour of the window at these points, from its own picture.
+function Colours($points) {
+    $path = Join-Path $root 'target\drive-pixels.png'
+    $w.Capture($path)
+    $bitmap = [System.Drawing.Bitmap]::new($path)
+    try {
+        foreach ($point in $points) { $bitmap.GetPixel([int] $point[0], [int] $point[1]) }
+    }
+    finally {
+        $bitmap.Dispose()
+        Remove-Item $path
+    }
+}
 
 $walk = 'Hill walk 1.mkv'
 
@@ -594,7 +693,7 @@ try {
     Click-Part Speed
     Check 'the speed button opens a menu' (MenuOpen)
     Shot 'video-speed-menu'
-    $item = Get-Part 25
+    $item = Get-Part 105
     Click ($item.x + 20) ($item.y + $item.height / 2)
     Check 'choosing 2x sets it' ((Speed) -eq 200) (Speed)
     Check 'and closes the menu' (-not (MenuOpen))
@@ -811,7 +910,7 @@ try {
     $w.Resize((Px 440), (Px 200))
     Start-Sleep -Milliseconds 300
     Click-Part Speed
-    $hits = foreach ($choice in 20..25) { $item = Get-Part $choice; Hit ($item.x + $item.width / 2) ($item.y + $item.height / 2) }
+    $hits = foreach ($choice in 100..105) { $item = Get-Part $choice; Hit ($item.x + $item.width / 2) ($item.y + $item.height / 2) }
     Check 'every speed can be clicked in the lowest window' (@($hits | Where-Object { $_ -ne 1 }).Count -eq 0) "$hits"
     Shot 'video-narrow-speed-menu'
     $w.Resize((Px 360), (Px 200))
@@ -899,10 +998,10 @@ try {
     Key F
     Check 'music has no full screen' (-not (FullScreen))
     Click-Part Speed
-    $hits = foreach ($choice in 20..25) { $item = Get-Part $choice; Hit ($item.x + $item.width / 2) ($item.y + $item.height / 2) }
+    $hits = foreach ($choice in 100..105) { $item = Get-Part $choice; Hit ($item.x + $item.width / 2) ($item.y + $item.height / 2) }
     Check 'every speed of the small music window can be clicked' (@($hits | Where-Object { $_ -ne 1 }).Count -eq 0) "$hits"
     Shot 'music-speed-menu'
-    $item = Get-Part 20
+    $item = Get-Part 100
     Click ($item.x + 10) ($item.y + 10)
     Check 'the first choice sets its speed' ((Speed) -eq 50) (Speed)
     Key Back
@@ -1012,6 +1111,327 @@ finally {
     $w.Dispose()
 }
 
+Write-Host 'Subtitles beside and inside a film (AC6)'
+$name = 'Evening ferry.mkv'
+$w = Start-Wren "`"$film`""
+try {
+    Check 'a file beside the video is on at the start' (Wait-For { (Plays $name) -and (Subtitle) -match '^Deutsch \d$' } 8) (Subtitle)
+    Hide-Controls
+    $low = Drawn-Box 0
+    $picture = Drawn-Box 1
+    $off = [math]::Abs(($low.x + $low.width / 2) - ($picture.x + $picture.width / 2))
+    Check 'the subtitle is centred low on the picture' ($off -le 3 -and $low.y -gt $picture.y + $picture.height * 0.6 -and $low.y + $low.height -le $picture.y + $picture.height -and $low.width -le $picture.width * 0.8 + 1) "$low on $picture"
+    Shot 'subtitles-only'
+    Show-Controls
+    $bar = Get-Part Seek
+    Check 'it lies above the controls while they show' (Wait-For { (Drawn-Box 0).y + (Drawn-Box 0).height -le $bar.y }) "$(Drawn-Box 0), $bar"
+    Shot 'subtitles-controls'
+    Hide-Controls
+    Check 'and comes down again' (Wait-For { (Drawn-Box 0).y -eq $low.y }) "$(Drawn-Box 0), $low"
+
+    Key T
+    Check 'T opens the menu of sound and subtitles' (Wait-For { (MenuOpen) -and (Menu-Text) -match 'Open a file' }) (Menu-Text)
+    $expected = @('Sound', 'English *', 'German, Commentary', 'Subtitles', 'Off', 'English', 'German, Signs',
+        'French', 'Japanese (not supported)', 'German *', "Open a file$([char] 0x2026)")
+    Check 'it names each track, and marks what is on' (((Menu-Lines) -join '|') -eq ($expected -join '|')) ((Menu-Lines) -join '|')
+    Shot 'tracks-menu'
+    $item = Get-Part 109
+    Click ($item.x + 20) ($item.y + $item.height / 2)
+    Start-Sleep -Milliseconds 300
+    Check 'a track that is not supported cannot be chosen' ((MenuOpen) -and (Subtitle) -match '^Deutsch') (Subtitle)
+    Key Escape
+    Check 'Esc closes the menu' (-not (MenuOpen))
+
+    Choose 'English' -Subtitle
+    Check 'choosing a subtitle track shows it' (Wait-For { (Subtitle) -match '^English \d' } 3) (Subtitle)
+    Check 'and closes the menu' (-not (MenuOpen))
+
+    Write-Host 'Offset'
+    Key Space
+    Key Home
+    $null = Wait-For { Seen-Between 0 1 }
+    Key Right
+    Key Right
+    Check 'paused at 10 s the second cue shows' (Wait-For { (Seen-Between 9.9 10.2) -and (Subtitle) -eq 'English 2' }) "$(Position) $(Subtitle)"
+    Key H
+    Check 'H shows them 0.1 s later' (Wait-For { (Subtitle) -match '^English 1\n' }) (Subtitle)
+    Check 'and says so' (Wait-For { (Label-Text) -eq 'Subtitles +0.1 s' }) (Label-Text)
+    Key H
+    Key H
+    Check 'three times are 0.3 s' (Wait-For { (Label-Text) -eq 'Subtitles +0.3 s' }) (Label-Text)
+    Key G
+    Key G
+    Key G
+    Key G
+    Check 'G shows them earlier' (Wait-For { (Label-Text) -eq 'Subtitles -0.1 s' -and (Subtitle) -eq 'English 2' }) "$(Label-Text) $(Subtitle)"
+    Key H
+    Key Space
+
+    Write-Host 'Keys for the tracks'
+    Hide-Controls
+    Key S
+    Check 'S takes the next track, drawn text without drawings' (Wait-For { (Subtitle) -match '^Signs \d$' }) (Subtitle)
+    Check 'and names it' (Wait-For { (Label-Text) -eq 'Subtitles: German, Signs' }) (Label-Text)
+    Key S
+    Check 'then WebVTT' (Wait-For { (Subtitle) -match '^French \d$' }) (Subtitle)
+    Key S
+    Check 'then it passes over the picture track to the file beside' (Wait-For { (Subtitle) -match '^Deutsch \d$' }) (Subtitle)
+    Key S
+    Check 'then none' (Wait-For { (Label-Text) -eq 'Subtitles off' -and (Subtitle) -eq '' }) "$(Label-Text) $(Subtitle)"
+    Key S
+    Check 'and round to the first' (Wait-For { (Subtitle) -match '^English \d' }) (Subtitle)
+    $at = Position
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Key A
+    Check 'A takes the next sound track and names it' (Wait-For { (Label-Text) -eq 'Sound: German, Commentary' }) (Label-Text)
+    $moved = Wait-For { (Running) -and (Position) -gt $at + 0.2 } 3
+    $lost = $watch.Elapsed.TotalSeconds - ((Position) - $at)
+    Check 'playing goes on at the same place, with a break of less than a second' ($moved -and $lost -lt 1 -and (Position) -lt $at + 3) "$at, $(Position), $lost s lost"
+    Key T
+    Check 'the menu marks the new sound' (Wait-For { (Menu-Lines) -contains 'German, Commentary *' }) (Menu-Text)
+    Key Escape
+
+    Write-Host 'The right click menu has the tracks'
+    $middle = Center
+    Right-Click $middle.x $middle.y
+    # Open, Play, Previous, Next, Speed, Sound, Subtitles: the last one opens on Off.
+    Menu-Keys @('Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Right', 'Return')
+    Check 'its Subtitles submenu turns them off' (Wait-For { $w.Find('#32768') -eq [IntPtr]::Zero -and (Subtitle) -eq '' }) (Subtitle)
+
+    Write-Host 'Subtitle files'
+    $w.Drop(@($words))
+    Check 'a dropped subtitle file is shown with the film' (Wait-For { (Subtitle) -match '^Extra \d$' }) (Subtitle)
+    Check 'and the film plays on' ((Plays $name) -and (Position) -gt $at)
+    Choose 'Off' -Subtitle
+    Check 'Off takes it away' (Wait-For { (Subtitle) -eq '' })
+    Choose "Open a file$([char] 0x2026)" -Subtitle -Posted
+    Check 'Open a file asks for one' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
+    $dialog = $w.Find('#32770')
+    [Wren]::SetText([Wren]::FileNameBox($dialog), $words)
+    $w.PostTo($dialog, 0x0111, 1, 0)
+    Check 'and shows it' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
+    if ($w.Find('#32770') -ne [IntPtr]::Zero) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) }
+
+    Write-Host 'The tracks menu in the smallest window'
+    $w.Resize((Px 360), (Px 200))
+    Start-Sleep -Milliseconds 300
+    Show-Controls
+    Click-Part Tracks
+    Check 'it opens' (Wait-For { (MenuOpen) -and (Menu-Text) -ne '' }) (Menu-Text)
+    $first = Menu-Text
+    $shown = @(100..111 | Where-Object { Get-Part $_ })
+    $outside = @($shown | Where-Object { $item = Get-Part $_; (Hit ($item.x + 20) ($item.y + $item.height / 2)) -ne 1 -or $item.y -lt (Px 32) })
+    Check 'every row in view can be clicked, below the title bar' ($shown.Count -gt 0 -and $outside.Count -eq 0) "$shown, not $outside"
+    Shot 'narrow-tracks-menu'
+    $item = Get-Part $shown[0]
+    $screen = $w.ToScreen($item.x + 20, $item.y + 3)
+    foreach ($notch in 1..8) { $null = $w.Send(0x020A, (-120 -shl 16), (At $screen.x $screen.y)) }
+    Check 'the wheel scrolls it to its last row' (Wait-For { (Menu-Lines)[-1] -match '^Open a file' -and (Menu-Text) -ne $first }) (Menu-Text)
+    Key Escape
+    $w.Resize((Px 900), (Px 520))
+
+    Write-Host 'What was chosen for a film is remembered'
+    Choose 'French' -Subtitle
+    $null = Wait-For { (Subtitle) -match '^French' }
+    Close-Wren
+    $w = Start-Wren "`"$film`"" -Keep
+    Check 'the subtitle track is the same' (Wait-For { (Plays $name) -and (Subtitle) -match '^French \d$' } 8) (Subtitle)
+    Key T
+    Check 'and the sound track' (Wait-For { (Menu-Lines) -contains 'German, Commentary *' }) (Menu-Text)
+    Key Escape
+    Check 'a short film starts at its start' ((Position) -lt 5) (Position)
+    Key H
+    Check 'and its subtitles are not moved' (Wait-For { (Label-Text) -eq 'Subtitles +0.1 s' }) (Label-Text)
+    $w.Drop(@($words))
+    $null = Wait-For { (Subtitle) -match '^Extra' }
+    Close-Wren
+    $w = Start-Wren "`"$film`"" -Keep
+    Check 'a subtitle file from another folder is remembered too' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
+    Check 'the focus was never taken' (-not $w.HasFocus())
+}
+finally {
+    $w.Dispose()
+}
+
+Write-Host 'Position, volume and window are remembered'
+$w = Start-Wren "`"$long`""
+try {
+    $null = Wait-For { Plays 'Long crossing.mkv' } 8
+    Key Down
+    Key M
+    Click-Part Seek 0.25
+    $null = Wait-For { Seen-Between 90 120 }
+    Key Space
+    # As when the user drags an edge.
+    $w.Sizing()
+    $w.Resize((Px 700), (Px 420))
+    Start-Sleep -Milliseconds 300
+    $at = Position
+    $size = $w.Client()
+    $corner = $w.ToScreen(0, 0)
+    Close-Wren
+    $w = Start-Wren "`"$long`"" -Keep -InPlace
+    $client = $w.Client()
+    $now = $w.ToScreen(0, 0)
+    Step-Aside $w
+    Check 'it goes on where it stopped, and says so' (Wait-For { (Label-Text) -match '^Resumed at 0[12]:\d\d  Home: from start$' } 8) (Label-Text)
+    Shot 'resumed'
+    Check 'at that place' (Wait-For { (Running) -and (Position) -ge $at - 1 -and (Position) -lt $at + 6 } 8) "$at, $(Position)"
+    Check 'volume and mute are as they were' ((Volume) -eq 95 -and (Muted)) "$(Volume), $(Muted)"
+    Check 'the window has the size that the user gave it' ($client.right -eq $size.right -and $client.bottom -eq $size.bottom) "$($client.right)x$($client.bottom), not $($size.right)x$($size.bottom)"
+    Check 'and its place' ([math]::Abs($now.x - $corner.x) -le 1 -and [math]::Abs($now.y - $corner.y) -le 1) "$($now.x), $($now.y), not $($corner.x), $($corner.y)"
+    Check 'the speed is normal' ((Speed) -eq 100) (Speed)
+    Check 'the label goes after a few seconds' (Wait-For { -not (Labelled) } 6)
+    Key Home
+    Check 'Home goes to the start' (Wait-For { Seen-Between 0 3 }) (Seen)
+    Click-Part Seek 0.97
+    $null = Wait-For { Seen-Between 395 420 }
+    Close-Wren
+    $w = Start-Wren "`"$long`"" -Keep
+    $null = Wait-For { (Plays 'Long crossing.mkv') -and (Position) -gt 1 } 8
+    Check 'a place near the end is forgotten' ((Position) -lt 6 -and (Label-Text) -notmatch 'Resumed') "$(Position) $(Label-Text)"
+}
+finally {
+    $w.Dispose()
+}
+
+# A window that the user did not size is small again, without a file.
+$w = Start-Wren ''
+try {
+    $w.Resize((Px 700), (Px 420))
+    Close-Wren
+    $w = Start-Wren '' -Keep
+    $client = $w.Client()
+    Check 'a size that the user did not give is not remembered' ($client.right -eq (Px 576) -and $client.bottom -eq (Px 220)) "$($client.right)x$($client.bottom)"
+}
+finally {
+    $w.Dispose()
+}
+
+Write-Host 'Recent files'
+$gone = Join-Path $root 'target\drive-gone'
+New-Item -ItemType Directory -Force $gone | Out-Null
+Copy-Item "$trips\Hill walk 2.mp4" "$gone\Gone soon.mp4"
+$w = Start-Wren "`"$long`""
+try {
+    $null = Wait-For { Plays 'Long crossing.mkv' } 8
+    Click-Part Seek 0.25
+    $null = Wait-For { Seen-Between 90 120 }
+    Close-Wren
+    foreach ($file in @($film, "$gone\Gone soon.mp4", "$songs\02 Quiet Harbour.flac")) {
+        $w = Start-Wren "`"$file`"" -Keep
+        $null = Wait-For { (Running) -and (Position) -gt 0.3 } 8
+        Close-Wren
+    }
+    Remove-Item "$gone\Gone soon.mp4"
+    $w = Start-Wren '' -Keep
+    $null = Wait-For { (Recent-Text) -ne '' }
+    $lines = @((Recent-Text) -split "`n")
+    $wanted = '^02 Quiet Harbour\.flac\|04:07~Gone soon\.mp4\|00:20~Evening ferry\.mkv\|01:30~Long crossing\.mkv\|0[12]:\d\d of 07:00$'
+    Check 'the empty window lists the newest files, with their times' (($lines -join '~') -match $wanted) ($lines -join '~')
+    Shot 'recent'
+    Key Tab
+    Key Tab
+    Check 'Tab goes on to the files' ($w.Query(8, 0) -eq 1000) ($w.Query(8, 0))
+    Key Down
+    Check 'and Down to the next' ($w.Query(8, 0) -eq 1001) ($w.Query(8, 0))
+    Key Return
+    Check 'Enter on a file that is gone says so' (Wait-For { (Told) -and (Message) } 8)
+    Close-Wren
+    $w = Start-Wren '' -Keep
+    $null = Wait-For { (Recent-Text) -ne '' }
+    Check 'and its row has gone' ((Recent-Text) -notmatch 'Gone soon' -and (Recent-Text) -match 'Quiet Harbour') (Recent-Text)
+    $row = Get-Part 1001
+    Click ($row.x + 20) ($row.y + $row.height / 2)
+    Check 'a click opens the file' (Wait-For { Plays $name } 8) $w.Title()
+    Close-Wren
+    $w = Start-Wren '' -Keep
+    $null = Wait-For { (Recent-Text) -match '^Evening ferry' }
+    $row = Get-Part 1002
+    Right-Click ($row.x + 20) ($row.y + $row.height / 2)
+    Menu-Keys @('Down', 'Return')
+    Check 'Remove from the list takes one file' (Wait-For { (Recent-Text) -notmatch 'Long crossing' -and (Recent-Text) -match 'Quiet Harbour' }) (Recent-Text)
+    $row = Get-Part 1000
+    Right-Click ($row.x + 20) ($row.y + $row.height / 2)
+    Menu-Keys @('Down', 'Down', 'Return')
+    Check 'Clear the list takes all' (Wait-For { (Recent-Text) -eq '' -and -not (Get-Part 1000) }) (Recent-Text)
+    Close-Wren
+    $w = Start-Wren '' -Keep
+    Start-Sleep -Milliseconds 300
+    Check 'and they stay gone' (-not (Get-Part 1000) -and (Recent-Text) -eq '') (Recent-Text)
+}
+finally {
+    $w.Dispose()
+    Remove-Item $gone -Recurse -Force
+}
+
+Write-Host 'Two windows, and a damaged memory'
+$w = Start-Wren "`"$film`""
+try {
+    $null = Wait-For { Plays $name } 8
+    $other = Start-Wren "`"$long`"" -Keep
+    try {
+        $first = $w
+        $w = $other
+        $null = Wait-For { Plays 'Long crossing.mkv' } 8
+        Close-Wren
+        $w = $first
+        Close-Wren
+    }
+    finally {
+        $other.Dispose()
+    }
+    $w = Start-Wren '' -Keep
+    $null = Wait-For { (Recent-Text) -ne '' }
+    Check 'two windows keep the files of both' ((Recent-Text) -match 'Evening ferry' -and (Recent-Text) -match 'Long crossing') (Recent-Text)
+    Close-Wren
+    [IO.File]::WriteAllBytes($remembered, [byte[]] (1..4096 | ForEach-Object { 255 }))
+    $w = Start-Wren '' -Keep
+    Start-Sleep -Milliseconds 500
+    Check 'a damaged memory is a fresh start, without a message' ((Kind) -eq 'empty' -and -not (Message) -and (Recent-Text) -eq '') "$(Kind) $(Recent-Text)"
+}
+finally {
+    $w.Dispose()
+}
+
+Write-Host 'Turned pictures'
+foreach ($turn in 90, 180, 270) {
+    $w = Start-Wren "`"$root\media\turn_$turn.mp4`""
+    try {
+        $null = Wait-For { (Plays "turn_$turn.mp4") -and (Position) -gt 0.5 } 8
+        Key Space
+        Start-Sleep -Milliseconds 300
+        $box = Drawn-Box 1
+        $middle = $box.x + $box.width / 2
+        $half = $box.y + $box.height / 2
+        $top, $bottom, $left, $right = Colours @(@($middle, ($box.y + $box.height * 0.11)), @($middle, ($box.y + $box.height * 0.7)),
+            @(($box.x + $box.width * 0.1), $half), @(($box.x + $box.width * 0.9), $half))
+        $red = @(@($top, $bottom, $left, $right) | ForEach-Object { $_.R -gt $_.B })
+        Check "turned by $turn it stands upright" (($red -join ' ') -eq 'True False False False') ($red -join ' ')
+        $portrait = $turn -ne 180
+        Check "turned by $turn the picture has its shape" (($box.height -gt $box.width) -eq $portrait) "$($box.width)x$($box.height)"
+        if ($turn -eq 90) { Shot 'video-turned' }
+    }
+    finally {
+        $w.Dispose()
+    }
+}
+
+Write-Host 'Interlaced'
+$w = Start-Wren "`"$root\media\interlaced.mkv`""
+try {
+    $null = Wait-For { (Plays 'interlaced.mkv') -and (Position) -gt 0.5 } 8
+    Hide-Controls
+    $box = Drawn-Box 1
+    $x = $box.x + $box.width / 2
+    $column = @(Colours @(0..99 | ForEach-Object { , @($x, ($box.y + $box.height / 2 + $_)) }))
+    $step = (1..99 | ForEach-Object { [math]::Abs($column[$_].R - $column[$_ - 1].R) } | Measure-Object -Maximum).Maximum
+    Check 'the two fields are not woven into stripes' ($step -lt 20) "neighbouring lines differ by $step"
+}
+finally {
+    $w.Dispose()
+}
+
 Write-Host 'Sound and picture while the controls fade and the list scrolls (AC2)'
 foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080p.mkv', ' --speed 1.5'),
         @('sync_4k10.mkv', ' --speed 2'))) {
@@ -1077,6 +1497,10 @@ foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080
         $w.Dispose()
     }
 }
+
+Write-Host 'The user''s own memory'
+Check 'was not touched' ((Own-Time) -eq $ownBefore) "$ownBefore, $(Own-Time)"
+Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "$($script:checks - $script:failures.Count) of $script:checks checks passed"
 if ($script:failures.Count -gt 0) {

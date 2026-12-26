@@ -31,6 +31,8 @@ Part of the contract for slice 3, together with the items marked (3) in `control
 ## What Wren remembers
 - Volume, mute, window size and place, and per file: position, sound and subtitle track. Speed always
   starts at 1. A place that is not on any screen now is ignored.
+- The size is kept only when the user gave it, by dragging an edge. A window that fitted itself to a
+  video is not kept at that size: it fits the next one anew. Maximized is kept.
 - One file in `%LOCALAPPDATA%\Wren\`, written on a thread, first to a temporary file and then renamed. A
   damaged file means a fresh start, never a message or a crash. Two open windows do not lose each
   other's files: read again before writing.
@@ -50,7 +52,8 @@ Part of the contract for slice 3, together with the items marked (3) in `control
   window size follows. Mirrored ones may stay as they are.
 - Interlaced video on the graphics card is deinterlaced by the video processor.
 - A jump of the timestamps of sound and picture together by more than 10 s, forwards or back, plays on
-  without silence, and the shown time goes on.
+  without silence, and the shown time goes on. A jump forward shortens the shown length by the gap.
+  After a jump back the length is not known, and the seek bar does nothing.
 - A decoder that is slower than real time skips pictures to stay with the sound.
 
 ## Limits
