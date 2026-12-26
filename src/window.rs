@@ -166,6 +166,16 @@ impl App {
             unsafe {
                 SetWindowTextW(self.window, w!("The graphics device stopped - Wren")).ok();
             }
+
+            // Nothing plays any more, so a test would wait for ever.
+            if let Some(test) = self.test.borrow_mut().as_mut() {
+                println!("message text=The graphics device stopped");
+                test.closed();
+                self.exit_code.set(2);
+                // SAFETY: the window is live.
+                unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)).ok() };
+            }
+
             return;
         }
 
@@ -357,6 +367,11 @@ impl App {
             WM_TIMER if wparam.0 == TEST_TIMER => self.test_step(),
             DEVICE_LOST => self.recover(),
             WM_DESTROY => {
+                // Says so when the test is not over.
+                if let Some(test) = self.test.borrow_mut().as_mut() {
+                    test.closed();
+                }
+
                 // The threads stop while the window still exists, because the renderer draws in it.
                 let session = self.session.borrow_mut().take();
                 drop(session);
@@ -454,7 +469,8 @@ pub fn run(options: Options) -> Result<i32> {
         windowed: Cell::new(None),
         test: RefCell::new(options.test),
         recovered: Cell::new(None),
-        exit_code: Cell::new(0),
+        // A test that does not get to its end has failed.
+        exit_code: Cell::new(i32::from(testing)),
     });
 
     // SAFETY: `app` outlives the window: it is dropped after the message loop has ended.
