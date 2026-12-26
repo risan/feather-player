@@ -469,7 +469,8 @@ function Shot([string] $name) {
         $w.Capture((Join-Path $Shots "$name.png"))
     }
 }
-# The real pointer would act on the controls, so the window moves away from it.
+# The real pointer would act on the controls or keep them there, so the window moves away from it. It
+# can also have grown under it since it opened.
 function Step-Aside($player) {
     $work = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $right = $work.Right - 800
@@ -543,7 +544,7 @@ function Close-Feather {
     $w.Dispose()
 }
 function Show-Controls { Move-Mouse 5 100; Move-Mouse 6 100; $null = Wait-For { (Alpha) -eq 100 } }
-function Hide-Controls { $null = $w.Send(0x02A3, 0, 0); $null = Wait-For { (Alpha) -eq 0 } 6 }
+function Hide-Controls { Step-Aside $w; $null = $w.Send(0x02A3, 0, 0); $null = Wait-For { (Alpha) -eq 0 } 6 }
 function Right-Click([int] $x, [int] $y) {
     # The window can have grown under the real pointer, which would take the highlight of the menu.
     Step-Aside $w
