@@ -7,16 +7,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, DRAG_TIMER, Grab, IDLE_TIMER, LABEL_TIMER, TOOLTIP_TIMER};
+use super::{App, DRAG_TIMER, Drag, FirstClick, Grab, IDLE_TIMER, LABEL_TIMER, TOOLTIP_TIMER};
 use crate::input::{Command, VOLUME_STEP};
 use crate::layout::{self, Kind, Layout, Part, SPEEDS};
-use crate::sys::{self, SECOND};
+use crate::sys;
 
 /// Milliseconds that the controls of a video stay after the mouse stops.
 const IDLE: u32 = 2000;
 const TOOLTIP: u32 = 500;
-/// The shortest time between two jumps while the seek bar is dragged.
-const DRAG: u32 = 100;
 /// Rows that one notch of the wheel scrolls the list.
 const WHEEL_ROWS: f32 = 2.0;
 
@@ -125,17 +123,15 @@ impl App {
         let layout = self.layout();
         let grab = self.ui.borrow().grab;
 
-        match grab {
-            Some(Grab::Seek { sought, .. }) => {
-                if let Some(rect) = layout.part(Part::Seek) {
-                    let fraction = layout::fraction(Part::Seek, rect, x);
-                    self.ui.borrow_mut().grab = Some(Grab::Seek { fraction, sought });
+        // Windows moves the pointer off the title bar before it says that the mouse is back.
+        self.ui.borrow_mut().over_title = false;
 
-                    if sys::now() - sought >= i64::from(DRAG) * (SECOND as i64 / 1000) {
-                        self.drag_seek();
-                    } else {
-                        self.set_timer(DRAG_TIMER, DRAG);
-                    }
+        match grab {
+            Some(Grab::Seek(mut drag)) => {
+                if let Some(rect) = layout.part(Part::Seek) {
+                    drag.fraction = layout::fraction(Part::Seek, rect, x);
+                    self.ui.borrow_mut().grab = Some(Grab::Seek(drag));
+                    self.drag_seek();
                 }
             }
             Some(Grab::Volume) => self.drag_volume(&layout, x),
@@ -161,7 +157,7 @@ impl App {
             let ui = self.ui.borrow();
             let menu = ui.menu.map(|_| choice(&layout, x, y));
             let row = layout.list.and_then(|list| {
-                layout::row_at(list, y, ui.scroll, self.files.borrow().names.len())
+                layout::row_at(list, y, ui.scroll, self.playlist.borrow().files.len())
             });
 
             (menu, row)
@@ -199,16 +195,20 @@ impl App {
         }
     }
 
+    /// Jumps to where the seek bar was dragged, or sets the timer for when it may.
     pub(super) fn drag_seek(&self) {
-        let fraction = match &mut self.ui.borrow_mut().grab {
-            Some(Grab::Seek { fraction, sought }) => {
-                *sought = sys::now();
-
-                *fraction
-            }
+        let due = match &mut self.ui.borrow_mut().grab {
+            Some(Grab::Seek(drag)) => drag.due(sys::now()),
             _ => return,
         };
-        self.seek_fraction(fraction);
+
+        match due {
+            Ok(fraction) => {
+                self.stop_timer(DRAG_TIMER);
+                self.seek_fraction(fraction);
+            }
+            Err(left) => self.set_timer(DRAG_TIMER, left),
+        }
     }
 
     fn drag_volume(&self, layout: &Layout, x: f32) {
@@ -227,6 +227,10 @@ impl App {
             // The ring of the keyboard goes when the mouse takes over.
             ui.focus = None;
             ui.tooltip = None;
+
+            if !double {
+                ui.clicked = None;
+            }
 
             ui.menu.map(|_| choice(&layout, x, y).0)
         };
@@ -251,13 +255,7 @@ impl App {
             Some(Part::Seek) => {
                 if let (Some(rect), Some(_)) = (layout.part(Part::Seek), self.playing().1) {
                     let fraction = layout::fraction(Part::Seek, rect, x);
-                    self.hold(
-                        Grab::Seek {
-                            fraction,
-                            sought: 0,
-                        },
-                        None,
-                    );
+                    self.hold(Grab::Seek(Drag::at(fraction)), None);
                     self.drag_seek();
                 }
             }
@@ -267,9 +265,8 @@ impl App {
             }
             Some(part) => self.hold(Grab::Button, Some(part)),
             None => {
-                // The first click of a double click has played or paused. This undoes it.
                 if double && video {
-                    self.command(Command::TogglePlay);
+                    self.undo_click();
                     self.command(Command::FullScreen);
                 }
 
@@ -279,6 +276,36 @@ impl App {
         }
 
         self.refresh();
+    }
+
+    /// A click on the picture plays or pauses at once. Returns what it did, for a double click to
+    /// undo.
+    fn click_picture(&self) {
+        let ended = self.session.borrow().as_ref().and_then(|session| {
+            let state = session.shared.state();
+
+            state.ended.then(|| state.position())
+        });
+        self.command(Command::TogglePlay);
+        self.ui.borrow_mut().clicked = Some(match ended {
+            Some(end) => FirstClick::Replayed(end),
+            None => FirstClick::Toggled,
+        });
+    }
+
+    /// Undoes the first click of a double click, if it played or paused anything.
+    fn undo_click(&self) {
+        let clicked = self.ui.borrow_mut().clicked.take();
+
+        match clicked {
+            Some(FirstClick::Toggled) => self.command(Command::TogglePlay),
+            Some(FirstClick::Replayed(end)) => {
+                if let Some(session) = self.session.borrow().as_ref() {
+                    session.back_to_end(end);
+                }
+            }
+            None => {}
+        }
     }
 
     fn hold(&self, grab: Grab, pressed: Option<Part>) {
@@ -305,9 +332,15 @@ impl App {
         unsafe { ReleaseCapture().ok() };
 
         match grab {
-            Some(Grab::Seek { fraction, .. }) => {
+            Some(Grab::Seek(drag)) => {
                 self.stop_timer(DRAG_TIMER);
-                self.seek_fraction(fraction);
+                let fraction = layout
+                    .part(Part::Seek)
+                    .map_or(drag.fraction, |rect| layout::fraction(Part::Seek, rect, x));
+
+                if let Some(fraction) = drag.release(fraction) {
+                    self.seek_fraction(fraction);
+                }
             }
             Some(Grab::Button) => {
                 let menu_open = self.ui.borrow().menu.is_some();
@@ -318,7 +351,7 @@ impl App {
                     }
                 } else if let Some(part) = pressed.filter(|part| layout.at(x, y) == Some(*part)) {
                     if part == Part::List {
-                        let count = self.files.borrow().names.len();
+                        let count = self.playlist.borrow().files.len();
                         let scroll = self.ui.borrow().scroll;
                         let row = layout
                             .list
@@ -333,9 +366,10 @@ impl App {
                 }
             }
             Some(Grab::Picture { click: true, .. }) if layout.at(x, y).is_none() => {
-                self.command(Command::TogglePlay);
+                self.click_picture();
             }
-            Some(Grab::Picture { .. } | Grab::Volume) | None => {}
+            Some(Grab::Volume) => self.drag_volume(&layout, x),
+            Some(Grab::Picture { .. }) | None => {}
         }
 
         self.refresh();
@@ -371,6 +405,7 @@ impl App {
         {
             let mut ui = self.ui.borrow_mut();
             ui.moved = false;
+            ui.over_title = false;
             // Not where any later move can be.
             ui.pointer = (-1.0, -1.0);
         }
@@ -389,33 +424,48 @@ impl App {
             return;
         }
 
-        self.ui.borrow_mut().pointer = place;
+        {
+            let mut ui = self.ui.borrow_mut();
+            ui.pointer = place;
+            ui.over_title = true;
+        }
+
         self.watch_leave(true);
         self.hover(caption(code), None);
         self.stir();
         self.refresh();
     }
 
-    /// The caption buttons are drawn by Wren, so it presses them too.
+    /// The caption buttons are drawn by Wren, so it presses them too. The capture makes sure that
+    /// the release reaches Wren wherever it happens.
     pub(super) fn title_down(&self, code: WPARAM) -> Option<LRESULT> {
         let part = caption(code)?;
-        self.ui.borrow_mut().pressed = Some(part);
+        self.hold(Grab::Button, Some(part));
         self.refresh();
 
         Some(LRESULT(0))
     }
 
+    /// A release that Windows still reports for the title bar. With the capture, one comes as that
+    /// of the client area.
     pub(super) fn title_up(&self, code: WPARAM) -> Option<LRESULT> {
-        let part = caption(code)?;
         let pressed = self.ui.borrow_mut().pressed.take();
 
-        if pressed == Some(part) {
+        if pressed.is_some() {
+            self.ui.borrow_mut().grab = None;
+            // SAFETY: fails only when this thread has no capture.
+            unsafe { ReleaseCapture().ok() };
+        }
+
+        let part = caption(code);
+
+        if let Some(part) = part.filter(|part| pressed == Some(*part)) {
             self.activate(part);
         }
 
         self.refresh();
 
-        Some(LRESULT(0))
+        part.map(|_| LRESULT(0))
     }
 
     pub(super) fn wheel(&self, wparam: WPARAM, lparam: LPARAM) {
@@ -429,12 +479,18 @@ impl App {
 
         match layout.list.filter(|list| list.contains(x, y)) {
             Some(list) => {
-                let count = self.files.borrow().names.len();
-                let mut ui = self.ui.borrow_mut();
-                let scroll = ui.scroll - notches * WHEEL_ROWS * layout::LIST_ROW;
-                ui.scroll = layout::clamp_scroll(list, scroll, count);
-                ui.list_hover = layout::row_at(list, y, ui.scroll, count);
-                ui.tooltip = None;
+                let count = self.playlist.borrow().files.len();
+                {
+                    let mut ui = self.ui.borrow_mut();
+                    let scroll = ui.scroll - notches * WHEEL_ROWS * layout::LIST_ROW;
+                    ui.scroll = layout::clamp_scroll(list, scroll, count);
+                    ui.list_hover = layout::row_at(list, y, ui.scroll, count);
+                    ui.hover = Some(Part::List);
+                    ui.tooltip = None;
+                }
+                // Another row is under the mouse now, and its tooltip waits anew.
+                self.set_timer(TOOLTIP_TIMER, TOOLTIP);
+                self.stir();
             }
             None => {
                 self.stop_timer(LABEL_TIMER);

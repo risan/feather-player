@@ -246,12 +246,14 @@ pub struct State {
     pub speed: f64,
     /// The time of the picture on the screen.
     pub picture_time: f64,
-    /// A step to the next picture is waiting.
-    pub step: bool,
+    /// Steps to the next picture that wait to be shown.
+    pub step: u32,
     /// The picture moved on without the sound, which has to follow before playback goes on.
     pub stepped: bool,
     pub volume: f32,
     pub muted: bool,
+    /// What the sound thread last multiplied the samples by.
+    pub gain: f32,
     pub info: Option<Info>,
     pub tags: Arc<Tags>,
     /// The cover, scaled to `Settings::cover_size`.
@@ -270,6 +272,10 @@ pub struct State {
     /// Enough is decoded to start the clock.
     pub ready: bool,
     pub ended: bool,
+    /// It ended long before the length that the file claims.
+    pub cut_short: bool,
+    /// Seconds of the file that passed as made-up silence, because its sound had run out.
+    pub unheard: f64,
     /// The latest moment of the file that was decoded.
     pub end_time: f64,
     /// What is wrong with the file, to show to the user.
@@ -300,10 +306,11 @@ impl State {
             paused: false,
             speed: settings.speed,
             picture_time: 0.0,
-            step: false,
+            step: 0,
             stepped: false,
             volume: settings.volume,
             muted: settings.muted,
+            gain: 0.0,
             info: None,
             tags: Arc::default(),
             cover: None,
@@ -323,6 +330,8 @@ impl State {
             picture_visible: false,
             ready: false,
             ended: false,
+            cut_short: false,
+            unheard: 0.0,
             end_time: 0.0,
             message: None,
             presented: None,
@@ -359,9 +368,24 @@ impl State {
         }
     }
 
+    /// Whether the file played to its own end, without a stream that stopped or a cut.
+    pub fn completed(&self) -> bool {
+        self.ended && !self.stream_failed && !self.cut_short
+    }
+
+    /// A seek that the user asked for. It stops short of the end, so that something is left to play.
     pub fn seek_to(&mut self, target: f64) {
         let target = match self.info.and_then(|info| info.duration) {
             Some(duration) => target.min(duration - 0.1),
+            None => target,
+        };
+        self.go_to(target);
+    }
+
+    /// Goes to a place in the file, also to its very end.
+    fn go_to(&mut self, target: f64) {
+        let target = match self.info.and_then(|info| info.duration) {
+            Some(duration) => target.min(duration),
             None => target,
         }
         .max(0.0);
@@ -384,8 +408,9 @@ impl State {
         self.sound.reset(target);
         self.sound.speed = self.speed;
         self.clock = Clock::stopped(target);
-        self.step = false;
+        self.step = 0;
         self.stepped = false;
+        self.cut_short = false;
         self.video_done = false;
         self.audio_done = false;
         self.video_blocked = false;
@@ -407,6 +432,62 @@ impl State {
         self.restart_at(back);
 
         back
+    }
+
+    pub fn toggle_pause(&mut self) {
+        // At the end, play means play again.
+        if self.ended {
+            self.seek_to(0.0);
+            self.paused = false;
+            return;
+        }
+
+        self.paused = !self.paused;
+
+        if self.paused {
+            self.clock = Clock::stopped(self.clock.at(sys::now()));
+            return;
+        }
+
+        self.step = 0;
+
+        if self.stepped {
+            self.go_to(self.picture_time);
+        }
+    }
+
+    /// Plays at another speed from the current position on. A file at its end stays there.
+    pub fn set_speed(&mut self, speed: f64) {
+        if self.speed == speed {
+            return;
+        }
+
+        self.speed = speed;
+
+        if !self.ended {
+            self.go_to(self.position());
+        }
+    }
+
+    /// Shows the picture after or before the one on the screen, while paused.
+    pub fn step(&mut self, forward: bool) {
+        let Some(info) = self.info.filter(|info| info.has_video) else {
+            return;
+        };
+
+        if !self.paused || self.ended {
+            return;
+        }
+
+        if forward {
+            self.step += 1;
+        } else if self.picture_visible {
+            // The middle of the picture before.
+            self.go_to(self.picture_time - info.frame_duration / 2.0);
+        } else {
+            // The last step back is not on the screen yet: one more from where it goes.
+            self.go_to(self.target - info.frame_duration);
+        }
     }
 
     fn update_ready(&mut self) {
@@ -506,24 +587,7 @@ impl Session {
     }
 
     pub fn toggle_pause(&self) {
-        let mut state = self.shared.state();
-
-        // At the end, play means play again.
-        if state.ended {
-            state.seek_to(0.0);
-            state.paused = false;
-        } else {
-            state.paused = !state.paused;
-
-            if state.paused {
-                state.clock = Clock::stopped(state.clock.at(sys::now()));
-            } else if state.stepped {
-                let position = state.picture_time;
-                state.seek_to(position);
-            }
-        }
-
-        drop(state);
+        self.shared.state().toggle_pause();
         self.shared.wake_all();
     }
 
@@ -540,39 +604,21 @@ impl Session {
         self.shared.wake_all();
     }
 
-    /// Plays at another speed from the current position on.
     pub fn set_speed(&self, speed: f64) {
-        let mut state = self.shared.state();
-
-        if state.speed != speed {
-            let position = state.position();
-            state.speed = speed;
-            state.seek_to(position);
-        }
-
-        drop(state);
+        self.shared.state().set_speed(speed);
         self.shared.wake_all();
     }
 
-    /// Shows the picture after or before the one on the screen, while paused.
     pub fn step(&self, forward: bool) {
+        self.shared.state().step(forward);
+        self.shared.wake_all();
+    }
+
+    /// Takes back a replay: the file goes to its end again, and ends there.
+    pub fn back_to_end(&self, end: f64) {
         let mut state = self.shared.state();
-        let Some(info) = state.info.filter(|info| info.has_video) else {
-            return;
-        };
-
-        if !state.paused || state.ended {
-            return;
-        }
-
-        if forward {
-            state.step = true;
-        } else {
-            // The middle of the picture before.
-            let target = state.picture_time - info.frame_duration / 2.0;
-            state.seek_to(target);
-        }
-
+        state.paused = false;
+        state.go_to(end);
         drop(state);
         self.shared.wake_all();
     }
@@ -882,6 +928,70 @@ mod tests {
         out.truncate(taken * ring.channels());
 
         out
+    }
+
+    /// A paused film of 10 s, 25 pictures a second.
+    fn film() -> State {
+        let mut state = State::for_tests();
+        state.info = Some(Info {
+            duration: Some(10.0),
+            frame_duration: 0.04,
+            has_video: true,
+            has_audio: true,
+            size: (320, 180),
+        });
+        state.ready = true;
+        state.picture_visible = true;
+        state.paused = true;
+
+        state
+    }
+
+    #[test]
+    fn another_speed_leaves_a_finished_file_on_its_last_picture() {
+        let mut state = film();
+        state.ended = true;
+        state.clock = Clock::stopped(10.0);
+
+        state.set_speed(2.0);
+
+        assert_eq!(
+            (state.ended, state.seek, state.clock.time),
+            (true, None, 10.0)
+        );
+        state.toggle_pause();
+        assert_eq!((state.seek, state.sound.speed), (Some(0.0), 2.0));
+    }
+
+    #[test]
+    fn a_step_near_the_end_is_not_held_back_like_a_seek() {
+        let mut state = film();
+        state.picture_time = 9.96;
+
+        state.step(false);
+        assert!((state.target - 9.94).abs() < 1e-9, "{}", state.target);
+
+        // Another one before the first is on the screen.
+        state.step(false);
+        assert!((state.target - 9.90).abs() < 1e-9, "{}", state.target);
+
+        // Playing on from a picture near the end starts there.
+        state.picture_time = 9.96;
+        state.stepped = true;
+        state.toggle_pause();
+        assert_eq!(state.seek, Some(9.96));
+    }
+
+    #[test]
+    fn each_step_forward_counts_and_playing_drops_what_waits() {
+        let mut state = film();
+
+        state.step(true);
+        state.step(true);
+        assert_eq!(state.step, 2);
+
+        state.toggle_pause();
+        assert_eq!(state.step, 0);
     }
 
     #[test]

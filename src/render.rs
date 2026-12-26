@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, Result};
 
-use crate::layout::{self, Kind, Layout, Shape};
+use crate::layout::{self, Kind, Layout, Part, Shape};
 use crate::media::Picture;
 use crate::paint::{Painter, Playback, View};
 use crate::player::{Clock, Shared, Shown, State};
@@ -37,6 +37,23 @@ const FADE: f32 = 0.15;
 /// never makes it wait.
 const SOON: f64 = 0.05;
 
+/// What the latest present put on the screen. `scripts/drive.ps1` asks for it, so that it checks
+/// what is there and not what was asked for.
+#[derive(Clone, Copy, Default)]
+pub struct Drawn {
+    /// The file that it belongs to, as `Control::generation` counts them.
+    generation: u64,
+    /// The seek that the picture follows, as `State::serial` counts them.
+    pub serial: u64,
+    /// The time of the picture, once that seek's own picture is there.
+    pub picture: Option<f64>,
+    /// How solid the controls of a video are, from 0 to 1.
+    pub controls: f32,
+    /// How far the list is scrolled.
+    pub scroll: f32,
+    pub tooltip: Option<Part>,
+}
+
 struct Control {
     size: (u32, u32),
     dpi: f32,
@@ -47,6 +64,7 @@ struct Control {
     /// Counts changes of `view`.
     version: u64,
     redraw: bool,
+    drawn: Drawn,
 }
 
 struct Link {
@@ -86,6 +104,7 @@ impl Renderer {
                 view: View::default(),
                 version: 0,
                 redraw: true,
+                drawn: Drawn::default(),
             }),
             wake: Arc::new(Event::new()?),
             quit: AtomicBool::new(false),
@@ -127,6 +146,13 @@ impl Renderer {
         control.version += 1;
         drop(control);
         self.link.wake.set();
+    }
+
+    /// What is on the screen of the file that plays now.
+    pub fn drawn(&self) -> Option<Drawn> {
+        let control = self.link.control();
+
+        (control.drawn.generation == control.generation).then_some(control.drawn)
     }
 
     pub fn resize(&self, size: (u32, u32), dpi: f32) {
@@ -190,6 +216,7 @@ fn playback(state: &State) -> Playback {
         duration: state.info.and_then(|info| info.duration),
         position: state.position(),
         stopped: state.paused || state.ended || state.failed,
+        failed: state.failed,
         message: state.message.clone().unwrap_or_default(),
         tags: state.tags.clone(),
         cover: state.cover.clone(),
@@ -332,7 +359,29 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
-    fn present(&mut self, picture: Option<&Picture>, scene: &Scene, dpi: f32) -> Result<()> {
+    /// Returns the tooltip that was drawn.
+    fn present(
+        &mut self,
+        picture: Option<&Picture>,
+        scene: &Scene,
+        dpi: f32,
+    ) -> Result<Option<Part>> {
+        // Music needs none of what draws video, which holds surfaces of the graphics card.
+        if picture.is_none() && scene.playback.kind == Kind::Music && self.blitter.take().is_some()
+        {
+            // SAFETY: the context is live. The two calls end what still refers to the surfaces.
+            unsafe {
+                self.gpu.context.ClearState();
+                self.gpu.context.Flush();
+            }
+
+            // What the driver set aside for decoding and converting goes too.
+            if let Ok(device) = self.gpu.device.cast::<IDXGIDevice3>() {
+                // SAFETY: the device is live, and its context was just cleared.
+                unsafe { device.Trim() };
+            }
+        }
+
         // SAFETY: buffer 0 of a flip swap chain is the one to draw into.
         let back_buffer: ID3D11Texture2D = unsafe { self.chain.GetBuffer(0)? };
         let mut drawn = false;
@@ -355,13 +404,15 @@ impl<'a> Screen<'a> {
             drawn = true;
         }
 
+        let mut tooltip = None;
+
         if !scene.is_empty() {
             if self.painter.is_none() {
                 self.painter = Some(Painter::new(self.gpu)?);
             }
 
             let painter = self.painter.as_mut().unwrap();
-            painter.draw(
+            tooltip = painter.draw(
                 &back_buffer,
                 dpi,
                 scene.view,
@@ -384,7 +435,9 @@ impl<'a> Screen<'a> {
         }
 
         // SAFETY: the swap chain is live.
-        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() }
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok()? };
+
+        Ok(tooltip)
     }
 }
 
@@ -503,8 +556,14 @@ impl Display {
         // too. A redraw of the controls right after a picture hides that picture's own report.
         while let Some(index) = self.sent.iter().position(|sent| sent.count < count) {
             let sent = self.sent.remove(index);
+            // The first picture after a seek is what proves the seek, so it gets no guess: only the
+            // latest moment at which it can have reached the screen.
+            let at = match sent.first {
+                Some(_) => displayed,
+                None => (sent.at + (self.delay * SECOND) as i64).min(displayed),
+            };
             shown.push(Reached {
-                at: (sent.at + (self.delay * SECOND) as i64).min(displayed),
+                at,
                 sent,
                 from_display: false,
                 on_screen: true,
@@ -647,9 +706,9 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                     .map(sent);
                 waiting_for_first = false;
                 dirty = true;
-            } else if state.step && state.paused && !state.pictures.is_empty() {
+            } else if state.step > 0 && state.paused && !state.pictures.is_empty() {
                 current = state.pictures.pop_front();
-                state.step = false;
+                state.step -= 1;
                 state.stepped = true;
                 state.clock = Clock::stopped(current.as_ref().map_or(now, Picture::time));
                 dirty = true;
@@ -703,6 +762,11 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 limit = Some(Duration::from_secs_f64(seconds));
             }
 
+            // More steps than one wait, and their pictures are already there.
+            if state.step > 0 && !state.pictures.is_empty() {
+                limit = Some(Duration::from_millis(1));
+            }
+
             drop(state);
             shared.decode_wake.set();
         }
@@ -751,20 +815,34 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 controls: alpha,
             };
 
-            if let Err(error) = screen.present(current.as_ref(), &scene, dpi) {
-                // SAFETY: the device is live. It only reports whether the driver dropped it.
-                unsafe { target.gpu.device.GetDeviceRemovedReason()? };
+            let tooltip = match screen.present(current.as_ref(), &scene, dpi) {
+                Ok(tooltip) => tooltip,
+                Err(error) => {
+                    // SAFETY: the device is live. It only reports whether the driver dropped it.
+                    unsafe { target.gpu.device.GetDeviceRemovedReason()? };
 
-                // The device is fine, so it is this picture that it cannot draw. Sound goes on.
-                let Some(shared) = playing.as_ref().filter(|_| current.take().is_some()) else {
-                    return Err(error);
-                };
-                shared.state().message = Some("The picture cannot be shown".into());
-                continue;
-            }
+                    // The device is fine, so it is this picture that it cannot draw. Sound goes on.
+                    let Some(shared) = playing.as_ref().filter(|_| current.take().is_some()) else {
+                        return Err(error);
+                    };
+                    shared.state().message = Some("The picture cannot be shown".into());
+                    continue;
+                }
+            };
 
             drawn = appearance;
             stale = false;
+            link.control().drawn = Drawn {
+                generation,
+                serial,
+                picture: current
+                    .as_ref()
+                    .filter(|_| !waiting_for_first)
+                    .map(Picture::time),
+                controls: alpha,
+                scroll: view.scroll,
+                tooltip,
+            };
 
             if let Some(mut picture) = new_picture {
                 picture.at = sys::now();
@@ -815,6 +893,32 @@ mod tests {
         let expected = [(1, 80_000, false, true), (2, 370_000, true, true)];
         assert_eq!(proven, expected);
         assert_eq!(display.sent.len(), 1);
+    }
+
+    #[test]
+    fn a_first_picture_is_never_given_an_estimate() {
+        let present = |count, first| Sent {
+            count,
+            at: 0,
+            picture: 10.0,
+            duration: 0.04,
+            first,
+        };
+        // The first picture after a seek, hidden by the report of a redraw 60 ms later.
+        let mut display = Display {
+            delay: 0.008,
+            sent: vec![present(1, Some(10.0))],
+            ..Display::default()
+        };
+
+        let shown = display.reported(2, 600_000);
+
+        assert_eq!(shown[0].at, 600_000);
+        assert!(shown[0].on_screen && !shown[0].from_display);
+
+        // And by the report of the next picture.
+        display.sent = vec![present(1, Some(10.0)), present(2, None)];
+        assert_eq!(display.reported(2, 600_000)[0].at, 600_000);
     }
 
     /// The first picture after a seek is shown before the sound moves. It must still be written down.

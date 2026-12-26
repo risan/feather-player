@@ -1,6 +1,8 @@
 //! Where everything in the window is, in device independent pixels. The window asks it what is under
 //! the mouse, and the renderer where to draw, so the two cannot differ.
 
+use crate::playlist;
+
 pub const TITLE_HEIGHT: f32 = 32.0;
 pub const CAPTION_WIDTH: f32 = 44.0;
 pub const MINIMUM: (f32, f32) = (360.0, 200.0);
@@ -26,6 +28,14 @@ const GAP: f32 = 2.0;
 const EDGE: f32 = 8.0;
 const MENU: (f32, f32) = (96.0, 26.0);
 const MENU_PADDING: f32 = 5.0;
+/// The empty window: the Open button, the box of its key and the words after it, which are
+/// centred together.
+const OPEN: (f32, f32) = (90.0, 32.0);
+pub const OPEN_GAP: f32 = 10.0;
+const EMPTY_WIDTH: f32 = OPEN.0 + OPEN_GAP + 46.0 + OPEN_GAP + 96.0;
+/// How far above the bottom of the stage a tooltip of a button ends, which is clear of the seek bar.
+const TOOLTIP_LIFT: f32 = BAR_HEIGHT + 12.0;
+pub const TOOLTIP_HEIGHT: f32 = 22.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -196,13 +206,36 @@ pub fn fraction(part: Part, rect: Rect, x: f32) -> f64 {
     f64::from(((x - start) / length).clamp(0.0, 1.0))
 }
 
+/// What decides whether a control can do anything.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Situation {
+    /// The place of the playing file in the list, and the length of the list.
+    pub current: usize,
+    pub count: usize,
+    pub position: f64,
+    pub duration: Option<f64>,
+    /// The file cannot be played.
+    pub failed: bool,
+}
+
+/// Whether a control can do anything now. Drawing, Tab, clicks and the right click menu ask here.
+pub fn usable(part: Part, situation: &Situation) -> bool {
+    match part {
+        Part::Previous => playlist::previous(situation.current, situation.position).is_some(),
+        Part::Next => situation.current + 1 < situation.count,
+        Part::Seek => !situation.failed && situation.duration.is_some(),
+        Part::Play | Part::Speed => !situation.failed,
+        _ => true,
+    }
+}
+
 /// The seek bar and the buttons at the bottom of `area`.
 fn bar(layout: &mut Layout, shape: &Shape, area: Rect) {
     // The track is 8 pixels above the row, and its target is 24 high.
     let row_top = area.bottom - ROW_HEIGHT;
     layout.parts.push((
         Part::Seek,
-        Rect::new(area.left, row_top - 20.0, area.width(), 23.0),
+        Rect::new(area.left, row_top - 20.0, area.width(), 24.0),
     ));
 
     // The widest text that the time can have, so that the buttons do not move while it plays.
@@ -243,7 +276,7 @@ fn bar(layout: &mut Layout, shape: &Shape, area: Rect) {
         }
     }
 
-    let top = row_top + 3.0;
+    let top = row_top + 4.0;
     let mut left = area.left + EDGE;
     let mut put = |layout: &mut Layout, part, width: f32| {
         layout
@@ -328,9 +361,11 @@ pub fn layout(shape: &Shape) -> Layout {
 
     match shape.kind {
         Kind::Empty => {
+            let left = ((width - EMPTY_WIDTH) / 2.0).round();
+            let top = TITLE_HEIGHT + ((height - TITLE_HEIGHT - OPEN.1) / 2.0).round();
             layout
                 .parts
-                .push((Part::Open, Rect::new(24.0, TITLE_HEIGHT + 10.0, 90.0, 30.0)));
+                .push((Part::Open, Rect::new(left, top, OPEN.0, OPEN.1)));
         }
         Kind::Opening => {}
         Kind::Video | Kind::Music => {
@@ -356,21 +391,57 @@ pub fn layout(shape: &Shape) -> Layout {
     layout
 }
 
-/// The speed menu above its button, moved down where the window is too low for that.
+/// The speed menu above its button. A window that is too low for one column under the title bar
+/// gets two.
 pub fn menu(button: Rect, window_height: f32) -> Rect {
-    let height = SPEEDS.len() as f32 * MENU.1 + 2.0 * MENU_PADDING;
-    let top = (window_height - BAR_HEIGHT - 8.0 - height).max(2.0);
+    let bottom = window_height - BAR_HEIGHT - 8.0;
+    let tall = SPEEDS.len() as f32 * MENU.1 + 2.0 * MENU_PADDING;
+    let (width, height) = if bottom - tall >= TITLE_HEIGHT {
+        (MENU.0, tall)
+    } else {
+        (
+            2.0 * (MENU.0 - 2.0 * MENU_PADDING) + 2.0 * MENU_PADDING,
+            (tall - 2.0 * MENU_PADDING) / 2.0 + 2.0 * MENU_PADDING,
+        )
+    };
 
-    Rect::new(button.right - MENU.0, top, MENU.0, height)
+    Rect::new(button.right - width, bottom - height, width, height)
 }
 
+/// The speeds go down the first column, then down the second.
 pub fn menu_item(menu: Rect, index: usize) -> Rect {
+    let columns = if menu.width() > MENU.0 { 2 } else { 1 };
+    let rows = SPEEDS.len() / columns;
+    let width = (menu.width() - 2.0 * MENU_PADDING) / columns as f32;
+
     Rect::new(
-        menu.left + MENU_PADDING,
-        menu.top + MENU_PADDING + index as f32 * MENU.1,
-        menu.width() - 2.0 * MENU_PADDING,
+        menu.left + MENU_PADDING + (index / rows) as f32 * width,
+        menu.top + MENU_PADDING + (index % rows) as f32 * MENU.1,
+        width,
         MENU.1,
     )
+}
+
+/// The tooltip of a button: centred over it, within the stage, and above the seek bar.
+pub fn tooltip(button: Rect, stage: Rect, width: f32) -> Rect {
+    let left = ((button.left + button.right - width) / 2.0)
+        .min(stage.right - width - 4.0)
+        .max(4.0);
+    let top = stage.bottom - TOOLTIP_LIFT - TOOLTIP_HEIGHT;
+
+    Rect::new(left, top, width, TOOLTIP_HEIGHT)
+}
+
+/// The whole name of a row of the list: above the row, or below it where there is no room above.
+pub fn list_tooltip(row: Rect, width: f32, height: f32) -> Rect {
+    let above = row.top - height - 2.0;
+    let top = if above >= 2.0 {
+        above
+    } else {
+        row.bottom + 2.0
+    };
+
+    Rect::new((row.right - width - 4.0).max(4.0), top, width, height)
 }
 
 /// The rows of the list, below its header.
@@ -506,14 +577,125 @@ mod tests {
         assert_eq!(layout.part(Part::FullScreen), None);
     }
 
-    #[test]
-    fn the_speed_menu_stays_inside_the_smallest_window() {
-        let button = video(MINIMUM.0, false).part(Part::Speed);
-        assert_eq!(button, None);
+    fn apart(a: Rect, b: Rect) -> bool {
+        a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top
+    }
 
-        let menu = menu(Rect::new(250.0, 160.0, 40.0, 32.0), MINIMUM.1);
-        assert!(menu.top >= 0.0 && menu.bottom <= MINIMUM.1);
-        assert_eq!(menu_item(menu, 5).bottom, menu.bottom - 5.0);
+    #[test]
+    fn every_speed_can_be_chosen_in_a_low_window() {
+        // Music at its smallest, the narrowest video with a speed button, and a tall window.
+        for (width, height) in [(576.0, 220.0), (440.0, MINIMUM.1), (960.0, 500.0)] {
+            let window = layout(&Shape {
+                width,
+                height,
+                kind: Kind::Video,
+                duration: Some(60.0),
+                ..Shape::default()
+            });
+            let button = window.part(Part::Speed).unwrap();
+            let menu = menu(button, height);
+            let items: Vec<Rect> = (0..SPEEDS.len()).map(|i| menu_item(menu, i)).collect();
+
+            for (index, item) in items.iter().enumerate() {
+                // Under the title bar, which takes clicks before the window sees them.
+                assert!(item.top >= TITLE_HEIGHT && item.bottom <= height - BAR_HEIGHT);
+                assert!(item.left >= 0.0 && item.right <= width);
+                assert!(items[index + 1..].iter().all(|other| apart(*item, *other)));
+            }
+        }
+    }
+
+    #[test]
+    fn targets_are_as_large_as_the_contract_says() {
+        for (kind, width, height) in [
+            (Kind::Video, MINIMUM.0, MINIMUM.1),
+            (Kind::Video, 960.0, 500.0),
+            (Kind::Music, SMALL.0, SMALL.1),
+            (Kind::Empty, MINIMUM.0, MINIMUM.1),
+        ] {
+            let window = layout(&Shape {
+                width,
+                height,
+                kind,
+                duration: Some(60.0),
+                ..Shape::default()
+            });
+
+            for (part, rect) in &window.parts {
+                match part {
+                    Part::Seek => assert!(rect.height() >= 24.0, "{rect:?}"),
+                    Part::Minimize | Part::Maximize | Part::Close => {}
+                    _ => assert!(
+                        rect.width() >= 34.0 && rect.height() >= 32.0,
+                        "{part:?} {rect:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_empty_window_has_its_button_in_the_middle() {
+        let window = layout(&Shape {
+            width: 960.0,
+            height: 500.0,
+            ..Shape::default()
+        });
+        let open = window.part(Part::Open).unwrap();
+
+        assert_eq!(open.left + EMPTY_WIDTH / 2.0, 480.0);
+        assert_eq!((open.top + open.bottom) / 2.0, (TITLE_HEIGHT + 500.0) / 2.0);
+    }
+
+    #[test]
+    fn a_tooltip_stays_above_the_seek_bar() {
+        let window = video(960.0, false);
+        let seek = window.part(Part::Seek).unwrap();
+
+        for part in [Part::Play, Part::Speed, Part::FullScreen] {
+            let tip = tooltip(window.part(part).unwrap(), window.stage, 150.0);
+            assert!(tip.bottom <= seek.top, "{tip:?} {seek:?}");
+        }
+    }
+
+    #[test]
+    fn what_can_do_nothing_is_not_usable() {
+        let first = Situation {
+            count: 2,
+            duration: Some(60.0),
+            ..Situation::default()
+        };
+        let failed = Situation {
+            failed: true,
+            duration: None,
+            ..first
+        };
+        let unusable = |situation: &Situation| -> Vec<Part> {
+            [
+                Part::Seek,
+                Part::Play,
+                Part::Previous,
+                Part::Next,
+                Part::Speed,
+                Part::Mute,
+            ]
+            .into_iter()
+            .filter(|part| !usable(*part, situation))
+            .collect()
+        };
+
+        assert_eq!(unusable(&first), [Part::Previous]);
+        assert_eq!(
+            unusable(&failed),
+            [Part::Seek, Part::Play, Part::Previous, Part::Speed]
+        );
+        let without_length = Situation {
+            duration: None,
+            position: 4.0,
+            current: 1,
+            ..first
+        };
+        assert_eq!(unusable(&without_length), [Part::Seek, Part::Next]);
     }
 
     #[test]

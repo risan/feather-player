@@ -13,6 +13,8 @@ const STALL_LIMIT: f64 = 20.0;
 const REPORT_LIMIT: f64 = 1.5;
 /// The part of the pictures that were due which the display must have confirmed.
 const COVERAGE: f64 = 0.9;
+/// Seconds that the sound of a file may end before what plays with it.
+const SOUND_LOST: f64 = 0.5;
 /// Times of pictures are rounded, often to milliseconds.
 const TIME_TOLERANCE: f64 = 0.002;
 
@@ -20,7 +22,10 @@ const TIME_TOLERANCE: f64 = 0.002;
 #[derive(Clone, Copy)]
 struct Results {
     video: bool,
+    /// The file has sound, and it lasted as long as it was needed.
     audio: bool,
+    /// Sound or picture stopped for good while the file played.
+    stream_failed: bool,
     sound_card: bool,
     requested: f64,
     playing: f64,
@@ -38,6 +43,7 @@ fn faults(results: &Results) -> Vec<&'static str> {
     let checks = [
         (!results.video, "no-picture"),
         (!results.audio, "no-sound"),
+        (results.stream_failed, "stream-failed"),
         (!results.sound_card, "no-sound-card"),
         (results.playing < results.requested - 0.1, "ended-early"),
         (
@@ -155,10 +161,11 @@ impl SelfTest {
                 (picture.at - start) as f64 / SECOND,
                 picture.picture,
                 picture.sound,
-                if picture.from_display {
-                    "display"
-                } else {
-                    "estimate"
+                match (picture.from_display, picture.first, picture.on_screen) {
+                    (true, ..) => "display",
+                    // No later than this: a later present was on the screen then.
+                    (false, Some(_), true) => "bound",
+                    _ => "estimate",
                 },
             );
         }
@@ -285,7 +292,7 @@ impl SelfTest {
         let state = session.shared.state();
         let (info, dropped, underruns, silent) =
             (state.info, state.dropped, state.underruns, state.silent);
-        let speed = state.speed;
+        let (speed, unheard, stream_failed) = (state.speed, state.unheard, state.stream_failed);
         drop(state);
 
         self.differences.sort_by(f64::total_cmp);
@@ -299,7 +306,9 @@ impl SelfTest {
         let (median, high, worst) = (at(0.5), at(0.99), at(1.0));
         let results = Results {
             video: info.is_some_and(|info| info.has_video),
-            audio: info.is_some_and(|info| info.has_audio),
+            // Sync against silence that the player made up proves nothing.
+            audio: info.is_some_and(|info| info.has_audio) && unheard < SOUND_LOST,
+            stream_failed,
             sound_card: !silent,
             requested: self.seconds,
             playing: self.playing,
@@ -339,6 +348,7 @@ mod tests {
         Results {
             video: true,
             audio: true,
+            stream_failed: false,
             sound_card: true,
             requested: 60.0,
             playing: 60.0,
@@ -358,9 +368,10 @@ mod tests {
     #[test]
     fn a_run_that_proves_too_little_fails() {
         type Change = fn(&mut Results);
-        let cases: [(Change, &str); 8] = [
+        let cases: [(Change, &str); 9] = [
             (|r| r.video = false, "no-picture"),
             (|r| r.audio = false, "no-sound"),
+            (|r| r.stream_failed = true, "stream-failed"),
             (|r| r.sound_card = false, "no-sound-card"),
             // A stalled or cut run.
             (|r| r.playing = 48.0, "ended-early"),

@@ -396,6 +396,7 @@ impl Timeline {
         } else {
             state.volume.powi(3)
         };
+        state.gain = gain;
 
         for sample in &mut buffer[..frames * channels] {
             *sample *= gain;
@@ -412,6 +413,10 @@ impl Timeline {
         let time = state.sound.front_time;
         self.add(silent, time, speed, moving);
 
+        if sound_expected && state.audio_done {
+            state.unheard += state.sound.span(silent as u64);
+        }
+
         if moving {
             state.sound.front_time += state.sound.span(silent as u64);
         } else {
@@ -426,6 +431,8 @@ struct Feed {
     running: bool,
     position: u64,
     moved: i64,
+    /// Since when the sound waits for the first picture.
+    held_since: Option<Instant>,
 }
 
 impl Feed {
@@ -436,6 +443,7 @@ impl Feed {
             running: false,
             position: 0,
             moved: 0,
+            held_since: None,
         }
     }
 
@@ -445,8 +453,20 @@ impl Feed {
         self.output.reset()?;
         self.timeline = Timeline::default();
         self.position = 0;
+        self.held_since = None;
 
         Ok(())
+    }
+
+    /// Sound that starts before its picture is seen would leave the picture behind, so it waits for
+    /// a moment at most.
+    fn holds(&mut self, waiting: bool, now: Instant) -> bool {
+        if !waiting {
+            self.held_since = None;
+            return false;
+        }
+
+        now.duration_since(*self.held_since.get_or_insert(now)) < PICTURE_WAIT
     }
 
     fn step(&mut self, state: &mut State, play: bool, sound_expected: bool) -> Result<()> {
@@ -533,6 +553,7 @@ fn check_end(state: &mut State) {
 
     if let Some(duration) = info.duration {
         if end < duration - (duration * 0.02).max(1.0) {
+            state.cut_short = true;
             // A stream that stopped for good has its own message, which says more. When nothing
             // at all was decoded, the file itself is the better explanation.
             if !state.stream_failed || state.end_time <= 0.0 {
@@ -569,7 +590,6 @@ pub fn run(shared: &Shared) {
     let mut feed = Feed::new(card.unwrap_or_else(|| Output::silent(format)));
     let mut serial = 0;
     let mut checked = Instant::now();
-    let mut held_since: Option<Instant> = None;
 
     loop {
         feed.output.wait(feed.running, &shared.audio_wake);
@@ -593,14 +613,8 @@ pub fn run(shared: &Shared) {
             broken |= feed.reset().is_err();
         }
 
-        // Sound that starts before its picture is seen would leave the picture behind.
-        if state.ready && info.has_video && !state.picture_visible {
-            held_since.get_or_insert_with(Instant::now);
-        } else {
-            held_since = None;
-        }
-
-        let held = held_since.is_some_and(|since| since.elapsed() < PICTURE_WAIT);
+        let waiting = state.ready && info.has_video && !state.picture_visible;
+        let held = feed.holds(waiting, Instant::now());
         let play = state.ready && !held && !state.paused && !state.ended;
         let was_running = state.clock.running;
         broken |= feed.step(&mut state, play, info.has_audio).is_err();
@@ -653,6 +667,7 @@ pub fn run(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::Info;
 
     const FORMAT: SoundFormat = SoundFormat {
         rate: 48000,
@@ -710,5 +725,54 @@ mod tests {
             || Some(Output::silent(FORMAT)),
             silent,
         ));
+    }
+
+    #[test]
+    fn a_new_seek_gets_its_own_wait_for_the_picture() {
+        let mut feed = Feed::new(Output::silent(FORMAT));
+        let start = Instant::now();
+        let later = start + PICTURE_WAIT;
+        assert!(feed.holds(true, start));
+        assert!(!feed.holds(true, later));
+
+        feed.reset().unwrap();
+
+        assert!(feed.holds(true, later));
+    }
+
+    #[test]
+    fn silence_after_the_sound_ran_out_is_counted() {
+        let mut state = State::for_tests();
+        state.audio_done = true;
+
+        // A tenth of a second.
+        Timeline::default().fill(&mut state, &mut [0.0; 9600], true);
+
+        assert!((state.unheard - 0.1).abs() < 1e-9, "{}", state.unheard);
+    }
+
+    #[test]
+    fn a_file_that_ends_early_has_not_completed() {
+        let completed = |end_time| {
+            let mut state = State::for_tests();
+            state.info = Some(Info {
+                duration: Some(10.0),
+                frame_duration: 0.04,
+                has_video: false,
+                has_audio: true,
+                size: (0, 0),
+            });
+            state.ready = true;
+            state.audio_done = true;
+            state.end_time = end_time;
+            state.clock = Clock::stopped(end_time);
+            check_end(&mut state);
+            assert!(state.ended);
+
+            state.completed()
+        };
+
+        assert!(completed(9.99));
+        assert!(!completed(3.0));
     }
 }

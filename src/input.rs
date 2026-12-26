@@ -1,11 +1,12 @@
 //! What keys mean, and the order in which Tab moves through the controls.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 
-use crate::layout::{Layout, Part};
+use crate::layout::{self, Layout, Part, Situation};
 
 pub const SEEK_STEP: f64 = 5.0;
 pub const LONG_SEEK_STEP: f64 = 60.0;
@@ -84,6 +85,10 @@ pub fn command(
     let letter = |letter: u8| VIRTUAL_KEY(u16::from(letter));
 
     Some(match key {
+        // Windows would make an application command of these, but not for every keyboard.
+        VK_MEDIA_PLAY_PAUSE => Command::TogglePlay,
+        VK_MEDIA_NEXT_TRACK => Command::Next,
+        VK_MEDIA_PREV_TRACK => Command::Previous,
         VK_SPACE | VK_RETURN if focused => Command::Press,
         VK_SPACE => Command::TogglePlay,
         VK_HOME => Command::Start,
@@ -130,11 +135,16 @@ const ORDER: [Part; 12] = [
     Part::List,
 ];
 
-/// The control that Tab goes to from `focus`.
-pub fn next_focus(layout: &Layout, focus: Option<Part>, back: bool) -> Option<Part> {
+/// The control that Tab goes to from `focus`. What can do nothing is passed over.
+pub fn next_focus(
+    layout: &Layout,
+    situation: &Situation,
+    focus: Option<Part>,
+    back: bool,
+) -> Option<Part> {
     let there: Vec<Part> = ORDER
         .into_iter()
-        .filter(|part| layout.part(*part).is_some())
+        .filter(|part| layout.part(*part).is_some() && layout::usable(*part, situation))
         .collect();
     let count = there.len();
 
@@ -192,6 +202,26 @@ mod tests {
     }
 
     #[test]
+    fn a_media_key_of_the_keyboard_acts_once_for_each_press() {
+        let press = |key| command(key, false, false, false, false, Arrows::Playback);
+
+        assert_eq!(press(VK_MEDIA_PLAY_PAUSE), Some(Command::TogglePlay));
+        assert_eq!(press(VK_MEDIA_NEXT_TRACK), Some(Command::Next));
+        assert_eq!(press(VK_MEDIA_PREV_TRACK), Some(Command::Previous));
+        assert_eq!(
+            command(
+                VK_MEDIA_PLAY_PAUSE,
+                false,
+                false,
+                true,
+                false,
+                Arrows::Playback
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn space_presses_what_has_the_focus() {
         assert_eq!(
             key(VK_SPACE, false, Arrows::Playback),
@@ -217,16 +247,24 @@ mod tests {
             ..Shape::default()
         });
 
-        assert_eq!(next_focus(&layout, None, false), Some(Part::Seek));
+        let song = Situation {
+            count: 1,
+            duration: Some(60.0),
+            ..Situation::default()
+        };
+        let next = |situation, focus, back| next_focus(&layout, &situation, focus, back);
+
+        assert_eq!(next(song, None, false), Some(Part::Seek));
         // This window is too narrow for the volume bar.
-        assert_eq!(
-            next_focus(&layout, Some(Part::Mute), false),
-            Some(Part::Time)
-        );
-        assert_eq!(
-            next_focus(&layout, Some(Part::Seek), true),
-            Some(Part::Files)
-        );
-        assert_eq!(next_focus(&Layout::default(), None, false), None);
+        assert_eq!(next(song, Some(Part::Mute), false), Some(Part::Time));
+        assert_eq!(next(song, Some(Part::Seek), true), Some(Part::Files));
+
+        let failed = Situation {
+            failed: true,
+            duration: None,
+            ..song
+        };
+        assert_eq!(next(failed, None, false), Some(Part::Mute));
+        assert_eq!(next_focus(&Layout::default(), &song, None, false), None);
     }
 }

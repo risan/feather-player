@@ -22,7 +22,7 @@ fn edge(window: HWND) -> i32 {
     }
 }
 
-fn monitor(window: HWND) -> MONITORINFO {
+pub fn monitor(window: HWND) -> MONITORINFO {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()

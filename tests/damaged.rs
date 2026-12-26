@@ -169,6 +169,21 @@ fn a_damaged_file_shows_a_message() {
     }
 }
 
+/// Its pictures go on long after its sound has died, against silence that proves nothing.
+#[test]
+fn a_file_whose_sound_dies_does_not_pass_the_sync_test() {
+    let mut player = Player::start(&common::media("sound_dies.mkv"), "4", "0");
+    let status = player.end(Duration::from_secs(60));
+
+    assert_eq!(status.code(), Some(1), "{}", player.output);
+    let summary = player
+        .output
+        .lines()
+        .find(|line| line.starts_with("summary "))
+        .unwrap();
+    assert!(summary.contains("no-sound"), "{summary}");
+}
+
 #[test]
 fn closing_while_a_file_opens_ends_the_player_as_failed() {
     let data = std::fs::read(common::media("sync_1080p.mkv")).unwrap();

@@ -1,6 +1,6 @@
 //! What the keys, the controls and the right click menu do.
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     ScreenToClient,
@@ -20,15 +20,14 @@ use crate::shell::{self, Chosen, MenuState};
 
 /// Milliseconds that the label of a key stays.
 const LABEL: u32 = 1000;
-/// How much higher the list makes a music window.
-const LIST_GROWTH: f32 = 220.0;
 
 fn speed_index(speed: f64) -> usize {
     SPEEDS.iter().position(|one| *one == speed).unwrap_or(2)
 }
 
 impl App {
-    pub(super) fn key(&self, key: VIRTUAL_KEY, control: bool, shift: bool, repeated: bool) {
+    /// Returns false for a key that means nothing to Wren.
+    pub(super) fn key(&self, key: VIRTUAL_KEY, control: bool, shift: bool, repeated: bool) -> bool {
         let (focused, arrows) = {
             let ui = self.ui.borrow();
             let arrows = match ui.focus {
@@ -41,9 +40,13 @@ impl App {
             (ui.focus.is_some() || ui.menu.is_some(), arrows)
         };
 
-        if let Some(command) = input::command(key, control, shift, repeated, focused, arrows) {
+        let command = input::command(key, control, shift, repeated, focused, arrows);
+
+        if let Some(command) = command {
             self.command(command);
         }
+
+        command.is_some()
     }
 
     pub(super) fn media_key(&self, lparam: LPARAM) -> Option<LRESULT> {
@@ -103,15 +106,17 @@ impl App {
         }
     }
 
-    /// Says what a key did, when the controls of a video are not there to show it.
-    fn say(&self, text: String) {
+    /// Says what a key did, when the control that shows it is not on a video.
+    fn say(&self, text: String, part: Part) {
         self.refresh();
 
-        if self.ui.borrow().shown || self.playing().0 != Kind::Video {
+        if self.playing().0 != Kind::Video
+            || self.ui.borrow().shown && self.layout().part(part).is_some()
+        {
             return;
         }
 
-        self.ui.borrow_mut().label = Some(text);
+        self.ui.borrow_mut().label = Some((text, Some(part)));
         self.set_timer(LABEL_TIMER, LABEL);
     }
 
@@ -123,6 +128,20 @@ impl App {
     }
 
     pub(super) fn command(&self, command: Command) {
+        let changes_the_test = matches!(
+            command,
+            Command::Speed(_) | Command::Faster(_) | Command::Open
+        );
+        // A file that cannot be played has nothing to start or to run faster.
+        let needs_playback = matches!(
+            command,
+            Command::TogglePlay | Command::Speed(_) | Command::Faster(_)
+        );
+
+        if changes_the_test && self.testing_a_file() || needs_playback && self.situation().failed {
+            return;
+        }
+
         match command {
             Command::TogglePlay => {
                 if let Some(session) = self.session.borrow().as_ref() {
@@ -134,7 +153,7 @@ impl App {
                 } else {
                     "Playing"
                 };
-                self.say(text.into());
+                self.say(text.into(), Part::Play);
             }
             Command::Seek(seconds) => {
                 let target = self.session.borrow().as_ref().and_then(|session| {
@@ -146,7 +165,7 @@ impl App {
 
                 if let Some(target) = target {
                     let time = layout::clock_text(target);
-                    self.say(format!("{seconds:+} s  {time}"));
+                    self.say(format!("{seconds:+} s  {time}"), Part::Seek);
                 }
             }
             Command::Start => {
@@ -154,16 +173,16 @@ impl App {
                     session.seek_to(0.0);
                 }
 
-                self.say(layout::clock_text(0.0));
+                self.say(layout::clock_text(0.0), Part::Seek);
             }
             Command::Volume(step) => {
                 // Turning the knob ends mute.
                 self.set_volume(self.volume.get() + step, false);
-                self.say(self.volume_text());
+                self.say(self.volume_text(), Part::Volume);
             }
             Command::Mute => {
                 self.set_volume(self.volume.get(), !self.muted.get());
-                self.say(self.volume_text());
+                self.say(self.volume_text(), Part::Mute);
             }
             Command::FullScreen => {
                 if self.windowed.get().is_some() || self.playing().0 == Kind::Video {
@@ -182,8 +201,9 @@ impl App {
                 let previous = self.playlist.borrow().previous(self.position());
 
                 match previous {
-                    Previous::File(index) => self.start(index),
-                    Previous::Start => self.command(Command::Start),
+                    Some(Previous::File(index)) => self.start(index),
+                    Some(Previous::Start) => self.command(Command::Start),
+                    None => {}
                 }
             }
             Command::Faster(step) => {
@@ -193,7 +213,7 @@ impl App {
             }
             Command::Speed(speed) => {
                 self.set_speed(speed);
-                self.say(layout::speed_text(speed));
+                self.say(layout::speed_text(speed), Part::Speed);
             }
             Command::Step(forward) => {
                 if let Some(session) = self.session.borrow().as_ref() {
@@ -253,11 +273,12 @@ impl App {
 
     fn move_focus(&self, back: bool) {
         let layout = self.layout();
+        let situation = self.situation();
         let current = self.playlist.borrow().current;
         let row = {
             let mut ui = self.ui.borrow_mut();
             ui.menu = None;
-            ui.focus = input::next_focus(&layout, ui.focus, back);
+            ui.focus = input::next_focus(&layout, &situation, ui.focus, back);
             ui.list_focus = (ui.focus == Some(Part::List)).then_some(current);
 
             ui.list_focus
@@ -270,7 +291,7 @@ impl App {
 
     /// Moves the highlight of the menu or of the list.
     fn move_in(&self, step: i32) {
-        let count = self.files.borrow().names.len();
+        let count = self.playlist.borrow().files.len();
         let row = {
             let mut ui = self.ui.borrow_mut();
 
@@ -293,6 +314,10 @@ impl App {
 
     /// Uses a control, as a click or Space on it does.
     pub(super) fn activate(&self, part: Part) {
+        if !layout::usable(part, &self.situation()) {
+            return;
+        }
+
         match part {
             Part::Play => self.command(Command::TogglePlay),
             Part::Previous => self.command(Command::Previous),
@@ -338,77 +363,18 @@ impl App {
     }
 
     fn toggle_list(&self) {
-        let (kind, _) = self.playing();
-
-        if kind == Kind::Empty {
+        if self.playing().0 == Kind::Empty {
             return;
         }
 
-        let (open, grown_from) = {
-            let mut ui = self.ui.borrow_mut();
-            ui.list = !ui.list;
-            ui.list_hover = None;
-            ui.list_focus = None;
+        let mut ui = self.ui.borrow_mut();
+        ui.list = !ui.list;
+        ui.list_hover = None;
+        ui.list_focus = None;
 
-            if ui.focus == Some(Part::List) {
-                ui.focus = None;
-            }
-
-            (ui.list, ui.grown_from)
-        };
-
-        if open {
-            // A music window has no room for a list, so it grows one below the player.
-            if kind == Kind::Music {
-                self.grow();
-            }
-
-            let current = self.playlist.borrow().current;
-            self.reveal(current);
-        } else if let Some(height) = grown_from {
-            self.ui.borrow_mut().grown_from = None;
-            self.set_height(height);
+        if ui.focus == Some(Part::List) {
+            ui.focus = None;
         }
-    }
-
-    fn set_height(&self, height: i32) {
-        let mut window = RECT::default();
-
-        // SAFETY: `window` is writable and the window is live.
-        unsafe {
-            let _ = GetWindowRect(self.window, &mut window);
-            SetWindowPos(
-                self.window,
-                None,
-                0,
-                0,
-                window.right - window.left,
-                height,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .ok();
-        }
-    }
-
-    fn grow(&self) {
-        if self.windowed.get().is_some() || self.maximized() {
-            return;
-        }
-
-        let scale = self.dpi() / 96.0;
-        let enough = (layout::SMALL.1 + LIST_GROWTH) * scale;
-        let client = self.size().1 as f32;
-
-        if client >= enough {
-            return;
-        }
-
-        let mut window = RECT::default();
-        // SAFETY: `window` is writable and the window is live.
-        let _ = unsafe { GetWindowRect(self.window, &mut window) };
-        let height = window.bottom - window.top;
-        self.ui.borrow_mut().grown_from = Some(height);
-        self.set_height(height + (enough - client).round() as i32);
     }
 
     pub(super) fn toggle_full_screen(&self) {
@@ -498,15 +464,15 @@ impl App {
         }
 
         let (kind, _) = self.playing();
+        let situation = self.situation();
         let state = {
-            let playlist = self.playlist.borrow();
-
             MenuState {
                 file: kind != Kind::Empty,
                 playing: kind != Kind::Empty && !self.is_stopped(),
+                playable: kind != Kind::Empty && !situation.failed,
                 video: kind == Kind::Video,
-                previous: kind != Kind::Empty && (playlist.current > 0 || self.position() > 3.0),
-                next: playlist.next().is_some(),
+                previous: kind != Kind::Empty && layout::usable(Part::Previous, &situation),
+                next: layout::usable(Part::Next, &situation),
                 list: self.ui.borrow().list,
                 full_screen: self.windowed.get().is_some(),
                 speed: self.speed.get(),

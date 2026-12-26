@@ -4,10 +4,10 @@
 mod commands;
 mod mouse;
 mod query;
+mod ui;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -19,15 +19,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_SHIFT,
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_RETURN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Result, w};
 
+use crate::folder::{Answer, Reader, Request};
 use crate::frame;
 use crate::input::{self, Command};
-use crate::layout::{self, Kind, Layout, Part, Shape};
+use crate::layout::{self, Kind, Layout, Shape, Situation};
 use crate::paint::{Files, View};
 use crate::player::{Session, Settings};
 use crate::playlist::{self, Playlist};
@@ -36,6 +38,7 @@ use crate::selftest::SelfTest;
 use crate::shell;
 use crate::sys::{self, SECOND};
 use crate::video::Gpu;
+use ui::{Drag, FirstClick, Grab, Ui};
 
 /// The message that says that a folder was read.
 const FOLDER_READ: u32 = WM_APP + 2;
@@ -46,6 +49,10 @@ const TOOLTIP_TIMER: usize = 3;
 const LABEL_TIMER: usize = 4;
 /// Jumps to where the seek bar was dragged, when the last jump was too recent.
 const DRAG_TIMER: usize = 5;
+/// How much higher the list makes a music window, in DIP.
+const LIST_GROWTH: f32 = 220.0;
+/// Milliseconds that a notice about what was opened stays.
+const NOTICE: u32 = 4000;
 /// Milliseconds between two steps of the self test.
 const TEST_PERIOD: u32 = 15;
 const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -57,51 +64,15 @@ pub struct Options {
     pub speed: f64,
 }
 
-/// What the mouse button is held down on.
-#[derive(Clone, Copy)]
-enum Grab {
-    /// Where the seek bar is dragged to, and when the last jump was.
-    Seek {
-        fraction: f64,
-        sought: i64,
-    },
-    Volume,
-    Button,
-    /// The picture, where it was pressed, and whether letting go plays or pauses.
-    Picture {
-        x: f32,
-        y: f32,
-        click: bool,
-    },
+/// How much taller a window of `height` DIP gets, or shorter when negative, as the wish for a list
+/// below the music comes or goes. `grown` is what the list added before.
+fn height_change(wanted: bool, was_wanted: bool, grown: Option<f32>, height: f32) -> f32 {
+    match (was_wanted, wanted) {
+        (false, true) if height < layout::SMALL.1 + LIST_GROWTH => LIST_GROWTH,
+        (true, false) => -grown.unwrap_or(0.0),
+        _ => 0.0,
+    }
 }
-
-#[derive(Default)]
-struct Ui {
-    list: bool,
-    scroll: f32,
-    list_hover: Option<usize>,
-    list_focus: Option<usize>,
-    /// The height of the window before the list made it taller.
-    grown_from: Option<i32>,
-    hover: Option<Part>,
-    pressed: Option<Part>,
-    focus: Option<Part>,
-    pointer: (f32, f32),
-    grab: Option<Grab>,
-    /// The mouse moved over the window less than 2 seconds ago.
-    moved: bool,
-    /// The right click menu is open.
-    context: bool,
-    menu: Option<usize>,
-    tooltip: Option<Part>,
-    label: Option<String>,
-    time_left: bool,
-    /// The controls are wanted, as last told to the renderer.
-    shown: bool,
-}
-
-/// The folder that was asked for, and its files, once they are read.
-type FolderAnswer = Arc<Mutex<Option<(u64, Vec<PathBuf>)>>>;
 
 struct App {
     window: HWND,
@@ -109,21 +80,22 @@ struct App {
     gpu: RefCell<Option<Gpu>>,
     session: RefCell<Option<Session>>,
     playlist: RefCell<Playlist>,
-    /// The names of the playlist, as they are drawn.
-    files: RefCell<Arc<Files>>,
-    /// Counts what was opened, so that a folder that answers late is dropped.
-    asked: Cell<u64>,
-    answer: FolderAnswer,
-    /// The folder that is being read is to be played, not only listed.
-    play_folder: Cell<bool>,
+    reader: Reader,
+    /// Counts the sessions, to tell one file's playback from the next.
+    sessions: Cell<u64>,
     ui: RefCell<Ui>,
     volume: Cell<f32>,
     muted: Cell<bool>,
     speed: Cell<f64>,
     /// The style and place of the window before full screen.
     windowed: Cell<Option<(isize, WINDOWPLACEMENT)>>,
-    /// The window has the size that it started with, and may take that of a first video.
+    /// The window has the size that it started with, and no file was opened yet.
     fresh: Cell<bool>,
+    /// The session of the first file, while it may still give the window the size of its picture.
+    sizing: Cell<Option<u64>>,
+    /// The list is wanted below the music, and what it added to the window's height in DIP.
+    list_below: Cell<bool>,
+    grown: Cell<Option<f32>>,
     /// Windows shows animations.
     animate: Cell<bool>,
     test: RefCell<Option<SelfTest>>,
@@ -190,6 +162,29 @@ impl App {
         }
     }
 
+    fn situation(&self) -> Situation {
+        let playlist = self.playlist.borrow();
+        let mut situation = Situation {
+            current: playlist.current,
+            count: playlist.files.len(),
+            ..Situation::default()
+        };
+
+        if let Some(session) = self.session.borrow().as_ref() {
+            let state = session.shared.state();
+            situation.position = state.position();
+            situation.duration = state.info.and_then(|info| info.duration);
+            situation.failed = state.failed;
+        }
+
+        situation
+    }
+
+    /// The self test plays the one file that it was given, at the one speed: nothing changes them.
+    fn testing_a_file(&self) -> bool {
+        self.test.borrow().is_some() && self.session.borrow().is_some()
+    }
+
     /// Where everything is now.
     fn layout(&self) -> Layout {
         let (width, height) = self.size();
@@ -206,40 +201,40 @@ impl App {
         })
     }
 
-    /// Tells the renderer what to draw.
+    /// Tells the renderer what to draw. Every change of the file, the list, the window or a menu
+    /// ends here, where what the mouse and the keyboard hold is brought in line with it.
     fn refresh(&self) {
-        let (stopped, video) = match self.session.borrow().as_ref() {
+        let (stopped, kind) = match self.session.borrow().as_ref() {
             Some(session) => {
                 let state = session.shared.state();
-                let video = matches!(kind(&state), Kind::Video | Kind::Opening);
 
-                (state.paused || state.ended, video)
+                (state.paused || state.ended, kind(&state))
             }
-            None => (false, false),
+            None => (false, Kind::Empty),
         };
+        let video = matches!(kind, Kind::Video | Kind::Opening);
+        let layout = self.layout();
+        let situation = self.situation();
         let playlist = self.playlist.borrow();
         let mut ui = self.ui.borrow_mut();
-        let shown = !video
-            || stopped
-            || ui.moved
-            || ui.hover.is_some_and(|part| part != Part::List)
-            || ui.grab.is_some()
-            || ui.context
-            || ui.menu.is_some()
-            || ui.focus.is_some();
+        ui.settle(&layout, kind, &situation, self.sessions.get());
+        let shown = ui.wants_controls(video, stopped);
         let cursor = video && shown != ui.shown;
         ui.shown = shown;
 
         // The controls say it now.
-        if shown && video {
-            ui.label = None;
+        if shown && kind == Kind::Video {
+            ui.drop_label_that_shows(&layout);
         }
 
         let view = View {
             name: playlist.current().map(playlist::name).unwrap_or_default(),
             full_screen: self.windowed.get().is_some(),
             maximized: self.maximized(),
-            files: self.files.borrow().clone(),
+            files: Files {
+                folder: playlist.folder.clone(),
+                paths: playlist.files.clone(),
+            },
             current: playlist.current,
             list: ui.list,
             scroll: ui.scroll,
@@ -252,12 +247,12 @@ impl App {
             focus: ui.focus,
             pointer: ui.pointer.0,
             drag: match ui.grab {
-                Some(Grab::Seek { fraction, .. }) => Some(fraction),
+                Some(Grab::Seek(drag)) => Some(drag.fraction),
                 _ => None,
             },
             menu: ui.menu,
             tooltip: ui.tooltip,
-            label: ui.label.clone(),
+            label: ui.label.as_ref().map(|(text, _)| text.clone()),
             time_left: ui.time_left,
             volume: self.volume.get(),
             muted: self.muted.get(),
@@ -274,6 +269,60 @@ impl App {
         if cursor {
             self.set_cursor_if_over();
         }
+
+        self.make_room(kind);
+    }
+
+    /// Makes a music window taller for its list, and shorter again. A window that fills the screen
+    /// is left as it is, until it is a window again.
+    fn make_room(&self, kind: Kind) {
+        // SAFETY: the window is live.
+        let minimized = unsafe { IsIconic(self.window).as_bool() };
+
+        if kind == Kind::Opening || minimized || self.maximized() || self.windowed.get().is_some() {
+            return;
+        }
+
+        let wanted = kind == Kind::Music && self.ui.borrow().list;
+        let was_wanted = self.list_below.replace(wanted);
+        let scale = self.dpi() / 96.0;
+        let height = self.size().1 as f32 / scale;
+        let change = height_change(wanted, was_wanted, self.grown.get(), height);
+
+        if was_wanted != wanted {
+            self.grown.set(None);
+        }
+
+        if change == 0.0 {
+            return;
+        }
+
+        let work = frame::monitor(self.window).rcWork;
+        let mut window = RECT::default();
+        // SAFETY: `window` is writable and the window is live.
+        let _ = unsafe { GetWindowRect(self.window, &mut window) };
+        let before = window.bottom - window.top;
+        let after = (before + (change * scale).round() as i32).min(work.bottom - work.top);
+        // It stays within the screen as it grows.
+        let top = window.top.min(work.bottom - after).max(work.top);
+
+        if change > 0.0 {
+            self.grown.set(Some((after - before) as f32 / scale));
+        }
+
+        // SAFETY: the window is live. It sends WM_SIZE, which comes back here with nothing to do.
+        unsafe {
+            SetWindowPos(
+                self.window,
+                None,
+                window.left,
+                top,
+                window.right - window.left,
+                after,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .ok()
+        };
     }
 
     /// Starts the graphics device and the render thread.
@@ -318,6 +367,10 @@ impl App {
             *self.session.borrow_mut() = Some(session);
         }
 
+        self.sessions.set(self.sessions.get() + 1);
+        let first = self.fresh.replace(false);
+        self.sizing.set(first.then(|| self.sessions.get()));
+
         let title = HSTRING::from(format!("{} - Wren", playlist::name(path)));
         // SAFETY: the window is live and the text outlives the call.
         unsafe { SetWindowTextW(self.window, &title).ok() };
@@ -356,123 +409,85 @@ impl App {
         unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)).ok() };
     }
 
-    /// Plays the file of the playlist at `index`.
+    /// Plays the file of the playlist at `index`, if there is one.
     fn start(&self, index: usize) {
-        let path = {
-            let mut playlist = self.playlist.borrow_mut();
-            playlist.current = index;
-
-            playlist.current().map(Path::to_path_buf)
-        };
-        let Some(path) = path else {
+        if self.testing_a_file() {
             return;
-        };
-
-        {
-            let mut ui = self.ui.borrow_mut();
-            ui.tooltip = None;
-            ui.menu = None;
-            ui.label = None;
         }
 
-        self.play(&path);
-        self.name_files();
-        self.reveal(index);
-        self.refresh();
+        let path = self
+            .playlist
+            .borrow_mut()
+            .choose(index)
+            .map(Path::to_path_buf);
+
+        if let Some(path) = path {
+            self.play(&path);
+            self.refresh();
+        }
     }
 
     /// Opens what the user chose: a file, a folder or several files.
-    fn open(&self, mut paths: Vec<PathBuf>) {
-        let Some(first) = paths.first() else {
-            return;
-        };
-
-        // The self test is given a file, and asking whether a pipe is a folder would open it.
-        if paths.len() == 1 && self.test.borrow().is_none() && first.is_dir() {
-            self.read_folder(first.clone(), true);
+    fn open(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.testing_a_file() {
             return;
         }
 
-        self.asked.set(self.asked.get() + 1);
+        // Only the text of the path changes: a relative one gets its folder.
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .collect();
 
-        if paths.len() > 1 {
-            playlist::sort(&mut paths);
-        }
-
-        let folder = match paths.as_slice() {
-            [only] => only.parent().map(Path::to_path_buf),
-            _ => None,
-        };
-        *self.playlist.borrow_mut() = Playlist::new(paths);
-        self.start(0);
-
-        if let Some(folder) = folder {
-            self.read_folder(folder, false);
+        match paths.as_slice() {
+            // The self test is given a file, whatever its name says.
+            [only] if self.test.borrow().is_some() || playlist::can_open(only) => {
+                self.play_list(paths);
+            }
+            _ => self.reader.ask(Request::Open(paths)),
         }
     }
 
-    fn read_folder(&self, folder: PathBuf, play: bool) {
-        let asked = self.asked.get() + 1;
-        self.asked.set(asked);
-        self.play_folder.set(play);
-        let answer = self.answer.clone();
-        let window = self.window.0 as isize;
+    /// Plays `files` from the first. The folder of a single one is read, for next and previous.
+    fn play_list(&self, files: Vec<PathBuf>) {
+        let only = match files.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
+        *self.playlist.borrow_mut() = Playlist::new(files);
+        self.start(0);
 
-        // A folder on a network can take long.
-        std::thread::spawn(move || {
-            let files = playlist::read_folder(&folder);
-            *answer.lock().unwrap_or_else(PoisonError::into_inner) = Some((asked, files));
-            let window = HWND(window as *mut _);
-            // SAFETY: posting to a window that is gone only fails.
-            unsafe { PostMessageW(Some(window), FOLDER_READ, WPARAM(0), LPARAM(0)).ok() };
-        });
+        if let Some(path) = only {
+            self.reader.ask(Request::Siblings(path));
+        }
     }
 
     fn folder_read(&self) {
-        let answer = self
-            .answer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let Some((_, files)) = answer.filter(|(asked, _)| *asked == self.asked.get()) else {
-            return;
-        };
+        match self.reader.take() {
+            Some(Answer::Play(files)) => self.play_list(files),
+            Some(Answer::Siblings(files)) => {
+                let next = self.playlist.borrow_mut().fill(files);
 
-        if self.play_folder.get() {
-            if !files.is_empty() {
-                *self.playlist.borrow_mut() = Playlist::new(files);
-                self.start(0);
+                match next.filter(|_| self.completed()) {
+                    Some(next) => self.start(next),
+                    None => self.refresh(),
+                }
             }
-
-            return;
+            Some(Answer::Nothing(why)) => {
+                self.ui.borrow_mut().label = Some((why.into(), None));
+                self.set_timer(LABEL_TIMER, NOTICE);
+                self.refresh();
+            }
+            None => {}
         }
-
-        self.playlist.borrow_mut().fill(files);
-        self.name_files();
-        let current = self.playlist.borrow().current;
-        self.reveal(current);
-        self.refresh();
     }
 
-    fn name_files(&self) {
-        let playlist = self.playlist.borrow();
-        let parent = playlist.current().and_then(Path::parent);
-        // Files that were opened from different places have no folder to name.
-        let folder = parent
-            .filter(|parent| {
-                playlist
-                    .files
-                    .iter()
-                    .all(|file| file.parent() == Some(*parent))
-            })
-            .map(playlist::name)
-            .unwrap_or_default();
-        let names = playlist
-            .files
-            .iter()
-            .map(|file| playlist::name(file))
-            .collect();
-        *self.files.borrow_mut() = Arc::new(Files { folder, names });
+    /// Whether the file played to its own end.
+    fn completed(&self) -> bool {
+        self.session
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| session.shared.state().completed())
     }
 
     /// Scrolls the list so that the file at `index` is seen.
@@ -480,7 +495,7 @@ impl App {
         let Some(list) = self.layout().list else {
             return;
         };
-        let count = self.files.borrow().names.len();
+        let count = self.playlist.borrow().files.len();
         let mut ui = self.ui.borrow_mut();
         ui.scroll = layout::reveal(list, index, ui.scroll, count);
     }
@@ -491,15 +506,15 @@ impl App {
             let state = session.shared.state();
             let size = state.info.map_or((0, 0), |info| info.size);
 
-            (kind(&state), state.ended, size)
+            (kind(&state), state.completed(), size)
         });
-        let Some((kind, ended, size)) = found else {
+        let Some((kind, completed, size)) = found else {
             return;
         };
 
         // Only a first file sizes the window.
         if kind != Kind::Opening
-            && self.fresh.replace(false)
+            && self.sizing.take() == Some(self.sessions.get())
             && kind == Kind::Video
             && self.windowed.get().is_none()
             && !self.maximized()
@@ -511,9 +526,10 @@ impl App {
             self.toggle_full_screen();
         }
 
-        // The self test plays the one file that it was given.
-        if ended && kind == Kind::Music && self.test.borrow().is_none() {
-            let next = self.playlist.borrow().after_end(false);
+        // Music goes on, but not past a file that stopped early: its message is to be read. The
+        // self test plays the one file that it was given.
+        if completed && kind == Kind::Music && self.test.borrow().is_none() {
+            let next = self.playlist.borrow_mut().after_end();
 
             if let Some(next) = next {
                 self.start(next);
@@ -617,6 +633,8 @@ impl App {
     }
 
     fn message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        // Bit 30 of a key message: the key was down before, so it is held.
+        let repeated = lparam.0 & (1 << 30) != 0;
         let full_screen = self.windowed.get().is_some();
 
         match message {
@@ -636,6 +654,7 @@ impl App {
 
                 if wparam.0 == SIZE_MAXIMIZED as usize {
                     self.fresh.set(false);
+                    self.sizing.set(None);
                 }
 
                 self.refresh();
@@ -643,7 +662,8 @@ impl App {
             // Sent while the user drags an edge.
             WM_SIZING => {
                 self.fresh.set(false);
-                self.ui.borrow_mut().grown_from = None;
+                self.sizing.set(None);
+                self.grown.set(None);
                 return None;
             }
             // The renderer draws the whole window, so erasing it first would only flicker.
@@ -682,13 +702,22 @@ impl App {
             WM_KEYDOWN => {
                 // SAFETY: reads the key state of this thread.
                 let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
-                let repeated = lparam.0 & (1 << 30) != 0;
                 let key = VIRTUAL_KEY(wparam.0 as u16);
-                self.key(key, held(VK_CONTROL), held(VK_SHIFT), repeated);
+                // A media key that is held would switch over and over, also if Windows made a
+                // command of it.
+                let held_media_key =
+                    repeated && (VK_MEDIA_NEXT_TRACK.0..=VK_MEDIA_PLAY_PAUSE.0).contains(&key.0);
+
+                // Windows acts on the keys that Wren does not know.
+                if !self.key(key, held(VK_CONTROL), held(VK_SHIFT), repeated) && !held_media_key {
+                    return None;
+                }
             }
             // Alt with Enter. Everything else with Alt stays with Windows.
             WM_SYSKEYDOWN if wparam.0 == usize::from(VK_RETURN.0) => {
-                self.command(Command::FullScreen);
+                if !repeated {
+                    self.command(Command::FullScreen);
+                }
             }
             // Without this, Alt+Enter would beep.
             WM_SYSCHAR if wparam.0 == usize::from(VK_RETURN.0) => {}
@@ -827,16 +856,19 @@ pub fn run(options: Options) -> Result<i32> {
     let testing = options.test.is_some();
     // SAFETY: the name is a static string.
     let query = unsafe { RegisterWindowMessageW(w!("Wren.Query")) };
+    let handle = window.0 as isize;
     let app = Box::new(App {
         window,
         renderer: RefCell::new(None),
         gpu: RefCell::new(None),
         session: RefCell::new(None),
         playlist: RefCell::default(),
-        files: RefCell::default(),
-        asked: Cell::new(0),
-        answer: Arc::default(),
-        play_folder: Cell::new(false),
+        reader: Reader::new(move || {
+            let window = HWND(handle as *mut _);
+            // SAFETY: posting to a window that is gone only fails.
+            unsafe { PostMessageW(Some(window), FOLDER_READ, WPARAM(0), LPARAM(0)).ok() };
+        }),
+        sessions: Cell::new(0),
         ui: RefCell::default(),
         volume: Cell::new(1.0),
         // The self test plays at no volume, without touching the volume that Windows remembers.
@@ -844,6 +876,9 @@ pub fn run(options: Options) -> Result<i32> {
         speed: Cell::new(options.speed),
         windowed: Cell::new(None),
         fresh: Cell::new(true),
+        sizing: Cell::new(None),
+        list_below: Cell::new(false),
+        grown: Cell::new(None),
         animate: Cell::new(animations()),
         test: RefCell::new(options.test),
         recovered: Cell::new(None),
@@ -908,4 +943,23 @@ pub fn run(options: Options) -> Result<i32> {
     }
 
     Ok(app.exit_code.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_music_window_grows_for_its_list_once_and_shrinks_by_as_much() {
+        // The list opens below a small window, and below one of any other height.
+        assert_eq!(height_change(true, false, None, 220.0), 220.0);
+        assert_eq!(height_change(true, false, None, 300.0), 220.0);
+        // There is room already.
+        assert_eq!(height_change(true, false, None, 700.0), 0.0);
+        // It stays wanted while the user resizes.
+        assert_eq!(height_change(true, true, None, 250.0), 0.0);
+        // It closes, or a video comes.
+        assert_eq!(height_change(false, true, Some(180.0), 400.0), -180.0);
+        assert_eq!(height_change(false, true, None, 400.0), 0.0);
+    }
 }

@@ -86,6 +86,24 @@ impl App {
             | isize::from(ui.time_left) << 9
             | isize::from(self.maximized()) << 10;
         let playlist = self.playlist.borrow();
+        let drawn = self
+            .renderer
+            .borrow()
+            .as_ref()
+            .and_then(|renderer| renderer.drawn())
+            .unwrap_or_default();
+        let (mut gain, mut presented, mut running, mut picture_drawn) = (0.0, false, false, -1);
+
+        if let Some(session) = self.session.borrow().as_ref() {
+            let state = session.shared.state();
+            gain = state.gain;
+            presented = state.message.is_some() && state.presented == state.message;
+            running = state.clock.running;
+
+            if let Some(time) = drawn.picture.filter(|_| drawn.serial == state.serial) {
+                picture_drawn = (time * 1000.0).round() as isize;
+            }
+        }
 
         LRESULT(match what.0 {
             1 => (position * 1000.0).round() as isize,
@@ -105,6 +123,14 @@ impl App {
             11 => ui.scroll.round() as isize,
             12 => ui.tooltip.map_or(0, number),
             13 => (picture * 1000.0).round() as isize,
+            // From here on: what is on the screen, and what the sound thread does.
+            14 => (drawn.controls * 100.0).round() as isize,
+            15 => (gain * 1000.0).round() as isize,
+            16 => picture_drawn,
+            17 => drawn.tooltip.map_or(0, number),
+            18 => isize::from(presented),
+            19 => drawn.scroll.round() as isize,
+            20 => isize::from(running),
             _ => -1,
         })
     }

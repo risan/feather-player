@@ -148,7 +148,8 @@ fn a_file_that_cannot_be_opened_is_explained_in_plain_words() {
 fn another_speed_keeps_the_sound_before_a_jump_of_the_times() {
     // Seconds of the file that the sound before the jump covers.
     let before_the_jump = |speed: f64| {
-        let (mut media, _) = Media::open(&common::media("sound_gap.mkv"), &Stop::default()).unwrap();
+        let (mut media, _) =
+            Media::open(&common::media("sound_gap.mkv"), &Stop::default()).unwrap();
         assert!(media.open_audio(MONO));
         media.set_speed(speed);
         let mut seconds = 0.0;

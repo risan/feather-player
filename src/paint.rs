@@ -1,5 +1,6 @@
 //! Draws the window's own parts with Direct2D, over the picture or instead of one.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -11,15 +12,16 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::layout::{self, Kind, Layout, Part, Rect, SPEEDS};
+use crate::layout::{self, Kind, Layout, Part, Rect, SPEEDS, Situation};
 use crate::media::Tags;
+use crate::playlist;
 use crate::video::Gpu;
 
 /// The files of the list and the name of where they are.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Files {
     pub folder: String,
-    pub names: Vec<String>,
+    pub paths: Arc<Vec<PathBuf>>,
 }
 
 /// What the window wants to be seen, besides what the player knows.
@@ -29,7 +31,7 @@ pub struct View {
     pub name: String,
     pub full_screen: bool,
     pub maximized: bool,
-    pub files: Arc<Files>,
+    pub files: Files,
     pub current: usize,
     pub list: bool,
     pub scroll: f32,
@@ -65,6 +67,8 @@ pub struct Playback {
     pub position: f64,
     /// Play starts it: it is paused or at its end.
     pub stopped: bool,
+    /// The file cannot be played.
+    pub failed: bool,
     pub message: String,
     pub tags: Arc<Tags>,
     pub cover: Option<Arc<Vec<u8>>>,
@@ -307,7 +311,7 @@ impl Painter {
         layout: &Layout,
         controls: f32,
         picture: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Part>> {
         // SAFETY: the bitmap wraps the back buffer until `release_target`, and every draw happens
         // between BeginDraw and EndDraw.
         unsafe {
@@ -351,7 +355,7 @@ impl Painter {
             let ended = self.context.EndDraw(None, None);
             self.context.SetTarget(None);
 
-            result.and(ended)
+            ended.and(result)
         }
     }
 
@@ -361,7 +365,7 @@ impl Painter {
         playback: &Playback,
         layout: &Layout,
         controls: f32,
-    ) -> Result<()> {
+    ) -> Result<Option<Part>> {
         let video = playback.kind == Kind::Video;
         let opacity = if video { controls } else { 1.0 };
 
@@ -373,16 +377,21 @@ impl Painter {
 
         self.title_bar(view, layout, opacity);
 
-        if opacity > 0.0 {
-            if video {
-                let stage = layout.stage;
-                let top = Rect {
-                    top: (stage.bottom - 104.0).max(stage.top),
-                    ..stage
-                };
-                self.gradient(&self.bottom_shade.clone(), top, opacity);
-            }
+        if opacity > 0.0 && video {
+            let stage = layout.stage;
+            let top = Rect {
+                top: (stage.bottom - 104.0).max(stage.top),
+                ..stage
+            };
+            self.gradient(&self.bottom_shade.clone(), top, opacity);
+        }
 
+        // Under the controls and the messages, which must be read over it.
+        if let Some(list) = layout.list {
+            self.list(view, list);
+        }
+
+        if opacity > 0.0 {
             self.controls(view, playback, layout, opacity)?;
         }
 
@@ -406,10 +415,6 @@ impl Painter {
             );
         }
 
-        if let Some(list) = layout.list {
-            self.list(view, list);
-        }
-
         if let Some(label) = &view.label {
             let width = self.width(label, &self.formats.body)? + 20.0;
             let pill = Rect::new(12.0, layout.title.bottom + 8.0, width, 26.0);
@@ -417,15 +422,15 @@ impl Painter {
             self.text(label, &self.formats.body, pill, WHITE, Align::Middle);
         }
 
-        if opacity > 0.0 {
-            if let (Some(highlighted), Some(button)) = (view.menu, layout.part(Part::Speed)) {
-                self.menu(view, layout, button, highlighted);
-            }
-
-            self.tooltip(view, playback, layout)?;
+        if opacity <= 0.0 {
+            return Ok(None);
         }
 
-        Ok(())
+        if let (Some(highlighted), Some(button)) = (view.menu, layout.part(Part::Speed)) {
+            self.menu(view, layout, button, highlighted);
+        }
+
+        self.tooltip(view, playback, layout)
     }
 
     fn fill(&self, rect: Rect, colour: D2D1_COLOR_F) {
@@ -636,38 +641,28 @@ impl Painter {
     ) -> Result<()> {
         // SAFETY: see `fill`.
         unsafe { self.brush.SetOpacity(opacity) };
+        let situation = Situation {
+            current: view.current,
+            count: view.files.paths.len(),
+            position: playback.position,
+            duration: playback.duration,
+            failed: playback.failed,
+        };
 
         for (part, rect) in &layout.parts {
             let (part, rect) = (*part, *rect);
 
             match part {
                 Part::Seek => self.seek_bar(view, playback, layout, rect)?,
-                Part::Play => {
-                    self.button(view, part, rect, false);
-                    let glyph = if playback.stopped {
-                        self.glyphs.play
-                    } else {
-                        self.glyphs.pause
+                Part::Play | Part::Previous | Part::Next => {
+                    let (glyph, format) = match part {
+                        Part::Previous => (self.glyphs.previous, &self.formats.icon),
+                        Part::Next => (self.glyphs.next, &self.formats.icon),
+                        _ if playback.stopped => (self.glyphs.play, &self.formats.large_icon),
+                        _ => (self.glyphs.pause, &self.formats.large_icon),
                     };
-                    self.text(glyph, &self.formats.large_icon, rect, WHITE, Align::Middle);
-                }
-                Part::Previous | Part::Next => {
-                    let (glyph, there) = if part == Part::Next {
-                        (self.glyphs.next, view.current + 1 < view.files.names.len())
-                    } else {
-                        (
-                            self.glyphs.previous,
-                            view.current > 0 || playback.position > 3.0,
-                        )
-                    };
-                    let colour = if there { WHITE } else { colour(0xffffff59) };
-
-                    // A dimmed button does not light up, but it shows that it has the focus.
-                    if there || view.focus == Some(part) {
-                        self.button(view, part, rect, false);
-                    }
-
-                    self.text(glyph, &self.formats.icon, rect, colour, Align::Middle);
+                    let colour = self.dimmable(view, part, rect, false, &situation);
+                    self.text(glyph, format, rect, colour, Align::Middle);
                 }
                 Part::Mute => {
                     self.button(view, part, rect, false);
@@ -702,9 +697,10 @@ impl Painter {
                     self.text(&rest, &self.formats.body, second, dim, Align::Left);
                 }
                 Part::Speed => {
-                    self.button(view, part, rect, view.menu.is_some());
+                    let on = view.menu.is_some();
+                    let colour = self.dimmable(view, part, rect, on, &situation);
                     let text = layout::speed_text(view.speed);
-                    self.text(&text, &self.formats.body, rect, WHITE, Align::Middle);
+                    self.text(&text, &self.formats.body, rect, colour, Align::Middle);
                 }
                 Part::Files => {
                     self.button(view, part, rect, view.list);
@@ -732,6 +728,23 @@ impl Painter {
         unsafe { self.brush.SetOpacity(1.0) };
 
         Ok(())
+    }
+
+    /// Draws the back of a button that may be dimmed, and returns the colour of its glyph.
+    fn dimmable(
+        &self,
+        view: &View,
+        part: Part,
+        rect: Rect,
+        on: bool,
+        situation: &Situation,
+    ) -> D2D1_COLOR_F {
+        if layout::usable(part, situation) {
+            self.button(view, part, rect, on);
+            return WHITE;
+        }
+
+        colour(0xffffff59)
     }
 
     fn seek_bar(
@@ -846,10 +859,11 @@ impl Painter {
 
         let middle = (button.top + button.bottom) / 2.0;
         let width = self.width("Ctrl O", &self.formats.key)? + 14.0;
-        let key = Rect::new(button.right + 10.0, middle - 9.0, width, 18.0);
+        let key = Rect::new(button.right + layout::OPEN_GAP, middle - 9.0, width, 18.0);
         self.outline(key, 4.0, colour(0xffffff30), 1.0);
         self.text("Ctrl O", &self.formats.key, key, DIM, Align::Middle);
-        let hint = Rect::new(key.right + 10.0, button.top, 200.0, button.height());
+        let after = key.right + layout::OPEN_GAP;
+        let hint = Rect::new(after, button.top, 200.0, button.height());
         self.text(
             "or drop it here",
             &self.formats.body,
@@ -983,8 +997,8 @@ impl Painter {
             self.fill(Rect::new(list.left, list.top, list.width(), 1.0), LINE);
         }
 
-        let names = &view.files.names;
-        let count = match names.len() {
+        let paths = &view.files.paths;
+        let count = match paths.len() {
             1 => "1 file".into(),
             count => format!("{count} files"),
         };
@@ -1004,7 +1018,7 @@ impl Painter {
                 .PushAxisAlignedClip(&area(rows), D2D1_ANTIALIAS_MODE_ALIASED);
         }
 
-        for (index, name) in names.iter().enumerate().skip(first).take(shown) {
+        for (index, path) in paths.iter().enumerate().skip(first).take(shown) {
             let row = layout::row(list, index, view.scroll);
             let current = index == view.current;
 
@@ -1025,7 +1039,8 @@ impl Painter {
                 ..row
             };
             let colour = if current { ACCENT } else { TEXT };
-            self.text(name, &self.formats.small, text, colour, Align::Left);
+            let name = playlist::name(path);
+            self.text(&name, &self.formats.small, text, colour, Align::Left);
         }
 
         // SAFETY: pushed above.
@@ -1072,36 +1087,33 @@ impl Painter {
         }
     }
 
-    fn tooltip(&self, view: &View, playback: &Playback, layout: &Layout) -> Result<()> {
+    /// Draws the tooltip that is wanted, and returns the part that it is of.
+    fn tooltip(&self, view: &View, playback: &Playback, layout: &Layout) -> Result<Option<Part>> {
         let Some(part) = view.tooltip else {
-            return Ok(());
+            return Ok(None);
         };
 
         // A row of the list: its whole name, when it did not fit.
         if part == Part::List {
             let (Some(list), Some(index)) = (layout.list, view.list_hover) else {
-                return Ok(());
+                return Ok(None);
             };
-            let Some(name) = view.files.names.get(index) else {
-                return Ok(());
+            let Some(name) = view.files.paths.get(index).map(|path| playlist::name(path)) else {
+                return Ok(None);
             };
-            let width = self.width(name, &self.formats.small)? + 16.0;
 
-            if width - 16.0 <= list.width() - 24.0 {
-                return Ok(());
+            if self.width(&name, &self.formats.small)? <= list.width() - 24.0 {
+                return Ok(None);
             }
 
             let row = layout::row(list, index, view.scroll);
-            let width = width.min(layout.title.right - 8.0);
-            let rect = Rect::new(list.right - width - 4.0, row.top - 24.0, width, 22.0);
-            self.popup(rect, 4.0);
-            self.text(name, &self.formats.small, rect, TEXT, Align::Middle);
+            self.whole_name(&name, row, layout.title.right)?;
 
-            return Ok(());
+            return Ok(Some(part));
         }
 
         let Some(button) = layout.part(part) else {
-            return Ok(());
+            return Ok(None);
         };
         let (name, key) = match part {
             Part::Play if playback.stopped => ("Play", "Space"),
@@ -1114,16 +1126,12 @@ impl Painter {
             Part::Files => ("Files in this folder", "L"),
             Part::FullScreen if view.full_screen => ("Leave full screen", "F"),
             Part::FullScreen => ("Full screen", "F"),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
         let name_width = self.width(name, &self.formats.small)?;
         let key_width = self.width(key, &self.formats.small)?;
         let width = name_width + 6.0 + key_width + 16.0;
-        let left = ((button.left + button.right - width) / 2.0)
-            .min(layout.stage.right - width - 4.0)
-            .max(4.0);
-        // Above the seek bar, which the row of buttons lies under.
-        let rect = Rect::new(left, button.top - 30.0, width, 22.0);
+        let rect = layout::tooltip(button, layout.stage, width);
         self.popup(rect, 4.0);
         let text = Rect {
             left: rect.left + 8.0,
@@ -1136,7 +1144,48 @@ impl Painter {
         };
         self.text(key, &self.formats.small, text, DIM, Align::Left);
 
-        Ok(())
+        Ok(Some(part))
+    }
+
+    /// A popup with the whole of a name, on as many lines as it takes within `window_width`.
+    fn whole_name(&self, name: &str, row: Rect, window_width: f32) -> Result<Rect> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+
+        // SAFETY: the layout copies the text, and `metrics` is writable.
+        let text = unsafe {
+            self.formats
+                .small
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let widest = window_width - 24.0;
+            let text =
+                self.fonts
+                    .CreateTextLayout(&units, &self.formats.small, widest, 10_000.0)?;
+            // A file name often has no space to break at.
+            text.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            text.GetMetrics(&mut metrics)?;
+            text.SetMaxWidth(metrics.width.ceil())?;
+            text.SetMaxHeight(metrics.height)?;
+
+            text
+        };
+        let width = metrics.width.ceil() + 16.0;
+        let height = metrics.height.ceil() + 6.0;
+        let rect = layout::list_tooltip(row, width, height);
+        self.popup(rect, 4.0);
+
+        // SAFETY: between BeginDraw and EndDraw.
+        unsafe {
+            self.brush.SetColor(&TEXT);
+            let origin = Vector2 {
+                x: rect.left + 8.0,
+                y: rect.top + 3.0,
+            };
+            self.context
+                .DrawTextLayout(origin, &text, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        Ok(rect)
     }
 }
 
@@ -1146,4 +1195,160 @@ fn colour_of_hover(alpha: u32) -> D2D1_COLOR_F {
 
 fn colour_of_close(alpha: u32) -> D2D1_COLOR_F {
     colour(0xc42b1c00 | alpha)
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    use super::*;
+    use crate::layout::{Shape, layout};
+
+    const SIZE: (u32, u32) = (600, 300);
+
+    /// What the painter draws for a video of 600 x 300 at 96 DPI, as the colour of each pixel.
+    struct Canvas {
+        gpu: Gpu,
+        painter: Painter,
+        texture: ID3D11Texture2D,
+    }
+
+    impl Canvas {
+        fn new() -> Canvas {
+            let gpu = Gpu::new().unwrap();
+            let painter = Painter::new(&gpu).unwrap();
+            let description = D3D11_TEXTURE2D_DESC {
+                Width: SIZE.0,
+                Height: SIZE.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            // SAFETY: the description is complete and `texture` is writable.
+            unsafe {
+                gpu.device
+                    .CreateTexture2D(&description, None, Some(&mut texture))
+                    .unwrap()
+            };
+
+            Canvas {
+                gpu,
+                painter,
+                texture: texture.unwrap(),
+            }
+        }
+
+        /// The red of the pixel after drawing.
+        fn red(&mut self, view: &View, playback: &Playback, at: (f32, f32)) -> u8 {
+            let layout = layout(&Shape {
+                width: SIZE.0 as f32,
+                height: SIZE.1 as f32,
+                kind: playback.kind,
+                duration: playback.duration,
+                list: view.list,
+                full_screen: false,
+            });
+            self.painter
+                .draw(&self.texture, 96.0, view, playback, &layout, 1.0, false)
+                .unwrap();
+            let mut description = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: the texture is live, the copy is made for reading, and it is unmapped after
+            // the one pixel is read.
+            unsafe {
+                self.texture.GetDesc(&mut description);
+                description.Usage = D3D11_USAGE_STAGING;
+                description.BindFlags = 0;
+                description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut copy = None;
+                self.gpu
+                    .device
+                    .CreateTexture2D(&description, None, Some(&mut copy))
+                    .unwrap();
+                let copy = copy.unwrap();
+                self.gpu.context.CopyResource(&copy, &self.texture);
+                let mut pixels = D3D11_MAPPED_SUBRESOURCE::default();
+                self.gpu
+                    .context
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut pixels))
+                    .unwrap();
+                let row = at.1 as usize * pixels.RowPitch as usize;
+                let red = *pixels.pData.cast::<u8>().add(row + at.0 as usize * 4 + 2);
+                self.gpu.context.Unmap(&copy, 0);
+
+                red
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_said_over_the_list_is_drawn_on_top_of_it() {
+        let mut canvas = Canvas::new();
+        let mut view = View {
+            list: true,
+            shown: true,
+            hover: Some(Part::Seek),
+            // At the far right, where the list lies.
+            pointer: 560.0,
+            ..View::default()
+        };
+        let playback = Playback {
+            kind: Kind::Video,
+            duration: Some(100.0),
+            message: "Parts of this file are damaged, and this message is long".into(),
+            ..Playback::default()
+        };
+        // Inside the pill of the time under the mouse, left of its digits.
+        let pill = (541.0, 300.0 - 68.0);
+        // Inside the message, right of its words and over the list.
+        let width = canvas
+            .painter
+            .width(&playback.message, &canvas.painter.formats.body)
+            .unwrap()
+            + 20.0;
+        let message = (300.0 + width / 2.0 - 4.0, 300.0 - 84.0);
+        assert!(message.0 > 354.0);
+
+        // The panel of the list is lighter than both.
+        let panel = canvas.red(&view, &playback, (500.0, 150.0));
+        assert!(panel > 20, "{panel}");
+        assert!(canvas.red(&view, &playback, pill) < 12);
+        assert!(canvas.red(&view, &playback, message) < 12);
+
+        view.hover = None;
+        assert_eq!(canvas.red(&view, &playback, pill), panel);
+    }
+
+    #[test]
+    fn a_long_name_shows_whole_on_several_lines() {
+        let mut canvas = Canvas::new();
+        let name = "a_very_long_name_without_any_space_".repeat(6);
+        let row = Rect::new(350.0, 100.0, 250.0, 27.0);
+        let view = View::default();
+        let playback = Playback::default();
+        // A drawing has to be under way.
+        canvas.red(&view, &playback, (0.0, 0.0));
+        let painter = &canvas.painter;
+        // SAFETY: the context has the target of the drawing above, and the two calls pair.
+        let rect = unsafe {
+            painter.context.SetTarget(painter.target.as_ref().unwrap());
+            painter.context.BeginDraw();
+            let rect = painter.whole_name(&name, row, 600.0).unwrap();
+            painter.context.EndDraw(None, None).unwrap();
+
+            rect
+        };
+
+        assert!(
+            rect.height() > 40.0 && rect.left >= 4.0 && rect.right <= 600.0,
+            "{rect:?}"
+        );
+    }
 }

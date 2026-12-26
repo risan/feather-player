@@ -4,15 +4,18 @@
 use std::cmp::Ordering;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::HSTRING;
 
-/// The extensions of the containers in `FORMATS` (native/media.c).
-pub const MUSIC: [&str; 28] = [
-    "aac", "ac3", "aif", "aiff", "amr", "ape", "au", "caf", "dsf", "dts", "eac3", "flac", "m4a",
-    "m4b", "mka", "mlp", "mp3", "mpc", "oga", "ogg", "opus", "tak", "thd", "tta", "w64", "wav",
-    "wma", "wv",
+/// The extensions of the containers in `FORMATS` (native/media.c). A file of an `AUDIO` extension
+/// plays by itself after a song. Containers that can hold either, such as MKV and MP4, count as
+/// video: telling them apart would mean opening every file.
+pub const MUSIC: [&str; 38] = [
+    "aac", "ac3", "aif", "aifc", "aiff", "amr", "ape", "au", "caf", "dsf", "dts", "dtshd", "eac3",
+    "ec3", "flac", "m4a", "m4b", "m4r", "mka", "mlp", "mp1", "mp2", "mp3", "mpa", "mpc", "oga",
+    "ogg", "opus", "ra", "spx", "tak", "thd", "tta", "w64", "wav", "weba", "wma", "wv",
 ];
 pub const VIDEO: [&str; 39] = [
     "264", "265", "3g2", "3gp", "asf", "av1", "avi", "divx", "dv", "flv", "gxf", "h264", "h265",
@@ -55,12 +58,14 @@ pub fn sort(files: &mut [PathBuf]) {
     files.sort_by(|a, b| order(a, b));
 }
 
-/// The files of a folder that can be opened, in order. Slow for a folder on a network.
-pub fn read_folder(folder: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
+/// Whether two names are one file for Windows, which does not tell cases apart.
+pub fn same_name(a: &Path, b: &Path) -> bool {
+    a == b || name(a).to_lowercase() == name(b).to_lowercase()
+}
+
+/// What a folder holds: the files that can be opened, in order. Slow for a folder on a network.
+pub fn read_folder(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)?
         .flatten()
         .filter(|entry| {
             entry.metadata().is_ok_and(|metadata| {
@@ -72,7 +77,7 @@ pub fn read_folder(folder: &Path) -> Vec<PathBuf> {
         .collect();
     sort(&mut files);
 
-    files
+    Ok(files)
 }
 
 #[derive(Debug, PartialEq)]
@@ -82,30 +87,72 @@ pub enum Previous {
     File(usize),
 }
 
+/// Where previous goes from the file at `current`, `position` seconds in. None when nowhere: past 3
+/// seconds it is the start of this file, and before that the file before it.
+pub fn previous(current: usize, position: f64) -> Option<Previous> {
+    if position > 3.0 {
+        return Some(Previous::Start);
+    }
+
+    current.checked_sub(1).map(Previous::File)
+}
+
 #[derive(Default)]
 pub struct Playlist {
-    pub files: Vec<PathBuf>,
+    pub files: Arc<Vec<PathBuf>>,
     pub current: usize,
+    /// The name of the folder that all the files are in, or nothing.
+    pub folder: String,
+    /// The current file played to its end, and nothing was there to follow it.
+    ended: bool,
 }
 
 impl Playlist {
     pub fn new(files: Vec<PathBuf>) -> Playlist {
-        Playlist { files, current: 0 }
+        let parent = files.first().and_then(|first| first.parent());
+        let folder = parent
+            .filter(|parent| files.iter().all(|file| file.parent() == Some(*parent)))
+            .map(name)
+            .unwrap_or_default();
+
+        Playlist {
+            files: Arc::new(files),
+            current: 0,
+            folder,
+            ended: false,
+        }
+    }
+
+    /// Makes the file at `index` the current one, and returns it.
+    pub fn choose(&mut self, index: usize) -> Option<&Path> {
+        let file = self.files.get(index)?;
+        self.current = index;
+        self.ended = false;
+
+        Some(file)
     }
 
     /// Takes the files of the folder, and keeps the file that plays, also when it is not among them.
-    pub fn fill(&mut self, mut folder: Vec<PathBuf>) {
-        let Some(playing) = self.files.get(self.current).cloned() else {
-            return;
-        };
+    /// Returns what to play now, when the file had already ended before its folder was read.
+    pub fn fill(&mut self, mut folder: Vec<PathBuf>) -> Option<usize> {
+        let playing = self.files.get(self.current)?.clone();
+        // The folder's own name of the file, which may differ in case from the one that was given.
+        let at = folder
+            .iter()
+            .position(|file| *file == playing)
+            .or_else(|| folder.iter().position(|file| same_name(file, &playing)));
 
-        if !folder.contains(&playing) {
+        if at.is_none() {
             folder.push(playing.clone());
             sort(&mut folder);
         }
 
-        self.current = folder.iter().position(|file| *file == playing).unwrap_or(0);
-        self.files = folder;
+        let current = at.or_else(|| folder.iter().position(|file| *file == playing));
+        let ended = self.ended;
+        *self = Playlist::new(folder);
+        self.current = current.unwrap_or(0);
+
+        if ended { self.after_end() } else { None }
     }
 
     pub fn current(&self) -> Option<&Path> {
@@ -116,22 +163,17 @@ impl Playlist {
         Some(self.current + 1).filter(|next| *next < self.files.len())
     }
 
-    /// Past 3 seconds, previous means the start of this file.
-    pub fn previous(&self, position: f64) -> Previous {
-        if position > 3.0 || self.current == 0 {
-            return Previous::Start;
-        }
-
-        Previous::File(self.current - 1)
+    pub fn previous(&self, position: f64) -> Option<Previous> {
+        previous(self.current, position)
     }
 
-    /// What plays by itself when the current file ends: music goes on with the next music file.
-    pub fn after_end(&self, video: bool) -> Option<usize> {
-        if video {
-            return None;
-        }
+    /// What plays by itself now that the music of the current file has played to its end: the next
+    /// music file. A video stays.
+    pub fn after_end(&mut self) -> Option<usize> {
+        let next = (self.current + 1..self.files.len()).find(|index| is_music(&self.files[*index]));
+        self.ended = next.is_none();
 
-        (self.current + 1..self.files.len()).find(|index| is_music(&self.files[*index]))
+        next
     }
 }
 
@@ -145,7 +187,10 @@ mod tests {
 
     #[test]
     fn the_order_counts_numbers_like_explorer() {
-        let mut files = list(&["b10.mp3", "B2.mp3", "a.mp3", "b1.mp3"]).files;
+        let mut files: Vec<PathBuf> = ["b10.mp3", "B2.mp3", "a.mp3", "b1.mp3"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         sort(&mut files);
 
         let names: Vec<String> = files.iter().map(|file| name(file)).collect();
@@ -162,14 +207,38 @@ mod tests {
     }
 
     #[test]
-    fn music_goes_on_with_music_and_video_stops() {
-        let mut playlist = list(&["1.mp3", "2.mkv", "3.flac"]);
+    fn a_name_in_another_case_is_not_listed_twice() {
+        let mut playlist = list(&[r"C:\Music\SONG.mp3"]);
+        playlist.fill(vec![r"C:\Music\a.mp3".into(), r"C:\Music\song.mp3".into()]);
 
-        assert_eq!(playlist.after_end(false), Some(2));
-        assert_eq!(playlist.after_end(true), None);
+        assert_eq!((playlist.files.len(), playlist.current), (2, 1));
+        assert_eq!(playlist.folder, "Music");
+    }
 
-        playlist.current = 2;
-        assert_eq!((playlist.after_end(false), playlist.next()), (None, None));
+    #[test]
+    fn music_goes_on_with_music_only() {
+        let mut playlist = list(&["1.mp3", "2.mkv", "3.flac", "4.mp2", "5.weba"]);
+
+        for next in [2, 3, 4] {
+            assert_eq!(playlist.after_end(), Some(next));
+            playlist.choose(next);
+        }
+
+        assert_eq!((playlist.after_end(), playlist.next()), (None, None));
+    }
+
+    #[test]
+    fn a_song_that_ends_before_its_folder_is_read_still_goes_on() {
+        let mut playlist = list(&["1.mp3"]);
+        assert_eq!(playlist.after_end(), None);
+
+        assert_eq!(playlist.fill(vec!["1.mp3".into(), "2.mp3".into()]), Some(1));
+
+        // Not when another file was chosen in between.
+        let mut playlist = list(&["1.mp3"]);
+        playlist.after_end();
+        playlist.choose(0);
+        assert_eq!(playlist.fill(vec!["1.mp3".into(), "2.mp3".into()]), None);
     }
 
     #[test]
@@ -177,11 +246,12 @@ mod tests {
         let mut playlist = list(&["1.mp3", "2.mp3"]);
         playlist.current = 1;
 
-        assert_eq!(playlist.previous(3.5), Previous::Start);
-        assert_eq!(playlist.previous(2.0), Previous::File(0));
+        assert_eq!(playlist.previous(3.5), Some(Previous::Start));
+        assert_eq!(playlist.previous(2.0), Some(Previous::File(0)));
 
         playlist.current = 0;
-        assert_eq!(playlist.previous(2.0), Previous::Start);
+        assert_eq!(playlist.previous(2.0), None);
+        assert_eq!(playlist.previous(3.5), Some(Previous::Start));
     }
 
     #[test]
@@ -193,9 +263,14 @@ mod tests {
             std::fs::write(folder.join(file), "").unwrap();
         }
 
-        let names: Vec<String> = read_folder(&folder).iter().map(|file| name(file)).collect();
+        let names: Vec<String> = read_folder(&folder)
+            .unwrap()
+            .iter()
+            .map(|file| name(file))
+            .collect();
         std::fs::remove_dir_all(&folder).unwrap();
 
         assert_eq!(names, ["a.mp3", "b.MKV"]);
+        assert!(read_folder(&folder).is_err(), "gone is not empty");
     }
 }

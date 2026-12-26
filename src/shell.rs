@@ -118,6 +118,8 @@ pub fn show_in_explorer(path: &Path) {
 pub struct MenuState {
     pub file: bool,
     pub playing: bool,
+    /// The file can be played at all.
+    pub playable: bool,
     pub video: bool,
     pub previous: bool,
     pub next: bool,
@@ -163,6 +165,35 @@ fn append(menu: HMENU, id: usize, text: &str, enabled: bool, checked: bool) -> R
     unsafe { AppendMenuW(menu, flags, id, &HSTRING::from(text)) }
 }
 
+/// Adds the submenu of the speeds, which belongs to `menu` once it is there, and until then to
+/// this function.
+fn append_speeds(menu: HMENU, state: &MenuState) -> Result<()> {
+    // SAFETY: both menus are live, and the submenu is destroyed when `menu` does not take it.
+    unsafe {
+        let speeds = CreatePopupMenu()?;
+        let added = SPEEDS
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(index, speed)| {
+                let checked = speed == state.speed;
+                append(
+                    speeds,
+                    8 + index,
+                    &speed_text(speed),
+                    state.playable,
+                    checked,
+                )
+            })
+            .and_then(|()| AppendMenuW(menu, MF_POPUP, speeds.0 as usize, w!("Speed\t[ ]")));
+
+        if added.is_err() {
+            DestroyMenu(speeds).ok();
+        }
+
+        added
+    }
+}
+
 fn fill(menu: HMENU, state: &MenuState) -> Result<()> {
     let play = if state.playing { "Pause" } else { "Play" };
     let full = if state.full_screen {
@@ -175,17 +206,10 @@ fn fill(menu: HMENU, state: &MenuState) -> Result<()> {
     unsafe {
         append(menu, 1, "Open\u{2026}\tCtrl+O", true, false)?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        append(menu, 2, &format!("{play}\tSpace"), state.file, false)?;
+        append(menu, 2, &format!("{play}\tSpace"), state.playable, false)?;
         append(menu, 3, "Previous\tP", state.previous, false)?;
         append(menu, 4, "Next\tN", state.next, false)?;
-        let speeds = CreatePopupMenu()?;
-
-        for (index, speed) in SPEEDS.into_iter().enumerate() {
-            let checked = speed == state.speed;
-            append(speeds, 8 + index, &speed_text(speed), true, checked)?;
-        }
-
-        AppendMenuW(menu, MF_POPUP, speeds.0 as usize, w!("Speed\t[ ]"))?;
+        append_speeds(menu, state)?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         append(menu, 5, "Files in this folder\tL", state.file, state.list)?;
         append(menu, 6, &format!("{full}\tF"), state.video, false)?;
@@ -222,4 +246,37 @@ pub fn context_menu(window: HWND, x: i32, y: i32, state: &MenuState) -> Option<C
         Some(command) => Chosen::Command(*command),
         None => Chosen::ShowInExplorer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Threading::{GR_USEROBJECTS, GetCurrentProcess, GetGuiResources};
+
+    use super::*;
+
+    #[test]
+    fn a_submenu_that_cannot_be_added_is_not_left_behind() {
+        let state = MenuState {
+            file: true,
+            playing: true,
+            playable: true,
+            video: true,
+            previous: true,
+            next: true,
+            list: false,
+            full_screen: false,
+            speed: 1.0,
+        };
+        // SAFETY: a plain query of this process.
+        let menus = || unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) };
+        // Loads what menus need.
+        assert!(append_speeds(HMENU::default(), &state).is_err());
+        let before = menus();
+
+        for _ in 0..100 {
+            assert!(append_speeds(HMENU::default(), &state).is_err());
+        }
+
+        assert!(menus() < before + 10, "{before} -> {}", menus());
+    }
 }

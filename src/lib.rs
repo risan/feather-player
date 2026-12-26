@@ -1,4 +1,5 @@
 mod audio;
+mod folder;
 mod frame;
 mod input;
 mod layout;
