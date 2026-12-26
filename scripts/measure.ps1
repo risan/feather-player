@@ -10,6 +10,7 @@ Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -41,6 +42,7 @@ public sealed class Player : IDisposable {
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern bool SetHandleInformation(IntPtr handle, int mask, int flags);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -48,14 +50,25 @@ public sealed class Player : IDisposable {
     static extern int GetClassNameW(IntPtr window, StringBuilder name, int length);
 
     ProcessInfo info;
+    FileStream output;
     public double StartMilliseconds;
 
-    // Starts the program, and measures the time until its window is visible.
-    public Player(string program, string arguments) {
+    // Starts the program, and measures the time until its window is visible. Its output goes to the
+    // file `log`, if one is given.
+    public Player(string program, string arguments, string log) {
         var startup = new StartupInfo { cb = Marshal.SizeOf(typeof(StartupInfo)), flags = 1, showWindow = 4 };
         var command = new StringBuilder("\"" + program + "\" " + arguments);
+        bool logged = !string.IsNullOrEmpty(log);
+        if (logged) {
+            output = new FileStream(log, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+            var handle = output.SafeFileHandle.DangerousGetHandle();
+            SetHandleInformation(handle, 1, 1);
+            startup.flags |= 0x100;
+            startup.output = handle;
+            startup.error = handle;
+        }
         var watch = Stopwatch.StartNew();
-        if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null,
+        if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, logged, 0, IntPtr.Zero, null,
                 ref startup, out info)) {
             throw new Win32Exception();
         }
@@ -93,6 +106,7 @@ public sealed class Player : IDisposable {
         WaitForSingleObject(info.process, 5000);
         CloseHandle(info.process);
         CloseHandle(info.thread);
+        if (output != null) { output.Dispose(); }
     }
 }
 "@
@@ -100,7 +114,7 @@ public sealed class Player : IDisposable {
 function Measure-Start([string] $arguments) {
     # The first run warms the file cache, and is not counted.
     $times = foreach ($run in 0..10) {
-        $player = [Player]::new($wren, $arguments)
+        $player = [Player]::new($wren, $arguments, $null)
         Start-Sleep -Milliseconds 300
         $player.Dispose()
         if ($run -gt 0) { $player.StartMilliseconds }
@@ -110,8 +124,12 @@ function Measure-Start([string] $arguments) {
 }
 
 # The highest of the samples taken after 4, 8 and 12 seconds.
-function Measure-Memory([string] $arguments) {
-    $player = [Player]::new($wren, $arguments)
+function Get-Highest($samples) {
+    '{0,6:N1} MB' -f ($samples | Measure-Object -Maximum).Maximum
+}
+
+function Measure-Empty {
+    $player = [Player]::new($wren, '', $null)
     try {
         $samples = foreach ($sample in 1..3) {
             Start-Sleep -Seconds 4
@@ -121,20 +139,48 @@ function Measure-Memory([string] $arguments) {
     finally {
         $player.Dispose()
     }
-    '{0,6:N1} MB' -f ($samples | Measure-Object -Maximum).Maximum
+    Get-Highest $samples
 }
 
-function Test-Playing([string] $file) {
-    "--self-test `"$media\$file`" --seconds 30"
+# Plays a file and measures only while it plays as named: with the streams, the decoder and the
+# sound card that the player says it uses.
+function Measure-Playing([string] $file, [string] $video, [string] $decoder) {
+    $log = Join-Path $root 'target\measure.txt'
+    $ready = "open video=$video audio=true decoder=$decoder output=sound-card"
+    $player = [Player]::new($wren, "--self-test `"$media\$file`" --seconds 30", $log)
+    try {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not ($open = @(Get-Content $log) -match '^open ')) {
+            if ($watch.Elapsed.TotalSeconds -gt 25) { throw "$file never played" }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($open[0] -ne $ready) { throw "$file plays as '$($open[0])', not as '$ready'" }
+
+        $played = 0
+        $samples = foreach ($sample in 1..3) {
+            Start-Sleep -Seconds 4
+            $lines = @(Get-Content $log)
+            $now = @($lines -match '^playing ').Count
+            if ($now -lt $played + 2 -or ($lines -match '^(summary|message) ')) {
+                throw "$file stopped playing"
+            }
+            $played = $now
+            $player.PrivateMegabytes()
+        }
+    }
+    finally {
+        $player.Dispose()
+    }
+    Get-Highest $samples
 }
 
 'Start to a visible window (warm, 10 runs)'
 '  empty window      ' + (Measure-Start '')
 '  with a video      ' + (Measure-Start "`"$media\h264_1080p.mkv`"")
 'Private working set'
-'  empty window      ' + (Measure-Memory '')
-'  music, MP3        ' + (Measure-Memory (Test-Playing 'music.mp3'))
-'  music, FLAC       ' + (Measure-Memory (Test-Playing 'music.flac'))
-'  1080p H.264       ' + (Measure-Memory (Test-Playing 'sync_1080p.mkv'))
-'  4K HEVC 10-bit    ' + (Measure-Memory (Test-Playing 'sync_4k10.mkv'))
-'  1080p, processor  ' + (Measure-Memory (Test-Playing 'h264_10bit.mkv'))
+'  empty window      ' + (Measure-Empty)
+'  music, MP3        ' + (Measure-Playing 'music.mp3' 'false' 'processor')
+'  music, FLAC       ' + (Measure-Playing 'music.flac' 'false' 'processor')
+'  1080p H.264       ' + (Measure-Playing 'sync_1080p.mkv' 'true' 'graphics-card')
+'  4K HEVC 10-bit    ' + (Measure-Playing 'sync_4k10.mkv' 'true' 'graphics-card')
+'  1080p, processor  ' + (Measure-Playing 'h264_10bit.mkv' 'true' 'processor')
