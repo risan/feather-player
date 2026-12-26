@@ -24,6 +24,7 @@ fn number(part: Part) -> isize {
         Part::Open => 14,
         Part::List => 15,
         Part::Tracks => 16,
+        Part::Update => 17,
         Part::Choice(index) => 100 + index as isize,
         Part::Recent(index) => 1000 + index as isize,
     }
@@ -71,7 +72,7 @@ impl App {
     }
 
     /// Words that the latest present drew: the subtitle (0), the tracks menu (1), the recent files
-    /// (2) or the label (3).
+    /// (2), the label (3) or the update button (4).
     fn drawn_text(&self, which: usize) -> String {
         let drawn = self
             .renderer
@@ -84,6 +85,7 @@ impl App {
             0 => drawn.report.subtitle,
             1 => drawn.report.menu,
             2 => drawn.report.recent,
+            4 => drawn.report.update,
             _ => drawn.report.label,
         }
     }
