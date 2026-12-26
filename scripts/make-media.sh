@@ -218,9 +218,10 @@ mkdir -p drive/Cut drive/Odd
 make whole_silent.mka "${SILENCE[@]}" -t 6 -c:a pcm_s16le
 cut "drive/Cut/01 cut short.mka" whole_silent.mka
 make "drive/Cut/02 next.flac" "${SILENCE[@]}" -t 30 -c:a flac
-# A video that does not say how long it is, as one written to a pipe.
+# A video that does not say how long it is: its Duration element is blanked into a Void one.
 if [[ ! -s "drive/Odd/no length.mkv" ]]; then
     "${FFMPEG[@]}" -f lavfi -i "$(picture 640x360 30)" "${SILENCE[@]}" -t 60 -c:v libx264 -preset veryfast \
-        -pix_fmt yuv420p -c:a aac -f matroska pipe:1 > "drive/Odd/part.mkv"
+        -pix_fmt yuv420p -c:a aac -f matroska pipe:1 |
+        perl -0777 -pe 's/\x44\x89\x88.{8}/\xec\x89\0\0\0\0\0\0\0\0\0/s' > "drive/Odd/part.mkv"
     mv "drive/Odd/part.mkv" "drive/Odd/no length.mkv"
 fi

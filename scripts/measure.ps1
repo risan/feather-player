@@ -48,8 +48,18 @@ public sealed class Player : IDisposable {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern int GetClassNameW(IntPtr window, StringBuilder name, int length);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr size);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr memory);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern uint RegisterWindowMessageW(string name);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags,
+        uint timeout, out IntPtr result);
 
     ProcessInfo info;
+    IntPtr window;
     FileStream output;
     public double StartMilliseconds;
 
@@ -88,9 +98,32 @@ public sealed class Player : IDisposable {
             var name = new StringBuilder(64);
             GetClassNameW(window, name, name.Capacity);
             found = name.ToString() == "Wren";
+            if (found) { this.window = window; }
             return !found;
         }, IntPtr.Zero);
         return found;
+    }
+
+    // What Wren says about itself: 5 is the current file, 6 the number of files, 9 the kind.
+    public long Query(int what) {
+        IntPtr result;
+        if (SendMessageTimeoutW(window, RegisterWindowMessageW("Wren.Query"), (IntPtr)what, IntPtr.Zero,
+                0, 5000, out result) == IntPtr.Zero) {
+            throw new Win32Exception();
+        }
+        return result.ToInt64();
+    }
+
+    // Drops one file on the window, as Explorer does, without the mouse.
+    public void Drop(string file) {
+        var bytes = Encoding.Unicode.GetBytes(file + "\0\0");
+        IntPtr memory = GlobalAlloc(0x42, (UIntPtr)(20 + bytes.Length));
+        IntPtr data = GlobalLock(memory);
+        Marshal.WriteInt32(data, 0, 20);
+        Marshal.WriteInt32(data, 16, 1);
+        Marshal.Copy(bytes, 0, IntPtr.Add(data, 20), bytes.Length);
+        GlobalUnlock(memory);
+        if (!PostMessageW(window, 0x0233, memory, IntPtr.Zero)) { throw new Win32Exception(); }
     }
 
     public double PrivateMegabytes() {
@@ -126,6 +159,50 @@ function Measure-Start([string] $arguments) {
 # The highest of the samples taken after 4, 8 and 12 seconds.
 function Get-Highest($samples) {
     '{0,6:N1} MB' -f ($samples | Measure-Object -Maximum).Maximum
+}
+
+# A silent song in a folder of 10,000 names.
+function Measure-Folder {
+    $folder = Join-Path $root 'target\measure-folder'
+    Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    $song = Join-Path $folder '00000 silent.flac'
+    Copy-Item "$media\drive\Songs\02 Quiet Harbour.flac" $song
+    foreach ($number in 1..9999) {
+        [IO.File]::Create(('{0}\{1:D5} a made-up name of a usual length.mp3' -f $folder, $number)).Dispose()
+    }
+    $player = [Player]::new($wren, "`"$song`"", $null)
+    try {
+        $samples = foreach ($sample in 1..3) {
+            Start-Sleep -Seconds 4
+            $player.PrivateMegabytes()
+        }
+        if ($player.Query(6) -ne 10000) { throw "the folder has $($player.Query(6)) files, not 10000" }
+    }
+    finally {
+        $player.Dispose()
+        Remove-Item $folder -Recurse -Force
+    }
+    Get-Highest $samples
+}
+
+# A silent video, and then a silent song in the same window.
+function Measure-VideoThenMusic {
+    $player = [Player]::new($wren, "`"$media\drive\Trips\Hill walk 1.mkv`"", $null)
+    try {
+        Start-Sleep -Seconds 4
+        if ($player.Query(9) -ne 2) { throw 'the video never played' }
+        $player.Drop("$media\drive\Songs\02 Quiet Harbour.flac")
+        $samples = foreach ($sample in 1..3) {
+            Start-Sleep -Seconds 4
+            if ($player.Query(9) -ne 3) { throw 'the song does not play' }
+            $player.PrivateMegabytes()
+        }
+    }
+    finally {
+        $player.Dispose()
+    }
+    Get-Highest $samples
 }
 
 function Measure-Empty {
@@ -182,6 +259,8 @@ function Measure-Playing([string] $file, [string] $video, [string] $decoder) {
 '  music, MP3        ' + (Measure-Playing 'music.mp3' 'false' 'processor')
 '  music, FLAC       ' + (Measure-Playing 'music.flac' 'false' 'processor')
 '  music, big cover  ' + (Measure-Playing 'music_big_cover.mp3' 'false' 'processor')
+'  music, 10,000 names  ' + (Measure-Folder)
+'  music after a video  ' + (Measure-VideoThenMusic)
 '  1080p H.264       ' + (Measure-Playing 'sync_1080p.mkv' 'true' 'graphics-card')
 '  4K HEVC 10-bit    ' + (Measure-Playing 'sync_4k10.mkv' 'true' 'graphics-card')
 '  1080p, processor  ' + (Measure-Playing 'h264_10bit.mkv' 'true' 'processor')
