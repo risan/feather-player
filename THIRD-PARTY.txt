@@ -6,6 +6,8 @@ FFmpeg 9.1
 https://ffmpeg.org
 LGPL 2.1 or later. The source code, how it is built, and how to link your own version of it:
 https://github.com/risan/feather-player/tree/main/third_party
+Every release also carries the source code of the FFmpeg that it contains.
+This software is based in part on the work of the Independent JPEG Group.
 
 LICENSE.md:
 

@@ -105,12 +105,15 @@
     state.active = performance.now();
   };
 
+  // A finger leaves its hover behind.
+  const onControls = matchMedia("(hover: hover)").matches ? ".bar :focus-visible, .row > :hover, .seek:hover" : ".bar :focus-visible";
+
   // Everything but the picture.
   const show = () => {
     const { length, name } = file();
     const share = (state.time / length) * 100;
     const word = file().film && state.track ? WORDS[TRACKS[state.track]].find(([from, to]) => state.time >= from && state.time < to) : null;
-    const quiet = file().film && state.playing && !menuOpen() && !state.held && performance.now() - state.active > 2000 && !root.querySelector(".bar :focus-visible");
+    const quiet = file().film && state.playing && !menuOpen() && !state.held && performance.now() - state.active > 2000 && !root.querySelector(onControls);
 
     $(".caption b").textContent = name;
     $(".words").textContent = word ? word[2] : "";
@@ -146,6 +149,8 @@
       $(".mute").dataset.face = horn;
       $(".mute").innerHTML = ICONS[horn];
     }
+
+    start();
   };
 
   const draw = () => {
@@ -181,6 +186,8 @@
 
     fillList();
     wake();
+    draw();
+    show();
   };
   const go = (time) => {
     state.time = clamp(time, file().length);
@@ -398,13 +405,11 @@
     state.active = 0;
   });
 
-  // It plays only while somebody can see it.
+  // It plays only while somebody can see it, and does nothing while it is paused.
+  let frame = 0;
   let last = 0;
   const tick = (now) => {
-    if (!state.seen || document.hidden) {
-      last = 0;
-      return;
-    }
+    frame = 0;
 
     if (state.playing && !state.held && last) {
       state.time += Math.min(0.1, (now - last) / 1000) * state.speed;
@@ -412,9 +417,7 @@
       if (state.time >= file().length) {
         state.time = file().length;
 
-        if (file().film) {
-          state.playing = false;
-        } else if (state.file < FILES.length - 1) {
+        if (!file().film && state.file < FILES.length - 1) {
           open(state.file + 1);
         } else {
           state.playing = false;
@@ -424,15 +427,16 @@
       draw();
     }
 
+    last = state.playing ? now : 0;
     show();
-    last = now;
-    requestAnimationFrame(tick);
   };
-  const start = () => {
-    if (!last && state.seen && !document.hidden) {
-      requestAnimationFrame(tick);
+  function start() {
+    if (!state.playing || !state.seen || document.hidden) {
+      last = 0;
+    } else if (!frame) {
+      frame = requestAnimationFrame(tick);
     }
-  };
+  }
   new IntersectionObserver(([entry]) => {
     state.seen = entry.isIntersecting;
     start();

@@ -24,6 +24,16 @@ CI runs the format, the lints and the tests that need no films.
   of the arguments of `--resume` cuts them off from updates.
 - Never install a program before its signature and its version are checked.
 
+## Release
+1. Raise the version in `Cargo.toml` and `Cargo.lock`, `CHANGELOG.md` and `site/public/index.html`, and
+   merge that with green checks.
+2. On a quiet PC, on that commit: build, then every test and script above.
+3. `scripts\sign.ps1 -Key <secret key>` signs the program and collects the files of the release.
+4. Make a draft release with the tag `v1.2.3` on that commit and attach all of these files. The FFmpeg
+   source and the notices belong to it: its license asks for them. Publish it only when it is complete,
+   because installed copies look at the latest release.
+5. Deploy the homepage. Then let an older copy update itself.
+
 ## Homepage
 `site/public` is served at https://feather.risanb.com by a Cloudflare Worker without a build step. In
 `site`, `npm ci`, then `npm run check` for a dry run and `npm run deploy` to publish. `player.js` draws

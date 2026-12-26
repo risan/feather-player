@@ -145,7 +145,7 @@ h1 span:nth-child(9) { font-weight: 140; }
 #player .song i { width: min(11rem, 26%); aspect-ratio: 1; border-radius: 0.5rem; flex: none; }
 #player .song strong { display: block; font-size: clamp(1.125rem, 2.6vw, 1.75rem); font-weight: 600; }
 #player .song small { display: block; margin-top: 0.375rem; font-size: 0.875rem; color: #a19b92; }
-#player [hidden] { display: none; }
+#player [hidden] { display: none !important; }
 .under { margin-top: 1.25rem; text-align: center; font-size: 0.9375rem; color: var(--soft); }
 
 .split { display: grid; grid-template-columns: 19rem 1fr; gap: 1.5rem 4rem; margin-top: 4.5rem; padding-top: 2rem; border-top: 1px solid var(--line); scroll-margin-top: 1rem; }
@@ -193,7 +193,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
   .hero { padding-bottom: 2.5rem; }
   .stage { width: 100%; }
   #player { border-radius: 0; aspect-ratio: 4 / 3; }
-  #player .loud, #player .speed, #player .caption i { display: none; }
+  #player .loud, #player .row .speed, #player .caption i { display: none; }
   #player .menu { right: 3rem; }
   .under { padding-inline: 1.25rem; }
   .plays > div { grid-template-columns: 1fr; }

@@ -49,14 +49,30 @@ if ($LASTEXITCODE -ne 0) {
 Get-Checked 'https://github.com/microsoft/vcpkg-tool/releases/download/2026-09-26/vcpkg.exe' "$vcpkg\vcpkg.exe" `
     '2a4ae1467b9e797964c60c919d057b9e5dc1ec03f4b9632c1150026db25201f2'
 
-# These belong to this process only. vcpkg would keep its settings in the user's profile.
-$env:LOCALAPPDATA = "$build\settings"
-$env:VCPKG_DISABLE_METRICS = '1'
-$env:VCPKG_ROOT = $vcpkg
-Remove-Item Env:VCPKG_DOWNLOADS, Env:VCPKG_DEFAULT_TRIPLET -ErrorAction SilentlyContinue
+# vcpkg would keep its settings in the user's profile, and use the vcpkg of that user.
+$own = @{
+    LOCALAPPDATA = "$build\settings"; VCPKG_ROOT = $vcpkg; VCPKG_DISABLE_METRICS = '1'
+    VCPKG_DOWNLOADS = $null; VCPKG_DEFAULT_TRIPLET = $null
+}
+$before = @{}
 
-& "$vcpkg\vcpkg.exe" install ffmpeg --triplet $triplet --host-triplet $triplet --binarysource=clear `
-    "--overlay-ports=$thirdParty\ports" "--overlay-triplets=$thirdParty\triplets"
+foreach ($name in $own.Keys) {
+    $before[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+
+try {
+    foreach ($name in $own.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $own[$name])
+    }
+
+    & "$vcpkg\vcpkg.exe" install ffmpeg --triplet $triplet --host-triplet $triplet --binarysource=clear `
+        "--overlay-ports=$thirdParty\ports" "--overlay-triplets=$thirdParty\triplets"
+}
+finally {
+    foreach ($name in $own.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $before[$name])
+    }
+}
 
 if ($LASTEXITCODE -ne 0) {
     throw "The build failed. Its logs are in $vcpkg\buildtrees"
