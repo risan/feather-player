@@ -11,6 +11,8 @@ use crate::layout::{self, Layout, Part, Situation};
 pub const SEEK_STEP: f64 = 5.0;
 pub const LONG_SEEK_STEP: f64 = 60.0;
 pub const VOLUME_STEP: f32 = 0.05;
+/// Seconds that one press moves the subtitles.
+const SUBTITLE_STEP: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -37,6 +39,13 @@ pub enum Command {
     Press,
     /// Moves in the menu or the list.
     Move(i32),
+    /// Opens or closes the menu of sound and subtitles.
+    Tracks,
+    NextSound,
+    /// The next subtitle track, none included.
+    NextSubtitle,
+    /// Shows the subtitles this many seconds later.
+    Shift(f64),
 }
 
 /// What has the focus, as far as the arrows care.
@@ -71,9 +80,14 @@ pub fn command(
     focused: bool,
     arrows: Arrows,
 ) -> Option<Command> {
+    let letter = |letter: u8| VIRTUAL_KEY(u16::from(letter));
+
     match key {
         VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => return Some(arrow(key, control, arrows)),
         VK_TAB => return Some(Command::Focus(shift)),
+        // Held, they move the subtitles on.
+        key if key == letter(b'G') && !control => return Some(Command::Shift(-SUBTITLE_STEP)),
+        key if key == letter(b'H') && !control => return Some(Command::Shift(SUBTITLE_STEP)),
         _ => {}
     }
 
@@ -81,8 +95,6 @@ pub fn command(
     if repeated {
         return None;
     }
-
-    let letter = |letter: u8| VIRTUAL_KEY(u16::from(letter));
 
     Some(match key {
         // Windows would make an application command of these, but not for every keyboard.
@@ -105,6 +117,9 @@ pub fn command(
         key if key == letter(b'N') => Command::Next,
         key if key == letter(b'P') => Command::Previous,
         key if key == letter(b'L') => Command::List,
+        key if key == letter(b'T') => Command::Tracks,
+        key if key == letter(b'A') => Command::NextSound,
+        key if key == letter(b'S') => Command::NextSubtitle,
         _ => return None,
     })
 }
@@ -120,7 +135,7 @@ pub fn character(character: char) -> Option<Command> {
     }
 }
 
-const ORDER: [Part; 12] = [
+const ORDER: [Part; 13] = [
     Part::Open,
     Part::Seek,
     Part::Play,
@@ -130,6 +145,7 @@ const ORDER: [Part; 12] = [
     Part::Volume,
     Part::Time,
     Part::Speed,
+    Part::Tracks,
     Part::Files,
     Part::FullScreen,
     Part::List,
@@ -142,10 +158,18 @@ pub fn next_focus(
     focus: Option<Part>,
     back: bool,
 ) -> Option<Part> {
-    let there: Vec<Part> = ORDER
+    let mut there: Vec<Part> = ORDER
         .into_iter()
         .filter(|part| layout.part(*part).is_some() && layout::usable(*part, situation))
         .collect();
+    // The recent files of the empty window follow its button.
+    there.extend(
+        layout
+            .parts
+            .iter()
+            .map(|(part, _)| *part)
+            .filter(|part| matches!(part, Part::Recent(_))),
+    );
     let count = there.len();
 
     if count == 0 {

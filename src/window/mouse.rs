@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, DRAG_TIMER, Drag, FirstClick, Grab, IDLE_TIMER, LABEL_TIMER, TOOLTIP_TIMER};
 use crate::input::{Command, VOLUME_STEP};
-use crate::layout::{self, Kind, Layout, Part, SPEEDS};
+use crate::layout::{self, Kind, Layout, MenuKind, Part, SPEEDS};
 use crate::sys;
 
 /// Milliseconds that the controls of a video stay after the mouse stops.
@@ -35,18 +35,56 @@ fn caption(code: WPARAM) -> Option<Part> {
     }
 }
 
-/// The speed of the menu under a point, while the menu is open.
-fn choice(layout: &Layout, x: f32, y: f32) -> (bool, Option<usize>) {
-    let Some(button) = layout.part(Part::Speed) else {
-        return (false, None);
-    };
-    let menu = layout::menu(button, layout.stage.bottom);
-    let index = (0..SPEEDS.len()).find(|index| layout::menu_item(menu, *index).contains(x, y));
-
-    (menu.contains(x, y), index)
-}
-
 impl App {
+    /// Whether a point is in the open menu, and the choice of it there.
+    fn choice(&self, layout: &Layout, kind: MenuKind, x: f32, y: f32) -> (bool, Option<usize>) {
+        let button = match kind {
+            MenuKind::Speed => Part::Speed,
+            MenuKind::Tracks => Part::Tracks,
+        };
+        let Some(button) = layout.part(button) else {
+            return (false, None);
+        };
+
+        match kind {
+            MenuKind::Speed => {
+                let menu = layout::menu(button, layout.stage.bottom);
+                let index =
+                    (0..SPEEDS.len()).find(|index| layout::menu_item(menu, *index).contains(x, y));
+
+                (menu.contains(x, y), index)
+            }
+            MenuKind::Tracks => {
+                let rows = self.rows();
+                let menu = layout::tracks_menu(button, layout.stage.bottom, &rows);
+                let scroll = self.ui.borrow().menu_scroll;
+                let index = layout::tracks_item_at(menu, &rows, x, y, scroll);
+
+                (menu.contains(x, y), index)
+            }
+        }
+    }
+
+    /// Scrolls the tracks menu when the wheel turns over it. Returns false elsewhere.
+    fn wheel_menu(&self, layout: &Layout, x: f32, y: f32, notches: f32) -> bool {
+        let open = matches!(self.ui.borrow().menu, Some((MenuKind::Tracks, _)));
+        let Some(button) = layout.part(Part::Tracks).filter(|_| open) else {
+            return false;
+        };
+        let rows = self.rows();
+        let menu = layout::tracks_menu(button, layout.stage.bottom, &rows);
+
+        if !menu.contains(x, y) {
+            return false;
+        }
+
+        let mut ui = self.ui.borrow_mut();
+        let scroll = ui.menu_scroll - notches * WHEEL_ROWS * layout::LIST_ROW;
+        ui.menu_scroll = layout::clamp_menu_scroll(menu, &rows, scroll);
+
+        true
+    }
+
     fn point(&self, x: i32, y: i32) -> (f32, f32) {
         let scale = 96.0 / self.dpi();
 
@@ -153,22 +191,21 @@ impl App {
             Some(Grab::Button) | None => {}
         }
 
-        let (menu, row) = {
+        let open = self.ui.borrow().menu.map(|(kind, _)| kind);
+        let menu = open.map(|kind| self.choice(&layout, kind, x, y));
+        let row = {
             let ui = self.ui.borrow();
-            let menu = ui.menu.map(|_| choice(&layout, x, y));
-            let row = layout.list.and_then(|list| {
+            layout.list.and_then(|list| {
                 layout::row_at(list, y, ui.scroll, self.playlist.borrow().files.len())
-            });
-
-            (menu, row)
+            })
         };
         let part = match menu {
             Some((true, index)) => index.map(Part::Choice),
             _ => layout.at(x, y),
         };
 
-        if let Some(Part::Choice(index)) = part {
-            self.ui.borrow_mut().menu = Some(index);
+        if let (Some(Part::Choice(index)), Some(kind)) = (part, open) {
+            self.ui.borrow_mut().menu = Some((kind, index));
         }
 
         self.hover(part, row.filter(|_| part == Some(Part::List)));
@@ -221,7 +258,9 @@ impl App {
     pub(super) fn mouse_down(&self, lparam: LPARAM, double: bool) {
         let (x, y) = self.client_point(lparam);
         let layout = self.layout();
-        let in_menu = {
+        let open = self.ui.borrow().menu.map(|(kind, _)| kind);
+        let in_menu = open.map(|kind| self.choice(&layout, kind, x, y).0);
+        {
             let mut ui = self.ui.borrow_mut();
             ui.pointer = (x, y);
             // The ring of the keyboard goes when the mouse takes over.
@@ -231,9 +270,7 @@ impl App {
             if !double {
                 ui.clicked = None;
             }
-
-            ui.menu.map(|_| choice(&layout, x, y).0)
-        };
+        }
 
         match in_menu {
             Some(true) => {
@@ -346,7 +383,9 @@ impl App {
                 let menu_open = self.ui.borrow().menu.is_some();
 
                 if menu_open && pressed.is_none() {
-                    if let Some(index) = choice(&layout, x, y).1 {
+                    let open = self.ui.borrow().menu.map(|(kind, _)| kind);
+
+                    if let Some(index) = open.and_then(|kind| self.choice(&layout, kind, x, y).1) {
                         self.activate(Part::Choice(index));
                     }
                 } else if let Some(part) = pressed.filter(|part| layout.at(x, y) == Some(*part)) {
@@ -476,6 +515,11 @@ impl App {
         let (x, y) = self.point(point.x, point.y);
         let notches = f32::from((wparam.0 >> 16) as i16) / WHEEL_DELTA as f32;
         let layout = self.layout();
+
+        if self.wheel_menu(&layout, x, y, notches) {
+            self.refresh();
+            return;
+        }
 
         match layout.list.filter(|list| list.contains(x, y)) {
             Some(list) => {

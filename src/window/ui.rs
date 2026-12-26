@@ -1,7 +1,7 @@
 //! What the mouse and the keyboard hold in the window, and how it is kept in line with what is
 //! there.
 
-use crate::layout::{self, Kind, Layout, Part, Situation};
+use crate::layout::{self, Kind, Layout, MenuKind, Part, Situation};
 
 /// The shortest time between two jumps while the seek bar is dragged, in milliseconds.
 const DRAG: i64 = 100;
@@ -87,7 +87,11 @@ pub struct Ui {
     pub moved: bool,
     /// The right click menu is open.
     pub context: bool,
-    pub menu: Option<usize>,
+    /// The menu that is open, and its highlighted choice.
+    pub menu: Option<(MenuKind, usize)>,
+    /// How far the tracks menu is scrolled, and how many rows it had when last looked.
+    pub menu_scroll: f32,
+    pub menu_rows: usize,
     pub tooltip: Option<Part>,
     pub clicked: Option<FirstClick>,
     /// A label, and the control that says the same when it is there.
@@ -112,7 +116,7 @@ impl Ui {
             self.tooltip = None;
             self.menu = None;
             self.clicked = None;
-            self.label.take_if(|(_, part)| part.is_some());
+            self.label = None;
             self.list_focus = self.list_focus.map(|_| situation.current);
         }
 
@@ -132,9 +136,11 @@ impl Ui {
                     && (matches!(part, Part::Previous | Part::Next)
                         || layout::usable(*part, situation))
             });
-            if !there(&Part::Speed) || !layout::usable(Part::Speed, situation) {
-                self.menu = None;
-            }
+            let open = |kind| match kind {
+                MenuKind::Speed => there(&Part::Speed) && layout::usable(Part::Speed, situation),
+                MenuKind::Tracks => there(&Part::Tracks),
+            };
+            self.menu = self.menu.filter(|(kind, _)| open(*kind));
 
             let menu_open = self.menu.is_some();
             let here = |part: &Part| there(part) || matches!(part, Part::Choice(_)) && menu_open;
@@ -196,7 +202,7 @@ mod tests {
             kind,
             duration: Some(60.0),
             list,
-            full_screen: false,
+            ..Shape::default()
         })
     }
 
@@ -240,7 +246,7 @@ mod tests {
         assert_eq!(ui.list_focus, Some(1));
 
         // The speed menu, and a window too narrow for its button.
-        ui.menu = Some(1);
+        ui.menu = Some((MenuKind::Speed, 1));
         ui.hover = Some(Part::Choice(1));
         ui.settle(
             &window(Kind::Video, 360.0, 200.0, false),

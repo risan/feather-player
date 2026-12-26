@@ -79,6 +79,12 @@ typedef struct {
     // 0 SDR, 1 PQ, 2 HLG.
     int32_t transfer;
     int32_t top_left_chroma;
+    // Degrees to turn the picture clockwise to show it upright: 0, 90, 180 or 270.
+    int32_t rotation;
+    // 0 a whole picture, 1 two fields with the top one first, 2 with the bottom one first.
+    int32_t interlaced;
+    // It needs no other picture to be decoded.
+    int32_t key;
     double time;
     // Seconds that this picture lasts.
     double duration;
@@ -92,10 +98,64 @@ typedef struct {
     double time;
 } WrenSound;
 
+enum {
+    WREN_SOUND = 1,
+    WREN_SUBTITLE = 2,
+};
+
+// A sound or subtitle track.
+typedef struct {
+    // WREN_SOUND or WREN_SUBTITLE.
+    int32_t kind;
+    // A subtitle that is text, not pictures.
+    int32_t text;
+    int32_t forced;
+    int32_t is_default;
+    int32_t channels;
+    int32_t sample_rate;
+    int32_t bits;
+    // A static string.
+    const char *codec;
+    char language[16];
+    char title[256];
+} WrenStream;
+
+// A subtitle as the file holds it. `data` is valid until the next call.
+typedef struct {
+    int32_t stream;
+    const uint8_t *data;
+    int32_t size;
+    double time;
+    // 0 when the file does not say.
+    double duration;
+} WrenSubtitle;
+
+// How much the picture decoder leaves out to keep up.
+enum {
+    WREN_SKIP_NOTHING = 0,
+    // The pictures that no other one needs.
+    WREN_SKIP_SOME = 1,
+    // All but the key pictures.
+    WREN_SKIP_MOST = 2,
+};
+
 // Opens the one file at `path`. Nothing in that file can make another one be opened.
 WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, WrenInfo *info, char *error,
                      int32_t error_size);
 void wren_close(WrenMedia *media);
+
+// Describes stream `index`. Returns 0 past the last stream, and 1 otherwise, with `kind` 0 for a
+// stream that is neither sound nor subtitles.
+int32_t wren_stream(const WrenMedia *media, int32_t index, WrenStream *stream);
+// The stream that the sound comes from, or a negative number.
+int32_t wren_sound_stream(const WrenMedia *media);
+// Takes the sound from another stream. After wren_open_audio, seek before the next sound.
+// Returns 1, or 0 when that stream cannot be decoded: then nothing changes.
+int32_t wren_select_sound(WrenMedia *media, int32_t stream);
+// Keeps the text subtitles of all streams as the file is read, for wren_next_subtitle.
+void wren_read_subtitles(WrenMedia *media);
+// Returns 1 with the next subtitle that was read, or 0.
+int32_t wren_next_subtitle(WrenMedia *media, WrenSubtitle *subtitle);
 
 // Each of the two opens its decoder once. A second call fails.
 // Returns 1 when the graphics card decodes, 0 when the processor does, and a negative number on failure.
@@ -118,6 +178,12 @@ int32_t wren_cover(WrenMedia *media, int32_t size, uint8_t *pixels);
 // Stretches the sound that follows the next seek to play that much faster, at the same pitch. The
 // times of the sound stay times in the file.
 void wren_set_speed(WrenMedia *media, double speed);
+
+// How much the picture decoder leaves out from now on. A seek takes it back to nothing.
+void wren_set_skip(WrenMedia *media, int32_t skip);
+
+// Seconds, or negative when that is not known. A jump of the timestamps changes it.
+double wren_duration(const WrenMedia *media);
 
 // Goes to the last key picture at or before `seconds`.
 int32_t wren_seek(WrenMedia *media, double seconds);

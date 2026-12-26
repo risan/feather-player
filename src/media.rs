@@ -51,6 +51,9 @@ mod ffi {
         pub full_range: i32,
         pub transfer: i32,
         pub top_left_chroma: i32,
+        pub rotation: i32,
+        pub interlaced: i32,
+        pub key: i32,
         pub time: f64,
         pub duration: f64,
     }
@@ -62,6 +65,31 @@ mod ffi {
         pub time: f64,
     }
 
+    #[repr(C)]
+    pub struct WrenStream {
+        pub kind: i32,
+        pub text: i32,
+        pub forced: i32,
+        pub is_default: i32,
+        pub channels: i32,
+        pub sample_rate: i32,
+        pub bits: i32,
+        pub codec: *const c_char,
+        pub language: [u8; 16],
+        pub title: [u8; 256],
+    }
+
+    #[repr(C)]
+    pub struct WrenSubtitle {
+        pub stream: i32,
+        pub data: *const u8,
+        pub size: i32,
+        pub time: f64,
+        pub duration: f64,
+    }
+
+    pub const SOUND: i32 = 1;
+    pub const SUBTITLE: i32 = 2;
     pub const QUIT: i32 = 1;
     pub const SEEK: i32 = 2;
 
@@ -75,6 +103,13 @@ mod ffi {
             error_size: i32,
         ) -> *mut WrenMedia;
         pub fn wren_close(media: *mut WrenMedia);
+        pub fn wren_stream(media: *const WrenMedia, index: i32, stream: *mut WrenStream) -> i32;
+        pub fn wren_sound_stream(media: *const WrenMedia) -> i32;
+        pub fn wren_select_sound(media: *mut WrenMedia, stream: i32) -> i32;
+        pub fn wren_read_subtitles(media: *mut WrenMedia);
+        pub fn wren_next_subtitle(media: *mut WrenMedia, subtitle: *mut WrenSubtitle) -> i32;
+        pub fn wren_set_skip(media: *mut WrenMedia, skip: i32);
+        pub fn wren_duration(media: *const WrenMedia) -> f64;
         pub fn wren_open_video(media: *mut WrenMedia, d3d11_device: *mut c_void) -> i32;
         pub fn wren_open_audio(
             media: *mut WrenMedia,
@@ -143,6 +178,44 @@ fn one_line(text: &[u8]) -> String {
         .collect::<String>()
         .trim()
         .into()
+}
+
+/// A sound or subtitle track of a file.
+#[derive(Clone, Debug, Default)]
+pub struct Track {
+    pub stream: i32,
+    /// A sound track; otherwise subtitles.
+    pub sound: bool,
+    /// Subtitles that are text, not pictures.
+    pub text: bool,
+    /// Flagged as forced or as the default.
+    pub flagged: bool,
+    pub language: String,
+    pub title: String,
+    pub codec: String,
+    pub channels: i32,
+    /// Such as "FLAC · 44.1 kHz · 16-bit".
+    pub format: String,
+}
+
+/// A subtitle as the file holds it.
+pub struct Subtitle<'a> {
+    pub stream: i32,
+    pub data: &'a [u8],
+    pub time: f64,
+    /// 0 when the file does not say.
+    pub duration: f64,
+}
+
+/// How much the picture decoder leaves out to keep up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Skip {
+    #[default]
+    Nothing,
+    /// The pictures that no other one needs.
+    NonReference,
+    /// All but the key pictures.
+    NonKey,
 }
 
 /// The format that sound is converted to.
@@ -335,6 +408,110 @@ impl Media {
         }
     }
 
+    /// The sound and subtitle tracks, in the order of the file.
+    pub fn tracks(&self) -> Vec<Track> {
+        let mut tracks = Vec::new();
+
+        for index in 0.. {
+            // SAFETY: WrenStream holds numbers, text and a pointer, for which zero is valid.
+            let mut stream: ffi::WrenStream = unsafe { std::mem::zeroed() };
+            // SAFETY: `raw` is open and `stream` is writable.
+            if unsafe { ffi::wren_stream(self.raw.as_ptr(), index, &mut stream) } == 0 {
+                break;
+            }
+
+            if stream.kind != ffi::SOUND && stream.kind != ffi::SUBTITLE {
+                continue;
+            }
+
+            // SAFETY: wren_stream sets `codec` to a static NUL terminated string.
+            let codec = unsafe { std::ffi::CStr::from_ptr(stream.codec) }
+                .to_string_lossy()
+                .into_owned();
+            let text =
+                |bytes: &[u8]| one_line(bytes.split(|byte| *byte == 0).next().unwrap_or_default());
+
+            tracks.push(Track {
+                stream: index,
+                sound: stream.kind == ffi::SOUND,
+                text: stream.text != 0,
+                flagged: stream.forced != 0 || stream.is_default != 0,
+                language: text(&stream.language),
+                title: text(&stream.title),
+                channels: stream.channels,
+                format: format_text(&codec, stream.sample_rate, stream.bits),
+                codec,
+            });
+        }
+
+        tracks
+    }
+
+    /// The stream that the sound comes from.
+    pub fn sound_stream(&self) -> Option<i32> {
+        // SAFETY: `raw` is open.
+        let stream = unsafe { ffi::wren_sound_stream(self.raw.as_ptr()) };
+
+        (stream >= 0).then_some(stream)
+    }
+
+    /// Takes the sound from another stream. Once the sound is open, seek before the next of it.
+    /// Returns false when that stream cannot be decoded, and then nothing changes.
+    pub fn select_sound(&mut self, stream: i32) -> bool {
+        // SAFETY: `raw` is open.
+        unsafe { ffi::wren_select_sound(self.raw.as_ptr(), stream) == 1 }
+    }
+
+    /// Keeps the text subtitles of all tracks as the file is read, for `next_subtitle`.
+    pub fn read_subtitles(&mut self) {
+        // SAFETY: `raw` is open.
+        unsafe { ffi::wren_read_subtitles(self.raw.as_ptr()) };
+    }
+
+    pub fn next_subtitle(&mut self) -> Option<Subtitle<'_>> {
+        let mut subtitle = ffi::WrenSubtitle {
+            stream: 0,
+            data: std::ptr::null(),
+            size: 0,
+            time: 0.0,
+            duration: 0.0,
+        };
+        // SAFETY: `raw` is open and `subtitle` is writable.
+        if unsafe { ffi::wren_next_subtitle(self.raw.as_ptr(), &mut subtitle) } == 0 {
+            return None;
+        }
+
+        let data = match subtitle.data.is_null() {
+            true => &[],
+            // SAFETY: `data` holds `size` bytes until the next call on this media, which the borrow
+            // of `self` forbids while the slice lives.
+            false => unsafe {
+                std::slice::from_raw_parts(subtitle.data, subtitle.size.max(0) as usize)
+            },
+        };
+
+        Some(Subtitle {
+            stream: subtitle.stream,
+            data,
+            time: subtitle.time,
+            duration: subtitle.duration,
+        })
+    }
+
+    /// How much the picture decoder leaves out from now on. A seek takes it back to nothing.
+    pub fn set_skip(&mut self, skip: Skip) {
+        // SAFETY: `raw` is open.
+        unsafe { ffi::wren_set_skip(self.raw.as_ptr(), skip as i32) };
+    }
+
+    /// The length, which a jump of the timestamps changes.
+    pub fn duration(&self) -> Option<f64> {
+        // SAFETY: `raw` is open.
+        let duration = unsafe { ffi::wren_duration(self.raw.as_ptr()) };
+
+        (duration > 0.0).then_some(duration)
+    }
+
     /// The cover as `size` rows of `size` BGRA pixels. It can be asked once: the file's own copy is
     /// freed.
     pub fn cover(&mut self, size: u32) -> Option<Vec<u8>> {
@@ -472,6 +649,21 @@ impl Picture {
 
     pub fn top_left_chroma(&self) -> bool {
         self.raw.top_left_chroma != 0
+    }
+
+    /// Degrees to turn it clockwise to show it upright: 0, 90, 180 or 270.
+    pub fn rotation(&self) -> u32 {
+        self.raw.rotation as u32
+    }
+
+    /// Two fields, and whether the top one comes first.
+    pub fn top_field_first(&self) -> Option<bool> {
+        (self.raw.interlaced != 0).then_some(self.raw.interlaced == 1)
+    }
+
+    /// It needs no other picture to be decoded.
+    pub fn key(&self) -> bool {
+        self.raw.key != 0
     }
 
     pub fn pixels(&self) -> Pixels<'_> {

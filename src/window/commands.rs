@@ -14,9 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, LABEL_TIMER};
 use crate::input::{self, Arrows, Command};
-use crate::layout::{self, Kind, Part, SPEEDS};
+use crate::layout::{self, Action, Kind, Layout, MenuKind, Part, Row, SPEEDS};
+use crate::memory::Change;
 use crate::playlist::Previous;
-use crate::shell::{self, Chosen, MenuState};
+use crate::shell::{self, Chosen, MenuState, RecentChoice};
 
 /// Milliseconds that the label of a key stays.
 const LABEL: u32 = 1000;
@@ -33,7 +34,7 @@ impl App {
             let arrows = match ui.focus {
                 _ if ui.menu.is_some() => Arrows::Menu,
                 Some(Part::Volume) => Arrows::Volume,
-                Some(Part::List) => Arrows::List,
+                Some(Part::List | Part::Recent(_)) => Arrows::List,
                 _ => Arrows::Playback,
             };
 
@@ -82,6 +83,7 @@ impl App {
     pub(super) fn set_volume(&self, volume: f32, muted: bool) {
         self.volume.set(volume.clamp(0.0, 1.0));
         self.muted.set(muted);
+        self.remember(Change::Volume(self.volume.get(), muted));
 
         if let Some(session) = self.session.borrow().as_ref() {
             session.set_volume(self.volume.get(), muted);
@@ -127,10 +129,212 @@ impl App {
         }
     }
 
+    /// The rows of the tracks menu, as the file is now.
+    pub(super) fn rows(&self) -> Vec<Row> {
+        let session = self.session.borrow();
+        let Some(session) = session.as_ref() else {
+            return Vec::new();
+        };
+        let state = session.shared.state();
+        let item = |text: &str, action, on, enabled| Row::Item {
+            text: text.into(),
+            action,
+            on,
+            enabled,
+        };
+        let mut rows = Vec::new();
+
+        if state.sounds.list.len() > 1 {
+            rows.push(Row::Heading("Sound"));
+
+            for (index, sound) in state.sounds.list.iter().enumerate() {
+                let on = index == state.sounds.on;
+                rows.push(item(&sound.name, Action::Sound(index), on, true));
+            }
+        }
+
+        if state.info.is_some_and(|info| info.has_video) {
+            if !rows.is_empty() {
+                rows.push(Row::Separator);
+            }
+
+            let subtitles = &state.subtitles;
+            rows.push(Row::Heading("Subtitles"));
+            let off = Action::Subtitle(None);
+            rows.push(item("Off", off, subtitles.on.is_none(), true));
+
+            for (index, subtitle) in subtitles.list.iter().enumerate() {
+                let action = Action::Subtitle(Some(index));
+                let on = subtitles.on == Some(index);
+                rows.push(item(&subtitle.name, action, on, subtitle.supported));
+            }
+
+            rows.push(item(
+                "Open a file\u{2026}",
+                Action::OpenSubtitle,
+                false,
+                true,
+            ));
+        }
+
+        rows
+    }
+
+    /// Keeps the highlight and the scroll of the tracks menu on its rows, which can come while it
+    /// is open. Returns them.
+    pub(super) fn settle_menu(&self, layout: &Layout) -> Vec<Row> {
+        let open = matches!(self.ui.borrow().menu, Some((MenuKind::Tracks, _)));
+        let (true, Some(button)) = (open, layout.part(Part::Tracks)) else {
+            return Vec::new();
+        };
+        let rows = self.rows();
+        let menu = layout::tracks_menu(button, layout.stage.bottom, &rows);
+        let mut ui = self.ui.borrow_mut();
+
+        if ui.menu_rows != rows.len() {
+            ui.menu_rows = rows.len();
+            // What the mouse held may be another row now.
+            ui.hover = ui.hover.filter(|part| !matches!(part, Part::Choice(_)));
+            ui.pressed = ui.pressed.filter(|part| !matches!(part, Part::Choice(_)));
+        }
+
+        if let Some((_, at)) = &mut ui.menu {
+            *at = layout::next_choice(&rows, *at, 0);
+        }
+
+        ui.menu_scroll = layout::clamp_menu_scroll(menu, &rows, ui.menu_scroll);
+
+        rows
+    }
+
+    /// Opens the menu of sound and subtitles on the subtitles that are on, or closes it.
+    fn toggle_tracks(&self) {
+        let layout = self.layout();
+        let Some(button) = layout.part(Part::Tracks) else {
+            return;
+        };
+        let rows = self.rows();
+        let menu = layout::tracks_menu(button, layout.stage.bottom, &rows);
+        let on = |row: &Row| matches!(row, Row::Item { on: true, .. });
+        let at = rows.iter().rposition(on).unwrap_or(0);
+        let at = layout::next_choice(&rows, at, 0);
+        let mut ui = self.ui.borrow_mut();
+        ui.tooltip = None;
+
+        if matches!(ui.menu, Some((MenuKind::Tracks, _))) {
+            ui.menu = None;
+            return;
+        }
+
+        ui.menu = Some((MenuKind::Tracks, at));
+        ui.menu_rows = rows.len();
+        ui.menu_scroll = layout::reveal_row(menu, &rows, at, 0.0);
+    }
+
+    /// A choice of the tracks menu or of the right click menu.
+    fn choose(&self, action: Action) {
+        match action {
+            Action::Sound(index) => {
+                if let Some(session) = self.session.borrow().as_ref() {
+                    session.choose_sound(index);
+                }
+            }
+            Action::Subtitle(index) => {
+                if let Some(session) = self.session.borrow().as_ref() {
+                    session.choose_subtitle(index);
+                }
+            }
+            Action::OpenSubtitle => {
+                let file = self.sessions.get();
+                // Runs its own message loop, so nothing is borrowed here, and the file may change.
+                let chosen = shell::choose_subtitle(self.window);
+
+                if let Some(path) = chosen.filter(|_| self.sessions.get() == file)
+                    && let Some(session) = self.session.borrow().as_ref()
+                {
+                    session.open_subtitle(path);
+                }
+            }
+        }
+
+        self.keep_file();
+    }
+
+    /// A label that says what a key did to the tracks, which no control shows.
+    fn announce(&self, text: String) {
+        self.ui.borrow_mut().label = Some((text, None));
+        self.set_timer(LABEL_TIMER, LABEL);
+    }
+
+    fn next_sound(&self) {
+        let next = self.session.borrow().as_ref().and_then(|session| {
+            let state = session.shared.state();
+            let count = state.sounds.list.len();
+
+            (count > 1).then(|| {
+                let next = (state.sounds.on + 1) % count;
+
+                (next, state.sounds.list[next].name.clone())
+            })
+        });
+
+        if let Some((next, name)) = next {
+            self.choose(Action::Sound(next));
+            self.announce(format!("Sound: {name}"));
+        }
+    }
+
+    fn next_subtitle(&self) {
+        let next = self.session.borrow().as_ref().and_then(|session| {
+            let state = session.shared.state();
+            state.info.filter(|info| info.has_video)?;
+            let next = state.subtitles.next();
+            let name = next.map(|next| state.subtitles.list[next].name.clone());
+
+            Some((next, name, state.subtitles.list.is_empty()))
+        });
+        let Some((next, name, none)) = next else {
+            return;
+        };
+
+        if none {
+            self.announce("No subtitles".into());
+            return;
+        }
+
+        self.choose(Action::Subtitle(next));
+        self.announce(match name {
+            Some(name) => format!("Subtitles: {name}"),
+            None => "Subtitles off".into(),
+        });
+    }
+
+    fn shift_subtitles(&self, seconds: f64) {
+        let offset = self.session.borrow().as_ref().and_then(|session| {
+            let video = session
+                .shared
+                .state()
+                .info
+                .is_some_and(|info| info.has_video);
+
+            video.then(|| session.shift_subtitles(seconds))
+        });
+
+        if let Some(offset) = offset {
+            self.announce(format!("Subtitles {offset:+.1} s"));
+        }
+    }
+
     pub(super) fn command(&self, command: Command) {
         let changes_the_test = matches!(
             command,
-            Command::Speed(_) | Command::Faster(_) | Command::Open
+            Command::Speed(_)
+                | Command::Faster(_)
+                | Command::Open
+                | Command::Tracks
+                | Command::NextSound
+                | Command::NextSubtitle
+                | Command::Shift(_)
         );
         // A file that cannot be played has nothing to start or to run faster.
         let needs_playback = matches!(
@@ -234,7 +438,7 @@ impl App {
                 };
 
                 match (menu, focus) {
-                    (Some(index), _) => self.activate(Part::Choice(index)),
+                    (Some((_, index)), _) => self.activate(Part::Choice(index)),
                     (None, Some(Part::List)) => {
                         let row = self.ui.borrow().list_focus;
 
@@ -248,6 +452,10 @@ impl App {
                 }
             }
             Command::Move(step) => self.move_in(step),
+            Command::Tracks => self.toggle_tracks(),
+            Command::NextSound => self.next_sound(),
+            Command::NextSubtitle => self.next_subtitle(),
+            Command::Shift(seconds) => self.shift_subtitles(seconds),
         }
 
         self.refresh();
@@ -289,15 +497,39 @@ impl App {
         }
     }
 
-    /// Moves the highlight of the menu or of the list.
+    /// Moves the highlight of the menu or of the list, or the focus along the recent files.
     fn move_in(&self, step: i32) {
         let count = self.playlist.borrow().files.len();
+        let layout = self.layout();
+        let rows = self.settle_menu(&layout);
         let row = {
             let mut ui = self.ui.borrow_mut();
 
-            if let Some(index) = ui.menu {
-                let index = (index as i32 + step).clamp(0, SPEEDS.len() as i32 - 1);
-                ui.menu = Some(index as usize);
+            match ui.menu {
+                Some((MenuKind::Speed, index)) => {
+                    let index = (index as i32 + step).clamp(0, SPEEDS.len() as i32 - 1);
+                    ui.menu = Some((MenuKind::Speed, index as usize));
+                    return;
+                }
+                Some((MenuKind::Tracks, index)) => {
+                    let index = layout::next_choice(&rows, index, step);
+                    ui.menu = Some((MenuKind::Tracks, index));
+
+                    if let Some(button) = layout.part(Part::Tracks) {
+                        let menu = layout::tracks_menu(button, layout.stage.bottom, &rows);
+                        ui.menu_scroll = layout::reveal_row(menu, &rows, index, ui.menu_scroll);
+                    }
+
+                    return;
+                }
+                None => {}
+            }
+
+            if let Some(Part::Recent(index)) = ui.focus {
+                let next = Part::Recent((index as i32 + step).max(0) as usize);
+                ui.focus = Some(next)
+                    .filter(|next| layout.part(*next).is_some())
+                    .or(ui.focus);
                 return;
             }
 
@@ -334,14 +566,42 @@ impl App {
                 let speed = self.speed.get();
                 let mut ui = self.ui.borrow_mut();
                 ui.menu = match ui.menu {
-                    Some(_) => None,
-                    None => Some(speed_index(speed)),
+                    Some((MenuKind::Speed, _)) => None,
+                    _ => Some((MenuKind::Speed, speed_index(speed))),
                 };
                 ui.tooltip = None;
             }
+            Part::Tracks => self.command(Command::Tracks),
             Part::Choice(index) => {
-                self.ui.borrow_mut().menu = None;
-                self.command(Command::Speed(SPEEDS[index]));
+                let Some((kind, _)) = self.ui.borrow_mut().menu.take() else {
+                    return;
+                };
+
+                match kind {
+                    MenuKind::Speed => self.command(Command::Speed(SPEEDS[index])),
+                    MenuKind::Tracks => {
+                        if let Some(Row::Item {
+                            action,
+                            enabled: true,
+                            ..
+                        }) = self.rows().get(index)
+                        {
+                            self.choose(*action);
+                        }
+                    }
+                }
+            }
+            Part::Recent(index) => {
+                let path = self
+                    .memory
+                    .borrow()
+                    .files
+                    .get(index)
+                    .map(|entry| entry.path.clone());
+
+                if let Some(path) = path {
+                    self.play_list(vec![path]);
+                }
             }
             // SAFETY: the window is live, for this and the next two.
             Part::Minimize => unsafe {
@@ -434,6 +694,28 @@ impl App {
         }
     }
 
+    /// Removes a recent file, or all of them, as the user chooses in a small menu.
+    fn recent_menu(&self, index: usize, point: POINT) {
+        let path = self
+            .memory
+            .borrow()
+            .files
+            .get(index)
+            .map(|entry| entry.path.clone());
+        let Some(path) = path else {
+            return;
+        };
+
+        // Runs its own message loop until it is closed, so nothing is borrowed here.
+        match shell::recent_menu(self.window, point.x, point.y) {
+            Some(RecentChoice::Remove) => self.remember(Change::Remove(path)),
+            Some(RecentChoice::Clear) => self.remember(Change::Clear),
+            None => {}
+        }
+
+        self.refresh();
+    }
+
     /// The menu of a right click, or of the menu key. None leaves the message to Windows, which
     /// shows the window's own menu for the title bar.
     pub(super) fn context_menu(&self, lparam: LPARAM) -> Option<LRESULT> {
@@ -442,25 +724,46 @@ impl App {
             y: i32::from((lparam.0 >> 16) as i16),
         };
 
+        let layout = self.layout();
+        let scale = 96.0 / self.dpi();
+        let focus = self.ui.borrow().focus;
+        let under;
+
         // SAFETY: the points are writable and the window is live.
         unsafe {
-            // The menu key gives no place.
+            // The menu key gives no place: the focused recent file, or the middle of the window.
             if point.x == -1 && point.y == -1 {
                 let (width, height) = self.size();
                 point = POINT {
                     x: width as i32 / 2,
                     y: height as i32 / 2,
                 };
+                under = focus.filter(|part| matches!(part, Part::Recent(_)));
+
+                if let Some(row) = under.and_then(|part| layout.part(part)) {
+                    point = POINT {
+                        x: ((row.left + 10.0) / scale) as i32,
+                        y: (row.bottom / scale) as i32,
+                    };
+                }
+
                 let _ = ClientToScreen(self.window, &mut point);
             } else {
                 let mut client = point;
                 let _ = ScreenToClient(self.window, &mut client);
-                let y = client.y as f32 * 96.0 / self.dpi();
+                let (x, y) = (client.x as f32 * scale, client.y as f32 * scale);
 
-                if self.layout().title.bottom > y {
+                if layout.title.bottom > y {
                     return None;
                 }
+
+                under = layout.at(x, y);
             }
+        }
+
+        if let Some(Part::Recent(index)) = under {
+            self.recent_menu(index, point);
+            return Some(LRESULT(0));
         }
 
         let (kind, _) = self.playing();
@@ -476,6 +779,7 @@ impl App {
                 list: self.ui.borrow().list,
                 full_screen: self.windowed.get().is_some(),
                 speed: self.speed.get(),
+                tracks: self.rows(),
             }
         };
         {
@@ -491,6 +795,7 @@ impl App {
 
         match chosen {
             Some(Chosen::Command(command)) => self.command(command),
+            Some(Chosen::Track(action)) => self.choose(action),
             Some(Chosen::ShowInExplorer) => {
                 if let Some(path) = self.playlist.borrow().current() {
                     shell::show_in_explorer(path);

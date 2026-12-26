@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use crate::audio;
-use crate::media::{Info, Media, Next, Picture, Sought, SoundFormat, Stop, Tags};
+use crate::media::{Info, Media, Next, Picture, Skip, Sought, SoundFormat, Stop, Tags, Track};
+use crate::memory::{self, Choice};
+use crate::subtitle::{self, Text};
 use crate::sys::{self, Com, Event, SECOND};
+use crate::tracks::{self, Described, Sound, Sounds, Source, Subtitles};
 
 /// Decoded pictures that wait for their time.
 const PICTURES: usize = 3;
@@ -25,11 +28,20 @@ const SOUND_TOLERANCE: f64 = 0.02;
 const TIME_TOLERANCE: f64 = 0.001;
 /// How long closing a file waits for its threads. One that is stuck in a read is left behind.
 const JOIN_LIMIT: Duration = Duration::from_millis(400);
+/// A decoder this far behind the sound leaves out what no other picture needs.
+const LATE: f64 = 0.1;
+/// And this far behind, all but the key pictures.
+const VERY_LATE: f64 = 0.5;
+/// How long a subtitle stays when its file does not say.
+const SUBTITLE_SECONDS: f64 = 5.0;
+/// The subtitle files beside a video that are offered.
+const BESIDE: usize = 16;
 
 const DAMAGED: &str = "Parts of this file are damaged";
 const SOUND_FAILED: &str = "The sound cannot be played";
 const PICTURE_FAILED: &str = "The picture cannot be played";
 const CANNOT_JUMP: &str = "This file cannot jump to another position";
+const OTHER_SOUND_FAILED: &str = "This sound track cannot be played";
 
 /// The position in the file at a moment, and whether it moves.
 #[derive(Clone, Copy, Debug)]
@@ -292,10 +304,20 @@ pub struct State {
     pub shown: Option<Vec<Shown>>,
     pub dropped: u32,
     pub underruns: u32,
+    pub sounds: Sounds,
+    pub subtitles: Subtitles,
+    /// Counts what became known about the tracks, for the window to draw its menu again.
+    pub changes: u64,
+    /// Something to tell the user once.
+    pub notice: Option<&'static str>,
+    /// Where the file went on from, to tell the user once.
+    pub resumed: Option<f64>,
+    /// The file that was to be opened is not there.
+    pub missing: bool,
 }
 
 impl State {
-    fn new(settings: Settings, stop: Stop) -> State {
+    fn new(settings: &Settings, stop: Stop) -> State {
         State {
             quit: false,
             serial: 0,
@@ -341,7 +363,22 @@ impl State {
             shown: settings.record.then(Vec::new),
             dropped: 0,
             underruns: 0,
+            sounds: Sounds::default(),
+            subtitles: Subtitles::default(),
+            changes: 0,
+            notice: None,
+            resumed: None,
+            missing: false,
         }
+    }
+
+    /// The subtitles of this moment, the one that started first at the top.
+    pub fn said(&self) -> Vec<Arc<Text>> {
+        let on = self.subtitles.on.and_then(|on| self.subtitles.list.get(on));
+
+        on.map_or_else(Vec::new, |subtitle| {
+            subtitle.cues.at(self.position() - self.subtitles.offset)
+        })
     }
 
     /// A state that records what is shown, without a file or threads.
@@ -353,9 +390,13 @@ impl State {
             speed: 1.0,
             cover_size: 0,
             record: true,
+            resume: None,
+            sound: None,
+            subtitle: None,
+            slow: Duration::ZERO,
         };
 
-        State::new(settings, Stop::default())
+        State::new(&settings, Stop::default())
     }
 
     /// Position to show to the user.
@@ -541,6 +582,12 @@ pub struct Settings {
     pub cover_size: u32,
     /// Keep a record of the shown pictures, for the self test.
     pub record: bool,
+    /// What is remembered of this file: where to go on, and the tracks that were chosen.
+    pub resume: Option<f64>,
+    pub sound: Option<i32>,
+    pub subtitle: Option<Choice>,
+    /// Makes the picture decoder this much slower, for the self test.
+    pub slow: Duration,
 }
 
 /// Playback of one file. Dropping it stops its threads.
@@ -559,9 +606,8 @@ impl Session {
         settings: Settings,
     ) -> windows::core::Result<Session> {
         let stop = Stop::default();
-        let cover_size = settings.cover_size;
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::new(settings, stop.clone())),
+            state: Mutex::new(State::new(&settings, stop.clone())),
             decode_wake: Event::new()?,
             audio_wake: Event::new()?,
             render_wake,
@@ -573,7 +619,7 @@ impl Session {
         let decoder_stop = stop.clone();
         let decode = std::thread::spawn(move || {
             let device = device;
-            decode_file(&decoder, &file, &device.0, &decoder_stop, cover_size);
+            decode_file(&decoder, &file, &device.0, &decoder_stop, &settings);
         });
         let player = shared.clone();
         let play = std::thread::spawn(move || audio::run(&player));
@@ -621,6 +667,82 @@ impl Session {
         state.go_to(end);
         drop(state);
         self.shared.wake_all();
+    }
+
+    /// Goes on with another sound track, at the same place.
+    pub fn choose_sound(&self, index: usize) {
+        let mut state = self.shared.state();
+
+        if state.sounds.choose(index) && !state.ended {
+            let position = state.position();
+            state.go_to(position);
+        }
+
+        drop(state);
+        self.shared.wake_all();
+    }
+
+    /// Shows a subtitle track, or none.
+    pub fn choose_subtitle(&self, index: Option<usize>) {
+        let mut state = self.shared.state();
+        state.subtitles.choose(index);
+        let to_read = state.subtitles.to_read();
+        drop(state);
+
+        if let Some(path) = to_read {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || read_subtitle(&shared, &path));
+        }
+
+        self.shared.wake_all();
+    }
+
+    /// Reads a subtitle file that the user chose or dropped, and shows it, unless the user chose
+    /// something else by the time it is read.
+    pub fn open_subtitle(&self, path: PathBuf) {
+        let shared = self.shared.clone();
+        let video = self.path.clone();
+        let asked = {
+            let mut state = shared.state();
+            state.subtitles.asked += 1;
+
+            state.subtitles.asked
+        };
+
+        std::thread::spawn(move || {
+            let read = subtitle::read(&path);
+            let mut state = shared.state();
+
+            match read {
+                Ok(cues) => {
+                    let index = add_file(&mut state.subtitles, &video, &path);
+                    let subtitle = &mut state.subtitles.list[index];
+                    subtitle.cues = cues;
+                    subtitle.supported = true;
+
+                    if state.subtitles.asked == asked {
+                        state.subtitles.choose(Some(index));
+                    }
+                }
+                Err(why) => state.notice = Some(why),
+            }
+
+            state.changes += 1;
+            drop(state);
+            shared.wake_all();
+        });
+    }
+
+    /// Shows the subtitles this many seconds later, and returns how much later that makes them.
+    pub fn shift_subtitles(&self, seconds: f64) -> f64 {
+        let mut state = self.shared.state();
+        // In tenths, so that many steps add up to none again.
+        let offset = ((state.subtitles.offset + seconds) * 10.0).round() / 10.0;
+        state.subtitles.offset = offset;
+        drop(state);
+        self.shared.wake_all();
+
+        offset
     }
 
     pub fn set_volume(&self, volume: f32, muted: bool) {
@@ -672,9 +794,12 @@ fn wanted(state: &State, info: Info) -> Wanted {
         && !state.video_done
         && !state.video_blocked
         && state.pictures.len() < PICTURES;
+    // A decoder that cannot keep up always has room for a picture, and must not starve the sound.
+    let starving = state.clock.running && state.sound.seconds() < PREROLL_SECONDS;
 
     if sound
         && (!picture
+            || starving
             || state.sound.seconds() / SOUND_SECONDS
                 <= state.pictures.len() as f64 / PICTURES as f64)
     {
@@ -686,6 +811,15 @@ fn wanted(state: &State, info: Info) -> Wanted {
     }
 }
 
+fn describe(track: &Track) -> Described {
+    Described {
+        language: track.language.clone(),
+        title: track.title.clone(),
+        codec: track.codec.clone(),
+        channels: track.channels,
+    }
+}
+
 fn fail(shared: &Shared, message: String) {
     let mut state = shared.state();
     state.message = Some(message);
@@ -694,27 +828,182 @@ fn fail(shared: &Shared, message: String) {
     shared.wake_all();
 }
 
+/// How much the picture decoder leaves out, when its last picture came `lag` seconds after its
+/// time. Only a key picture can start again after all the others were left out.
+fn skipping(now: Skip, lag: f64, key: bool) -> Skip {
+    if lag > VERY_LATE || now == Skip::NonKey && !(key && lag < LATE) {
+        Skip::NonKey
+    } else if lag > LATE {
+        Skip::NonReference
+    } else if lag < 0.0 || now == Skip::NonKey {
+        Skip::Nothing
+    } else {
+        now
+    }
+}
+
+/// A subtitle file as a track: named by its language, or else by its own name.
+fn describe_file(video: &Path, file: &Path) -> Described {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let own = name(file);
+    let language = tracks::beside(&name(video), &own).unwrap_or_else(|| {
+        // Such as "Something else.fr.srt".
+        let stem = own.rsplit_once('.').map_or("", |(stem, _)| stem);
+        let code = stem.rsplit_once('.').map_or("", |(_, code)| code);
+
+        tracks::language(code).map_or(String::new(), |_| code.into())
+    });
+
+    Described {
+        title: if language.is_empty() {
+            own.clone()
+        } else {
+            String::new()
+        },
+        language,
+        codec: file
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_lowercase())
+            .unwrap_or_default(),
+        channels: 0,
+    }
+}
+
+/// The place of this file among the tracks, where it is added if it is new.
+fn add_file(subtitles: &mut Subtitles, video: &Path, file: &Path) -> usize {
+    let source = Source::File(file.into());
+
+    if let Some(index) = subtitles.find(&source) {
+        return index;
+    }
+
+    subtitles.add(source, describe_file(video, file), true, false);
+
+    subtitles.list.len() - 1
+}
+
+/// Reads the cues of a track that is a file. One that cannot be read stays, dimmed.
+fn read_subtitle(shared: &Shared, path: &Path) {
+    let read = subtitle::read(path);
+    let mut state = shared.state();
+    let Some(index) = state.subtitles.find(&Source::File(path.into())) else {
+        return;
+    };
+
+    match read {
+        Ok(cues) => state.subtitles.list[index].cues = cues,
+        Err(why) => {
+            state.subtitles.list[index].supported = false;
+            state.subtitles.on = state.subtitles.on.filter(|on| *on != index);
+            state.notice = Some(why);
+        }
+    }
+
+    state.changes += 1;
+    drop(state);
+    shared.wake_all();
+}
+
+/// The subtitle files with the video's name in its folder, the one without a language first.
+fn files_beside(video: &Path) -> Vec<PathBuf> {
+    let (Some(folder), Some(name)) = (video.parent(), video.file_name().and_then(|n| n.to_str()))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let language = tracks::beside(name, entry.file_name().to_str()?)?;
+
+            Some((language.to_lowercase(), entry.path()))
+        })
+        .collect();
+    found.sort();
+    found.truncate(BESIDE);
+
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Looks for subtitle files beside the video. The folder can be on a network, so this has a thread
+/// of its own, and the file plays meanwhile.
+fn find_subtitles(shared: &Shared, video: &Path) {
+    let mut files = files_beside(video);
+    let chosen = match &shared.state().subtitles.chosen {
+        Some(Choice::File(path)) => Some(path.clone()),
+        _ => None,
+    };
+
+    // A file that the user chose for this video before can be anywhere.
+    if let Some(path) = chosen.filter(|path| !files.contains(path) && path.is_file()) {
+        files.push(path);
+    }
+
+    let mut state = shared.state();
+
+    for file in &files {
+        add_file(&mut state.subtitles, video, file);
+    }
+
+    state.subtitles.start(true);
+    let to_read = state.subtitles.to_read();
+    state.changes += 1;
+    drop(state);
+    shared.wake_all();
+
+    if let Some(path) = to_read {
+        read_subtitle(shared, &path);
+    }
+}
+
 struct Opened {
     media: Media,
     info: Info,
     format: SoundFormat,
     hardware: bool,
     message: Option<&'static str>,
+    tracks: Vec<Track>,
 }
 
 /// Opens the file and the decoders that it needs. A stream that cannot be decoded is left out.
-fn open(path: &Path, device: &ID3D11Device, stop: &Stop) -> Result<Opened, String> {
+fn open(
+    path: &Path,
+    device: &ID3D11Device,
+    stop: &Stop,
+    sound: Option<i32>,
+) -> Result<Opened, String> {
     let (mut media, mut info) = Media::open(path, stop)?;
     let format = audio::default_format();
     let mut hardware = false;
     let mut message = None;
+    let tracks = media.tracks();
 
-    if info.has_audio && !media.open_audio(format) {
+    if let Some(stream) = sound.filter(|_| info.has_audio) {
+        media.select_sound(stream);
+    }
+
+    // A track that cannot be decoded leaves the others.
+    if info.has_audio
+        && !media.open_audio(format)
+        && !tracks
+            .iter()
+            .any(|track| track.sound && media.select_sound(track.stream))
+    {
         info.has_audio = false;
         message = Some(SOUND_FAILED);
     }
 
     if info.has_video {
+        // Before the first packet is read, so that none of theirs is lost.
+        media.read_subtitles();
+
         match media.open_video(Some(device)) {
             Some(on_the_card) => hardware = on_the_card,
             None => {
@@ -734,27 +1023,52 @@ fn open(path: &Path, device: &ID3D11Device, stop: &Stop) -> Result<Opened, Strin
         format,
         hardware,
         message,
+        tracks,
     })
 }
 
-fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop, cover_size: u32) {
+fn decode_file(
+    shared: &Arc<Shared>,
+    path: &Path,
+    device: &ID3D11Device,
+    stop: &Stop,
+    settings: &Settings,
+) {
     // The sound format is asked through COM. Declared first, so that it is left last.
     let _com = Com::new();
 
     let Opened {
         mut media,
-        info,
+        mut info,
         format,
         hardware,
         message,
-    } = match open(path, device, stop) {
+        tracks,
+    } = match open(path, device, stop, settings.sound) {
         Ok(opened) => opened,
-        Err(message) => return fail(shared, message),
+        Err(message) => {
+            if matches!(path.try_exists(), Ok(false)) {
+                shared.state().missing = true;
+            }
+
+            return fail(shared, message);
+        }
     };
 
-    let tags = Arc::new(media.tags());
+    let sounds: Vec<&Track> = tracks.iter().filter(|track| track.sound).collect();
+    let described: Vec<Described> = sounds.iter().map(|track| describe(track)).collect();
+    let playing = media.sound_stream();
+    let on = sounds
+        .iter()
+        .position(|track| Some(track.stream) == playing);
+    let mut tags = media.tags();
+
+    if let Some(on) = on {
+        tags.format = sounds[on].format.clone();
+    }
+
     let cover = (!info.has_video)
-        .then(|| media.cover(cover_size))
+        .then(|| media.cover(settings.cover_size))
         .flatten()
         .map(Arc::new);
 
@@ -765,18 +1079,62 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop,
         state.sound.reset(position);
         state.sound.speed = state.speed;
         media.set_speed(state.speed);
-        state.tags = tags;
+        state.tags = Arc::new(tags);
         state.cover = cover;
         state.info = Some(info);
         state.hardware = hardware;
         state.message = message.map(String::from);
+        state.sounds = Sounds {
+            list: sounds
+                .iter()
+                .zip(tracks::names(&described))
+                .map(|(track, name)| Sound {
+                    stream: track.stream,
+                    name,
+                    format: track.format.clone(),
+                })
+                .collect(),
+            on: on.unwrap_or(0),
+            chosen: settings.sound,
+        };
+        state.subtitles.chosen.clone_from(&settings.subtitle);
+
+        if info.has_video {
+            for track in tracks.iter().filter(|track| !track.sound) {
+                let source = Source::Stream(track.stream);
+                state
+                    .subtitles
+                    .add(source, describe(track), track.text, track.flagged);
+            }
+
+            state.subtitles.start(false);
+        }
+
+        // Not when the user has asked for another place since the file was chosen.
+        let resume = settings
+            .resume
+            .and_then(|at| memory::worth_resuming(at, info.duration))
+            .filter(|_| state.serial == 0);
+
+        if let Some(at) = resume {
+            state.go_to(at);
+            state.resumed = Some(at);
+        }
     }
 
     shared.wake_all();
+
+    if info.has_video {
+        let shared = shared.clone();
+        let video = path.to_path_buf();
+        std::thread::spawn(move || find_subtitles(&shared, &video));
+    }
+
     let mut preroll = Preroll::new(0.0);
+    let mut skip = Skip::Nothing;
 
     loop {
-        let (serial, seek, speed, next) = {
+        let (serial, seek, speed, sound, next) = {
             let mut state = shared.state();
 
             if state.quit {
@@ -789,13 +1147,44 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop,
                 stop.set_seek_pending(false);
             }
 
-            (state.serial, seek, state.speed, wanted(&state, info))
+            (
+                state.serial,
+                seek,
+                state.speed,
+                state.sounds.stream(),
+                wanted(&state, info),
+            )
         };
 
         if let Some(target) = seek {
+            if let Some(stream) = sound.filter(|stream| media.sound_stream() != Some(*stream)) {
+                let selected = media.select_sound(stream);
+                let playing = media.sound_stream();
+                let mut state = shared.state();
+                let on = state
+                    .sounds
+                    .list
+                    .iter()
+                    .position(|sound| Some(sound.stream) == playing)
+                    .unwrap_or(0);
+
+                if !selected {
+                    state.sounds.on = on;
+                    state.notice = Some(OTHER_SOUND_FAILED);
+                } else if let Some(format) = state.sounds.list.get(on).map(|one| one.format.clone())
+                {
+                    let mut tags = (*state.tags).clone();
+                    tags.format = format;
+                    state.tags = Arc::new(tags);
+                }
+
+                state.changes += 1;
+            }
+
             media.set_speed(speed);
             let sought = media.seek(target);
             preroll = Preroll::new(target);
+            skip = Skip::Nothing;
 
             if sought != Sought::There {
                 let mut state = shared.state();
@@ -849,6 +1238,11 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop,
             }
             Wanted::Picture => {
                 let result = media.next_picture();
+
+                if matches!(result, Next::Data(_)) && !settings.slow.is_zero() {
+                    std::thread::sleep(settings.slow);
+                }
+
                 let mut guard = shared.state();
                 let state = &mut *guard;
 
@@ -861,6 +1255,17 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop,
                         let end = picture.time() + picture.duration();
                         state.end_time = state.end_time.max(end);
                         state.audio_blocked = false;
+
+                        if state.clock.running {
+                            let lag = state.clock.at(sys::now()) - picture.time();
+                            let wanted = skipping(skip, lag, picture.key());
+
+                            if wanted != skip {
+                                skip = wanted;
+                                media.set_skip(skip);
+                            }
+                        }
+
                         preroll.add(picture.time(), picture, &mut state.pictures);
                     }
                     Next::End => {
@@ -891,8 +1296,34 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop,
 
         let mut state = shared.state();
 
+        while let Some(read) = media.next_subtitle() {
+            let Some(index) = state.subtitles.find(&Source::Stream(read.stream)) else {
+                continue;
+            };
+            let codec = &state.subtitles.list[index].described.codec;
+
+            if let Some(text) = subtitle::packet(codec, read.data) {
+                let duration = match read.duration {
+                    duration if duration > 0.0 => duration,
+                    _ => SUBTITLE_SECONDS,
+                };
+                let cues = &mut state.subtitles.list[index].cues;
+                cues.add(read.time, read.time + duration, text);
+            }
+        }
+
         if media.damage() > 0 && state.message.is_none() {
             state.message = Some(DAMAGED.into());
+        }
+
+        let duration = media.duration();
+
+        if duration != info.duration {
+            info.duration = duration;
+
+            if let Some(known) = &mut state.info {
+                known.duration = duration;
+            }
         }
 
         state.update_ready();
@@ -1163,6 +1594,10 @@ mod tests {
             speed: 1.0,
             cover_size: 0,
             record: false,
+            resume: None,
+            sound: None,
+            subtitle: None,
+            slow: Duration::ZERO,
         };
         let session =
             Session::start(path, &gpu.device, Arc::new(Event::new().unwrap()), settings).unwrap();

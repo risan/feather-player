@@ -3,14 +3,17 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
+use windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, APPBARDATA};
 use windows::Win32::UI::Shell::{ABM_GETAUTOHIDEBAREX, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::layout::{Layout, MINIMUM, Part};
+use crate::layout::{Layout, MINIMUM, Part, TITLE_HEIGHT};
+use crate::memory::Place;
 
 /// The thickness of the resize edge, in pixels.
 fn edge(window: HWND) -> i32 {
@@ -165,6 +168,99 @@ pub unsafe fn limits(window: HWND, lparam: LPARAM) {
             y: height,
         };
     }
+}
+
+/// Where the window is when it is not maximized or full screen. `windowed` is its place before
+/// full screen.
+pub fn place(window: HWND, windowed: Option<WINDOWPLACEMENT>) -> Option<Place> {
+    let placement = match windowed {
+        Some(placement) => placement,
+        None => {
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the structure carries its size.
+            unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
+
+            placement
+        }
+    };
+    let area = placement.rcNormalPosition;
+    let command = placement.showCmd;
+    // A minimized window remembers that it was maximized before.
+    let maximized = command == SW_SHOWMAXIMIZED.0 as u32
+        || command == SW_SHOWMINIMIZED.0 as u32 && placement.flags.contains(WPF_RESTORETOMAXIMIZED);
+
+    Some(Place {
+        left: area.left,
+        top: area.top,
+        width: area.right - area.left,
+        height: area.bottom - area.top,
+        sized: false,
+        maximized,
+    })
+}
+
+/// Puts a hidden window where it was, unless its title bar would be on no screen now. Without a size
+/// of the user's own, its middle goes where the middle was.
+pub fn restore(window: HWND, place: Place) {
+    // A screen with another scaling changes the size as the window gets there, so it is set again.
+    for _ in 0..2 {
+        let mut now = RECT::default();
+        // SAFETY: `now` is writable and the window is live.
+        let (scale, _) = unsafe {
+            (
+                GetDpiForWindow(window) as f32 / 96.0,
+                GetWindowRect(window, &mut now),
+            )
+        };
+        let (width, height) = match place.sized {
+            true => (place.width, place.height),
+            false => (now.right - now.left, now.bottom - now.top),
+        };
+        let left = place.left + (place.width - width) / 2;
+        let top = place.top + (place.height - height) / 2;
+        let title = POINT {
+            x: left + width / 2,
+            y: top + (TITLE_HEIGHT * scale / 2.0) as i32,
+        };
+        let placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: SW_HIDE.0 as u32,
+            rcNormalPosition: RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            ..Default::default()
+        };
+
+        // SAFETY: the window is live and the structure carries its size.
+        unsafe {
+            if MonitorFromPoint(title, MONITOR_DEFAULTTONULL).is_invalid() {
+                return;
+            }
+
+            SetWindowPlacement(window, &placement).ok();
+        }
+    }
+}
+
+/// Whether whoever started the process left it to the window how to show itself. One that asked for
+/// a window without the focus, or a minimized one, gets no maximized one.
+pub fn may_maximize() -> bool {
+    let mut startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure carries its size.
+    unsafe { GetStartupInfoW(&mut startup) };
+    let asked = SHOW_WINDOW_CMD(i32::from(startup.wShowWindow));
+
+    !startup.dwFlags.contains(STARTF_USESHOWWINDOW)
+        || [SW_SHOWNORMAL, SW_SHOWDEFAULT, SW_SHOWMAXIMIZED].contains(&asked)
 }
 
 /// The client size that shows a picture of `width` by `height` pixels: its own, made smaller to fit

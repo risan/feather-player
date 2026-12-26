@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
@@ -9,13 +10,14 @@ use wren::selftest::SelfTest;
 use wren::window::{self, Options};
 
 const USAGE: &str =
-    "usage: wren [file] | wren --self-test <file> --seconds N [--seeks N] [--speed X]";
+    "usage: wren [file] | wren --self-test <file> --seconds N [--seeks N] [--speed X] [--slow MS]";
 
 fn options(arguments: &[String]) -> Option<Options> {
     let mut options = Options {
         file: None,
         test: None,
         speed: 1.0,
+        slow: Duration::ZERO,
     };
 
     match arguments {
@@ -30,6 +32,10 @@ fn options(arguments: &[String]) -> Option<Options> {
                     [name, value] if name == "--seeks" => seeks = value.parse().ok()?,
                     [name, value] if name == "--speed" => {
                         options.speed = value.parse().ok().filter(|x| (0.5..=2.0).contains(x))?;
+                    }
+                    // Simulates a slow decoder: each picture takes this much longer.
+                    [name, value] if name == "--slow" => {
+                        options.slow = Duration::from_millis(value.parse().ok()?);
                     }
                     _ => return None,
                 }

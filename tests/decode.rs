@@ -258,6 +258,7 @@ struct Played {
     /// Time of each picture, and whether it is in memory.
     pictures: Vec<(f64, bool)>,
     sound_frames: usize,
+    sound_times: Vec<f64>,
     picture_failed: bool,
     sound_failed: bool,
     damage: u32,
@@ -299,6 +300,7 @@ fn play(name: &str, format: SoundFormat) -> Played {
                     Next::Data(sound) => {
                         played.sound_frames += sound.samples.len() / usize::from(format.channels);
                         sound_at = sound.time;
+                        played.sound_times.push(sound.time);
                         moved = true;
                     }
                     Next::End => sound_done = true,
@@ -432,4 +434,148 @@ fn the_number_of_queued_packets_has_a_limit() {
     }
 
     panic!("the sound that nobody reads was queued without limit");
+}
+
+#[test]
+fn a_turned_picture_says_how_far_it_is_turned() {
+    let gpu = Gpu::new().expect("a D3D11 device");
+
+    for (name, turn, size) in [
+        ("band_left.mp4", 0, (640, 360)),
+        ("turn_90.mp4", 90, (360, 640)),
+        ("turn_180.mp4", 180, (640, 360)),
+        ("turn_270.mp4", 270, (360, 640)),
+    ] {
+        let (mut media, info) = Media::open(&common::media(name), &Stop::default()).unwrap();
+        assert_eq!(info.size, size, "{name}");
+        assert!(media.open_video(Some(&gpu.device)).is_some());
+
+        let Next::Data(picture) = media.next_picture() else {
+            panic!("{name}: no picture");
+        };
+        assert_eq!(picture.rotation(), turn, "{name}");
+    }
+}
+
+#[test]
+fn an_interlaced_picture_says_which_field_is_first() {
+    let gpu = Gpu::new().expect("a D3D11 device");
+
+    for (name, fields) in [("interlaced.mkv", Some(true)), ("h264_1080p.mkv", None)] {
+        let (mut media, _) = Media::open(&common::media(name), &Stop::default()).unwrap();
+        assert!(media.open_video(Some(&gpu.device)).is_some());
+
+        let Next::Data(picture) = media.next_picture() else {
+            panic!("{name}: no picture");
+        };
+        assert_eq!(picture.top_field_first(), fields, "{name}");
+    }
+}
+
+/// Two parts of 6 s that were joined, with times that jump by 100 s between them. At the join, the
+/// parts overlap by a frame or so.
+#[test]
+fn a_jump_of_the_timestamps_is_taken_out() {
+    for name in ["jump_forward.ts", "jump_back.ts"] {
+        let played = play(name, MONO);
+        let pictures: Vec<f64> = played.pictures.iter().map(|picture| picture.0).collect();
+
+        for times in [&pictures, &played.sound_times] {
+            let broken = times
+                .windows(2)
+                .find(|pair| !(-0.05..1.0).contains(&(pair[1] - pair[0])));
+
+            assert_eq!(broken, None, "{name}");
+            assert!((11.5..13.0).contains(times.last().unwrap()), "{name}");
+        }
+
+        assert!(pictures.len() >= 355, "{name}: {}", pictures.len());
+        assert!(played.sound_frames > 44100 * 11, "{name}");
+    }
+}
+
+#[test]
+fn the_tracks_of_a_file_are_listed_and_their_subtitles_read() {
+    let name = "drive/Film/Evening ferry.mkv";
+    let (mut media, _) = Media::open(&common::media(name), &Stop::default()).unwrap();
+    let tracks = media.tracks();
+    let listed: Vec<(bool, bool, &str, &str)> = tracks
+        .iter()
+        .map(|track| {
+            let language = track.language.as_str();
+
+            (track.sound, track.text, language, track.title.as_str())
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (true, false, "eng", ""),
+            (true, false, "deu", "Commentary"),
+            (false, true, "eng", ""),
+            (false, true, "deu", "Signs"),
+            (false, true, "fra", ""),
+            (false, false, "jpn", ""),
+        ]
+    );
+    assert!(tracks.iter().all(|track| !track.flagged));
+
+    media.read_subtitles();
+    assert!(media.open_audio(MONO));
+    let mut said = Vec::new();
+
+    for _ in 0..20 {
+        assert!(matches!(media.next_sound(), Next::Data(_)));
+
+        while let Some(subtitle) = media.next_subtitle() {
+            let words = String::from_utf8_lossy(subtitle.data).into_owned();
+            assert_eq!(subtitle.duration, 10.0, "{words}");
+            said.push((subtitle.stream, words));
+        }
+    }
+
+    for (track, words) in [(2, "English 1"), (3, "Signs 1"), (4, "French 1")] {
+        let stream = tracks[track].stream;
+
+        assert!(
+            said.iter()
+                .any(|said| said.0 == stream && said.1.contains(words)),
+            "{words}: {said:?}"
+        );
+    }
+
+    let second = tracks[1].stream;
+    assert!(media.select_sound(second));
+    assert_eq!(media.sound_stream(), Some(second));
+    assert_eq!(media.seek(20.0), Sought::There);
+    // The sound starts at the key picture before the place, and the player cuts it there.
+    let Next::Data(sound) = media.next_sound() else {
+        panic!("no sound of the second track");
+    };
+    assert!((10.0..=20.0).contains(&sound.time), "{}", sound.time);
+}
+
+#[test]
+fn the_subtitles_of_an_mp4_are_read() {
+    let (mut media, _) = Media::open(&common::media("mov_text.mp4"), &Stop::default()).unwrap();
+    let tracks = media.tracks();
+    assert!(
+        tracks
+            .iter()
+            .any(|track| track.text && track.codec == "mov_text")
+    );
+
+    media.read_subtitles();
+    assert!(media.open_audio(MONO));
+
+    for _ in 0..50 {
+        assert!(matches!(media.next_sound(), Next::Data(_)));
+
+        if let Some(subtitle) = media.next_subtitle() {
+            assert!(String::from_utf8_lossy(subtitle.data).contains("English 1"));
+            return;
+        }
+    }
+
+    panic!("no subtitles");
 }

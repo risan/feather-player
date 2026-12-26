@@ -12,9 +12,10 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::layout::{self, Kind, Layout, Part, Rect, SPEEDS, Situation};
+use crate::layout::{self, Kind, Layout, MenuKind, Part, Rect, Row, SPEEDS, Situation};
 use crate::media::Tags;
 use crate::playlist;
+use crate::subtitle::Text;
 use crate::video::Gpu;
 
 /// The files of the list and the name of where they are.
@@ -48,8 +49,13 @@ pub struct View {
     pub pointer: f32,
     /// Where the seek bar is being dragged to.
     pub drag: Option<f64>,
-    /// The speed that is highlighted, while the speed menu is open.
-    pub menu: Option<usize>,
+    /// The menu that is open, and its highlighted choice.
+    pub menu: Option<(MenuKind, usize)>,
+    /// The rows of the tracks menu, and how far it is scrolled.
+    pub rows: Arc<Vec<Row>>,
+    pub menu_scroll: f32,
+    /// The recent files of the empty window: their names and times.
+    pub recent: Arc<Vec<(String, String)>>,
     pub tooltip: Option<Part>,
     /// Says what a key did, while the controls do not.
     pub label: Option<String>,
@@ -72,6 +78,24 @@ pub struct Playback {
     pub message: String,
     pub tags: Arc<Tags>,
     pub cover: Option<Arc<Vec<u8>>>,
+    /// The subtitles of this moment.
+    pub said: Vec<Arc<Text>>,
+    /// There are sound or subtitle tracks to choose from.
+    pub tracks: bool,
+}
+
+/// What a drawing put on the screen, in words, for `scripts/drive.ps1` to check.
+#[derive(Clone, Default)]
+pub struct Report {
+    pub tooltip: Option<Part>,
+    pub subtitle: String,
+    /// Where the subtitle went.
+    pub subtitle_box: Rect,
+    /// Where the picture under it is.
+    pub picture: Rect,
+    pub menu: String,
+    pub recent: String,
+    pub label: String,
 }
 
 const fn colour(rgba: u32) -> D2D1_COLOR_F {
@@ -119,6 +143,17 @@ struct Formats {
     large_icon: IDWriteTextFormat,
     small_icon: IDWriteTextFormat,
     note: IDWriteTextFormat,
+    section: IDWriteTextFormat,
+}
+
+/// The subtitle as it was last laid out.
+struct Said {
+    text: String,
+    italic: Vec<(u32, u32)>,
+    size: f32,
+    width: f32,
+    layout: IDWriteTextLayout,
+    metrics: DWRITE_TEXT_METRICS,
 }
 
 /// The glyphs of the icon font. Windows 10 has the older font, without some of the filled ones.
@@ -229,6 +264,7 @@ pub struct Painter {
     bottom_shade: ID2D1LinearGradientBrush,
     /// The cover's pixels and the brush that draws them.
     cover: Option<(Arc<Vec<u8>>, ID2D1BitmapBrush1)>,
+    said: Option<Said>,
     target: Option<ID2D1Bitmap1>,
 }
 
@@ -266,6 +302,7 @@ impl Painter {
             large_icon: format(&fonts, icons, 19.0, regular)?,
             small_icon: format(&fonts, icons, 10.0, regular)?,
             note: format(&fonts, icons, 40.0, regular)?,
+            section: format(&fonts, text, 11.0, bold)?,
         };
         let top_shade = shade(
             &context,
@@ -290,6 +327,7 @@ impl Painter {
             top_shade,
             bottom_shade,
             cover: None,
+            said: None,
             target: None,
         })
     }
@@ -300,7 +338,7 @@ impl Painter {
     }
 
     /// Draws over `back_buffer`. `controls` is how solid the controls of a video are, from 0 to 1,
-    /// and `picture` whether a picture is under them.
+    /// and `picture` where a picture is under them.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -310,8 +348,8 @@ impl Painter {
         playback: &Playback,
         layout: &Layout,
         controls: f32,
-        picture: bool,
-    ) -> Result<Option<Part>> {
+        picture: Option<Rect>,
+    ) -> Result<Report> {
         // SAFETY: the bitmap wraps the back buffer until `release_target`, and every draw happens
         // between BeginDraw and EndDraw.
         unsafe {
@@ -337,7 +375,7 @@ impl Painter {
             self.context.SetDpi(dpi, dpi);
             self.context.BeginDraw();
 
-            if !picture {
+            if picture.is_none() {
                 let black = matches!(playback.kind, Kind::Video | Kind::Opening);
                 let background = if black {
                     colour(0x000000ff)
@@ -348,14 +386,18 @@ impl Painter {
             }
         }
 
-        let result = self.parts(view, playback, layout, controls);
+        let mut report = Report {
+            picture: picture.unwrap_or_default(),
+            ..Report::default()
+        };
+        let result = self.parts(view, playback, layout, controls, picture, &mut report);
 
         // SAFETY: ends the drawing begun above.
         unsafe {
             let ended = self.context.EndDraw(None, None);
             self.context.SetTarget(None);
 
-            ended.and(result)
+            ended.and(result).map(|()| report)
         }
     }
 
@@ -365,12 +407,14 @@ impl Painter {
         playback: &Playback,
         layout: &Layout,
         controls: f32,
-    ) -> Result<Option<Part>> {
+        picture: Option<Rect>,
+        report: &mut Report,
+    ) -> Result<()> {
         let video = playback.kind == Kind::Video;
         let opacity = if video { controls } else { 1.0 };
 
         match playback.kind {
-            Kind::Empty => self.empty(view, layout)?,
+            Kind::Empty => self.empty(view, layout, report)?,
             Kind::Music => self.music(view, playback, layout)?,
             Kind::Video | Kind::Opening => {}
         }
@@ -386,6 +430,16 @@ impl Painter {
             self.gradient(&self.bottom_shade.clone(), top, opacity);
         }
 
+        // The message of a damaged file has its own place above the bottom.
+        let message_top = layout.stage.bottom - if opacity > 0.0 { 96.0 } else { 40.0 };
+
+        if let Some(picture) = picture
+            && !playback.said.is_empty()
+        {
+            let lowest = (!playback.message.is_empty()).then_some(message_top - 4.0);
+            self.subtitles(&playback.said, picture, layout, opacity, lowest, report)?;
+        }
+
         // Under the controls and the messages, which must be read over it.
         if let Some(list) = layout.list {
             self.list(view, list);
@@ -396,15 +450,9 @@ impl Painter {
         }
 
         if video && !playback.message.is_empty() {
-            let lift = if opacity > 0.0 { 96.0 } else { 40.0 };
             let middle = (layout.stage.left + layout.stage.right) / 2.0;
             let width = self.width(&playback.message, &self.formats.body)? + 20.0;
-            let pill = Rect::new(
-                middle - width / 2.0,
-                layout.stage.bottom - lift,
-                width,
-                24.0,
-            );
+            let pill = Rect::new(middle - width / 2.0, message_top, width, 24.0);
             self.round(pill, 4.0, colour(0x000000cc));
             self.text(
                 &playback.message,
@@ -420,17 +468,260 @@ impl Painter {
             let pill = Rect::new(12.0, layout.title.bottom + 8.0, width, 26.0);
             self.round(pill, 4.0, colour(0x000000cc));
             self.text(label, &self.formats.body, pill, WHITE, Align::Middle);
+            report.label.clone_from(label);
         }
 
         if opacity <= 0.0 {
-            return Ok(None);
+            return Ok(());
         }
 
-        if let (Some(highlighted), Some(button)) = (view.menu, layout.part(Part::Speed)) {
-            self.menu(view, layout, button, highlighted);
+        match view.menu {
+            Some((MenuKind::Speed, highlighted)) => {
+                if let Some(button) = layout.part(Part::Speed) {
+                    self.menu(view, layout, button, highlighted);
+                }
+            }
+            Some((MenuKind::Tracks, highlighted)) => {
+                if let Some(button) = layout.part(Part::Tracks) {
+                    self.tracks(view, layout, button, highlighted, report)?;
+                }
+            }
+            None => {}
         }
 
-        self.tooltip(view, playback, layout)
+        report.tooltip = self.tooltip(view, playback, layout)?;
+
+        Ok(())
+    }
+
+    /// The layout of the subtitles, kept while they stay the same.
+    fn lay_out(&mut self, said: &[Arc<Text>], size: f32, width: f32) -> Result<&Said> {
+        let mut text = String::new();
+        let mut italic = Vec::new();
+
+        for one in said {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+
+            let before = text.encode_utf16().count() as u32;
+            italic.extend(
+                one.italic
+                    .iter()
+                    .map(|range| (before + range.start, range.end - range.start)),
+            );
+            text += &one.text;
+        }
+
+        let same = self.said.as_ref().is_some_and(|said| {
+            said.text == text && said.italic == italic && said.size == size && said.width == width
+        });
+
+        if !same {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+
+            // SAFETY: the layout copies the text, and `metrics` is writable.
+            let layout = unsafe {
+                let format = self.fonts.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )?;
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                let layout = self
+                    .fonts
+                    .CreateTextLayout(&units, &format, width, 10_000.0)?;
+
+                for (start, length) in &italic {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: *start,
+                        length: *length,
+                    };
+                    layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?;
+                }
+
+                layout.GetMetrics(&mut metrics)?;
+
+                layout
+            };
+            self.said = Some(Said {
+                text,
+                italic,
+                size,
+                width,
+                layout,
+                metrics,
+            });
+        }
+
+        Ok(self.said.as_ref().unwrap())
+    }
+
+    /// The subtitles, centred near the bottom of the picture, and above the controls while these
+    /// show. `lowest` is where something else starts below them.
+    fn subtitles(
+        &mut self,
+        said: &[Arc<Text>],
+        picture: Rect,
+        layout: &Layout,
+        controls: f32,
+        lowest: Option<f32>,
+        report: &mut Report,
+    ) -> Result<()> {
+        let size = (picture.height() * 0.045).max(16.0);
+        let width = picture.width() * 0.8;
+        let outline = (size * 0.07).clamp(1.0, 4.0);
+        let plain = picture.bottom - (picture.height() * 0.04).max(8.0);
+        let lifted = plain.min(layout.stage.bottom - layout::BAR_HEIGHT - 20.0);
+        let bottom = plain + (lifted - plain) * controls;
+        let bottom = lowest.map_or(bottom, |lowest| bottom.min(lowest));
+        let brush = self.brush.clone();
+        let context = self.context.clone();
+        let left = (picture.left + picture.right - width) / 2.0;
+        let said = self.lay_out(said, size, width)?;
+        let height = said.metrics.height;
+        let top = (bottom - height).max(layout.stage.top);
+        report.subtitle.clone_from(&said.text);
+        report.subtitle_box = Rect::new(
+            left + said.metrics.left,
+            top,
+            said.metrics.widthIncludingTrailingWhitespace,
+            height,
+        );
+        let draw = |across: f32, down: f32, colour: D2D1_COLOR_F| {
+            let origin = Vector2 {
+                x: left + across,
+                y: top + down,
+            };
+
+            // SAFETY: between BeginDraw and EndDraw, and the brush and the layout are live.
+            unsafe {
+                brush.SetColor(&colour);
+                context.DrawTextLayout(origin, &said.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        };
+
+        // SAFETY: sets how this context draws text, and is set back below.
+        unsafe { context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
+        // A soft shadow below, then a dark outline all round, then the letters.
+        draw(0.0, outline * 2.0, colour(0x00000066));
+
+        for step in 0..16 {
+            let angle = step as f32 * std::f32::consts::TAU / 16.0;
+            draw(
+                outline * angle.cos(),
+                outline * angle.sin(),
+                colour(0x000000e0),
+            );
+        }
+
+        draw(0.0, 0.0, WHITE);
+        // SAFETY: see above.
+        unsafe { context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT) };
+
+        Ok(())
+    }
+
+    fn tracks(
+        &self,
+        view: &View,
+        layout: &Layout,
+        button: Rect,
+        highlighted: usize,
+        report: &mut Report,
+    ) -> Result<()> {
+        let rows = &view.rows;
+        let menu = layout::tracks_menu(button, layout.stage.bottom, rows);
+        let shown = layout::tracks_view(menu);
+        self.popup(menu, 7.0);
+
+        // SAFETY: popped below, within the same drawing.
+        unsafe {
+            self.context
+                .PushAxisAlignedClip(&area(shown), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
+        for (index, row) in rows.iter().enumerate() {
+            let place = layout::tracks_row(menu, rows, index, view.menu_scroll);
+            let seen = place.bottom > shown.top && place.top < shown.bottom;
+            let inner = Rect {
+                left: place.left + 9.0,
+                right: place.right - 9.0,
+                ..place
+            };
+
+            match row {
+                Row::Separator => {
+                    let line =
+                        Rect::new(place.left + 4.0, place.top + 5.0, place.width() - 8.0, 1.0);
+                    self.fill(line, colour(0xffffff1c));
+                }
+                Row::Heading(name) => {
+                    self.text(name, &self.formats.section, inner, DIM, Align::Left);
+
+                    if seen {
+                        report.menu += &format!("{name}\n");
+                    }
+                }
+                Row::Item {
+                    text, on, enabled, ..
+                } => {
+                    if index == highlighted && *enabled {
+                        self.round(place, 4.0, colour_of_hover(0x14));
+                    }
+
+                    let mut name = Rect {
+                        right: place.right - 24.0,
+                        ..inner
+                    };
+                    let mut mark = "";
+
+                    if !*enabled {
+                        let note = "not supported";
+                        let width = self.width(note, &self.formats.small)?;
+                        let right = Rect {
+                            left: inner.right - width,
+                            ..inner
+                        };
+                        self.text(note, &self.formats.small, right, DIM, Align::Left);
+                        name.right = right.left - 8.0;
+                        mark = " (not supported)";
+                    }
+
+                    let ink = if *enabled { TEXT } else { colour(0xffffff59) };
+                    self.text(text, &self.formats.body, name, ink, Align::Left);
+
+                    if *on {
+                        let check = Rect {
+                            left: place.right - 24.0,
+                            ..place
+                        };
+                        self.text(
+                            "\u{e73e}",
+                            &self.formats.small_icon,
+                            check,
+                            ACCENT,
+                            Align::Middle,
+                        );
+                        mark = " *";
+                    }
+
+                    if seen {
+                        report.menu += &format!("{text}{mark}\n");
+                    }
+                }
+            }
+        }
+
+        // SAFETY: pushed above.
+        unsafe { self.context.PopAxisAlignedClip() };
+
+        Ok(())
     }
 
     fn fill(&self, rect: Rect, colour: D2D1_COLOR_F) {
@@ -697,7 +988,7 @@ impl Painter {
                     self.text(&rest, &self.formats.body, second, dim, Align::Left);
                 }
                 Part::Speed => {
-                    let on = view.menu.is_some();
+                    let on = matches!(view.menu, Some((MenuKind::Speed, _)));
                     let colour = self.dimmable(view, part, rect, on, &situation);
                     let text = layout::speed_text(view.speed);
                     self.text(&text, &self.formats.body, rect, colour, Align::Middle);
@@ -705,6 +996,11 @@ impl Painter {
                 Part::Files => {
                     self.button(view, part, rect, view.list);
                     self.text("\u{e8fd}", &self.formats.icon, rect, WHITE, Align::Middle);
+                }
+                Part::Tracks => {
+                    let on = matches!(view.menu, Some((MenuKind::Tracks, _)));
+                    self.button(view, part, rect, on);
+                    self.text("\u{e7f0}", &self.formats.icon, rect, WHITE, Align::Middle);
                 }
                 Part::FullScreen => {
                     self.button(view, part, rect, false);
@@ -720,7 +1016,8 @@ impl Painter {
                 | Part::Close
                 | Part::Open
                 | Part::List
-                | Part::Choice(_) => {}
+                | Part::Choice(_)
+                | Part::Recent(_) => {}
             }
         }
 
@@ -828,7 +1125,45 @@ impl Painter {
         }
     }
 
-    fn empty(&self, view: &View, layout: &Layout) -> Result<()> {
+    /// The recent files, each with where it was left or how long it is.
+    fn recent(&self, view: &View, layout: &Layout, report: &mut Report) -> Result<()> {
+        for (part, row) in &layout.parts {
+            let Part::Recent(index) = *part else {
+                continue;
+            };
+            let Some((name, time)) = view.recent.get(index) else {
+                continue;
+            };
+
+            if view.hover == Some(*part) {
+                self.round(*row, 5.0, colour_of_hover(0x10));
+            }
+
+            if view.focus == Some(*part) {
+                self.outline(*row, 5.0, ACCENT, 2.0);
+            }
+
+            let width = self.width(time, &self.formats.small)?;
+            let right = Rect {
+                left: row.right - 10.0 - width,
+                right: row.right - 10.0,
+                ..*row
+            };
+            self.text(time, &self.formats.small, right, DIM, Align::Left);
+            let left = Rect {
+                left: row.left + 10.0,
+                right: right.left - 10.0,
+                ..*row
+            };
+            self.text(name, &self.formats.body, left, TEXT, Align::Left);
+            report.recent += &format!("{name}|{time}\n");
+        }
+
+        Ok(())
+    }
+
+    fn empty(&self, view: &View, layout: &Layout, report: &mut Report) -> Result<()> {
+        self.recent(view, layout, report)?;
         let Some(button) = layout.part(Part::Open) else {
             return Ok(());
         };
@@ -1124,6 +1459,7 @@ impl Painter {
             Part::Mute => ("Mute", "M"),
             Part::Speed => ("Speed", "[ ]"),
             Part::Files => ("Files in this folder", "L"),
+            Part::Tracks => ("Sound and subtitles", "T"),
             Part::FullScreen if view.full_screen => ("Leave full screen", "F"),
             Part::FullScreen => ("Full screen", "F"),
             _ => return Ok(None),
@@ -1254,10 +1590,10 @@ mod tests {
                 kind: playback.kind,
                 duration: playback.duration,
                 list: view.list,
-                full_screen: false,
+                ..Shape::default()
             });
             self.painter
-                .draw(&self.texture, 96.0, view, playback, &layout, 1.0, false)
+                .draw(&self.texture, 96.0, view, playback, &layout, 1.0, None)
                 .unwrap();
             let mut description = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: the texture is live, the copy is made for reading, and it is unmapped after

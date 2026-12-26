@@ -13,6 +13,7 @@
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/cpu.h>
+#include <libavutil/display.h>
 #include <libavutil/fifo.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -49,12 +50,29 @@ static const size_t QUEUE_LIMIT[2] = {64 * 1024 * 1024, 8 * 1024 * 1024};
 #define COVER_PIXELS (6000 * 6000)
 #define COVER_CODECS "mjpeg,png,bmp,gif,webp,tiff"
 
+// Tracks of one kind that are offered, subtitles that wait to be taken, and the size of one.
+#define TRACKS 64
+#define SUBTITLES 1000
+#define SUBTITLE_BYTES (64 * 1024)
+
+// A jump of the timestamps by more seconds than this is taken out.
+#define JUMP 10.0
+
 // The containers of video and music. A format that can name other files or addresses, such as a
 // playlist or a session description, must not be in this list.
 #define FORMATS                                                                                        \
     "matroska,mov,avi,mpegts,mpeg,mpegvideo,asf,flv,live_flv,ogg,wav,w64,aiff,flac,mp3,aac,loas,ac3," \
     "eac3,dts,dtshd,truehd,mlp,amr,ape,wv,tta,tak,mpc,mpc8,au,caf,rm,h264,hevc,av1,obu,ivf,m4v,vc1," \
     "gif,nut,mxf,gxf,dsf,wtv,dv,swf"
+
+// Where a stream's timestamps are, to see when they jump.
+typedef struct {
+    int seen;
+    // The raw time that the next packet should have.
+    double next;
+    // What is added to the raw times, so that time goes on across a jump.
+    double offset;
+} Times;
 
 struct WrenMedia {
     char *url;
@@ -112,6 +130,17 @@ struct WrenMedia {
     SwsContext *converter;
     AVBufferPool *pool;
     size_t pool_size;
+    // Text subtitle streams are read, and their packets wait in `subtitles`.
+    int reads_subtitles;
+    AVFifo *subtitles;
+    AVPacket *subtitle;
+    int rotation;
+    Times times[2];
+    // Seconds of timestamps that jumps forward left out, in this run of reading and at most.
+    double jumped;
+    double skipped;
+    // A jump back leaves the length unknown.
+    int no_length;
 };
 
 static int stopped(const WrenMedia *m, int reasons) {
@@ -137,6 +166,16 @@ static void clear_queue(WrenMedia *m, int kind) {
     }
 
     m->queued[kind] = 0;
+}
+
+static void clear_subtitles(WrenMedia *m) {
+    AVPacket *packet;
+
+    while (av_fifo_read(m->subtitles, &packet, 1) >= 0) {
+        av_packet_free(&packet);
+    }
+
+    av_packet_free(&m->subtitle);
 }
 
 static void drop_tempo(WrenMedia *m) {
@@ -235,11 +274,23 @@ static int open_input(WrenMedia *m) {
     return find_streams(m->format);
 }
 
+static int is_text(enum AVCodecID id) {
+    return id == AV_CODEC_ID_SUBRIP || id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA || id == AV_CODEC_ID_WEBVTT ||
+           id == AV_CODEC_ID_MOV_TEXT || id == AV_CODEC_ID_TEXT;
+}
+
+// Whether the packets of this stream are subtitles that are kept.
+static int is_read_subtitle(const WrenMedia *m, int index) {
+    const AVCodecParameters *stream = m->format->streams[index]->codecpar;
+
+    return m->reads_subtitles && index < TRACKS && stream->codec_type == AVMEDIA_TYPE_SUBTITLE &&
+           is_text(stream->codec_id);
+}
+
 static void discard_other_streams(WrenMedia *m) {
     for (unsigned i = 0; i < m->format->nb_streams; i++) {
-        if ((int)i != m->stream[VIDEO] && (int)i != m->stream[AUDIO]) {
-            m->format->streams[i]->discard = AVDISCARD_ALL;
-        }
+        int used = (int)i == m->stream[VIDEO] || (int)i == m->stream[AUDIO] || is_read_subtitle(m, i);
+        m->format->streams[i]->discard = used ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     }
 }
 
@@ -295,6 +346,12 @@ void wren_close(WrenMedia *m) {
     }
 
     av_packet_free(&m->sent);
+
+    if (m->subtitles) {
+        clear_subtitles(m);
+        av_fifo_freep2(&m->subtitles);
+    }
+
     swr_free(&m->resampler);
     av_channel_layout_uninit(&m->out_layout);
     av_channel_layout_uninit(&m->in_layout);
@@ -315,6 +372,18 @@ static WrenMedia *fail(WrenMedia *m, char *error, int size, const char *what) {
     return NULL;
 }
 
+// The degrees to turn a picture clockwise, from the matrix that says how it is to be shown.
+static int rotation_of(const int32_t *matrix, size_t size) {
+    if (size < 9 * sizeof(*matrix)) {
+        return 0;
+    }
+
+    double turned = av_display_rotation_get(matrix);
+
+    // To the nearest quarter. The matrix counts the other way round.
+    return isfinite(turned) ? ((int)lround(-turned / 90) % 4 + 4) % 4 * 90 : 0;
+}
+
 // Why a file does not open, for the user.
 static const char *reason(int code) {
     switch (code) {
@@ -333,6 +402,17 @@ static const char *reason(int code) {
     default:
         return "Wren cannot read this file";
     }
+}
+
+// The bits of a sample, for sound that keeps all of it. 0 otherwise.
+static int bits_of(const AVCodecParameters *sound) {
+    const AVCodecDescriptor *codec = avcodec_descriptor_get(sound->codec_id);
+
+    if (!codec || !(codec->props & AV_CODEC_PROP_LOSSLESS) || (codec->props & AV_CODEC_PROP_LOSSY)) {
+        return 0;
+    }
+
+    return sound->bits_per_raw_sample ? sound->bits_per_raw_sample : sound->bits_per_coded_sample;
 }
 
 static int find_video(const AVFormatContext *format) {
@@ -380,6 +460,12 @@ WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, Wren
         if (!m->queue[kind] || !m->frame[kind]) {
             return fail(m, error, error_size, "Not enough memory");
         }
+    }
+
+    m->subtitles = av_fifo_alloc2(8, sizeof(AVPacket *), AV_FIFO_FLAG_AUTO_GROW);
+
+    if (!m->subtitles) {
+        return fail(m, error, error_size, "Not enough memory");
     }
 
     m->url = av_asprintf("file:%s", path);
@@ -433,17 +519,23 @@ WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, Wren
         double shape = aspect.num > 0 && aspect.den > 0 ? av_q2d(aspect) : 1;
         info->width = (int32_t)llround(FFMIN(stream->codecpar->width * shape, 32768));
         info->height = stream->codecpar->height;
+
+        const AVPacketSideData *matrix = av_packet_side_data_get(
+            stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+        m->rotation = matrix ? rotation_of((const int32_t *)matrix->data, matrix->size) : 0;
+
+        if (m->rotation % 180) {
+            int32_t width = info->width;
+            info->width = info->height;
+            info->height = width;
+        }
     }
 
     if (m->stream[AUDIO] >= 0) {
         const AVCodecParameters *sound = m->format->streams[m->stream[AUDIO]]->codecpar;
-        const AVCodecDescriptor *codec = avcodec_descriptor_get(sound->codec_id);
         info->codec = avcodec_get_name(sound->codec_id);
         info->sample_rate = sound->sample_rate;
-
-        if (codec && (codec->props & AV_CODEC_PROP_LOSSLESS) && !(codec->props & AV_CODEC_PROP_LOSSY)) {
-            info->bits = sound->bits_per_raw_sample ? sound->bits_per_raw_sample : sound->bits_per_coded_sample;
-        }
+        info->bits = bits_of(sound);
     }
 
     return m;
@@ -462,6 +554,85 @@ void wren_tag(const WrenMedia *m, const char *name, char *text, int32_t size) {
     }
 
     av_strlcpy(text, entry ? entry->value : "", size);
+}
+
+static void copy_metadata(const AVStream *stream, const char *name, char *text, size_t size) {
+    const AVDictionaryEntry *entry = av_dict_get(stream->metadata, name, NULL, 0);
+    av_strlcpy(text, entry ? entry->value : "", size);
+}
+
+int32_t wren_stream(const WrenMedia *m, int32_t index, WrenStream *out) {
+    memset(out, 0, sizeof(*out));
+    out->codec = "";
+
+    if (!m->format || index < 0 || index >= (int)FFMIN(m->format->nb_streams, TRACKS)) {
+        return 0;
+    }
+
+    const AVStream *stream = m->format->streams[index];
+    const AVCodecParameters *codec = stream->codecpar;
+    out->kind = codec->codec_type == AVMEDIA_TYPE_AUDIO      ? WREN_SOUND
+                : codec->codec_type == AVMEDIA_TYPE_SUBTITLE ? WREN_SUBTITLE
+                                                             : 0;
+    out->text = is_text(codec->codec_id);
+    out->forced = (stream->disposition & AV_DISPOSITION_FORCED) != 0;
+    out->is_default = (stream->disposition & AV_DISPOSITION_DEFAULT) != 0;
+    out->codec = avcodec_get_name(codec->codec_id);
+
+    if (out->kind == WREN_SOUND) {
+        out->channels = codec->ch_layout.nb_channels;
+        out->sample_rate = codec->sample_rate;
+        out->bits = bits_of(codec);
+    }
+
+    copy_metadata(stream, "language", out->language, sizeof(out->language));
+    copy_metadata(stream, "title", out->title, sizeof(out->title));
+
+    // MP4 keeps the name of a track here.
+    if (!out->title[0]) {
+        copy_metadata(stream, "name", out->title, sizeof(out->title));
+    }
+
+    return 1;
+}
+
+int32_t wren_sound_stream(const WrenMedia *m) {
+    return m->stream[AUDIO];
+}
+
+void wren_read_subtitles(WrenMedia *m) {
+    m->reads_subtitles = 1;
+
+    if (m->format) {
+        discard_other_streams(m);
+    }
+}
+
+int32_t wren_next_subtitle(WrenMedia *m, WrenSubtitle *out) {
+    av_packet_free(&m->subtitle);
+
+    if (!m->format || av_fifo_read(m->subtitles, &m->subtitle, 1) < 0) {
+        return 0;
+    }
+
+    AVRational base = m->format->streams[m->subtitle->stream_index]->time_base;
+    out->stream = m->subtitle->stream_index;
+    out->data = m->subtitle->data;
+    out->size = m->subtitle->size;
+    out->time = m->subtitle->pts * av_q2d(base) - m->start;
+    out->duration = m->subtitle->duration > 0 ? m->subtitle->duration * av_q2d(base) : 0;
+
+    return 1;
+}
+
+double wren_duration(const WrenMedia *m) {
+    if (!m->format || m->format->duration == AV_NOPTS_VALUE || m->no_length) {
+        return -1;
+    }
+
+    double duration = (double)m->format->duration / AV_TIME_BASE - m->skipped;
+
+    return duration > 0 ? duration : -1;
 }
 
 // The middle square of a picture, as a picture of its own: the scaler must not be given pointers into
@@ -581,6 +752,75 @@ static size_t packet_cost(const AVPacket *packet) {
     return cost;
 }
 
+// Takes jumps of the timestamps out, so that time goes on. Sound and picture jump together: the
+// stream that shows the jump second follows the first, and so keeps its place to it.
+static void continue_times(WrenMedia *m, int kind, AVPacket *packet) {
+    AVRational base = m->format->streams[packet->stream_index]->time_base;
+    int64_t stamp = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+
+    if (stamp == AV_NOPTS_VALUE || base.num <= 0 || base.den <= 0) {
+        return;
+    }
+
+    Times *own = &m->times[kind];
+    const Times *other = &m->times[1 - kind];
+    double raw = stamp * av_q2d(base);
+
+    if (own->seen) {
+        double expected = own->next + own->offset;
+
+        if (other->seen && other->offset != own->offset && fabs(raw + other->offset - expected) <= JUMP) {
+            own->offset = other->offset;
+        } else if (fabs(raw - own->next) > JUMP &&
+                   // A long gap in one stream alone, such as in a row of still pictures, is not a jump.
+                   !(other->seen && other->offset == own->offset && fabs(raw - other->next) <= JUMP)) {
+            double change = expected - raw - own->offset;
+            own->offset += change;
+
+            if (change < 0) {
+                m->jumped -= change;
+                m->skipped = FFMAX(m->skipped, m->jumped);
+            } else {
+                m->no_length = 1;
+            }
+        }
+    }
+
+    own->seen = 1;
+    own->next = raw + (packet->duration > 0 ? packet->duration * av_q2d(base) : 0);
+}
+
+static void shift_times(const WrenMedia *m, int kind, AVPacket *packet) {
+    AVRational base = m->format->streams[packet->stream_index]->time_base;
+
+    if (m->times[kind].offset == 0 || base.num <= 0 || base.den <= 0) {
+        return;
+    }
+
+    int64_t shift = llround(m->times[kind].offset / av_q2d(base));
+
+    if (packet->pts != AV_NOPTS_VALUE) {
+        packet->pts += shift;
+    }
+
+    if (packet->dts != AV_NOPTS_VALUE) {
+        packet->dts += shift;
+    }
+}
+
+// Keeps a subtitle until it is asked for. They are small, and the oldest goes when nobody asks.
+static void keep_subtitle(WrenMedia *m, AVPacket *packet) {
+    AVPacket *oldest = NULL;
+
+    if (av_fifo_can_read(m->subtitles) >= SUBTITLES && av_fifo_read(m->subtitles, &oldest, 1) >= 0) {
+        av_packet_free(&oldest);
+    }
+
+    if (packet->pts == AV_NOPTS_VALUE || packet->size > SUBTITLE_BYTES || av_fifo_write(m->subtitles, &packet, 1) < 0) {
+        av_packet_free(&packet);
+    }
+}
+
 // Gives the next packet of one stream. Reads the file until there is one, and keeps the packets of
 // the other stream for later. `reasons` are the ones that stop it.
 static int next_packet(WrenMedia *m, int kind, int reasons, AVPacket **out) {
@@ -635,9 +875,19 @@ static int next_packet(WrenMedia *m, int kind, int reasons, AVPacket **out) {
                                                                 : -1;
 
         if (target < 0) {
-            av_packet_free(&packet);
+            if (is_read_subtitle(m, packet->stream_index)) {
+                // Subtitles have no sense of jumps of their own: they go by the picture's.
+                shift_times(m, VIDEO, packet);
+                keep_subtitle(m, packet);
+            } else {
+                av_packet_free(&packet);
+            }
+
             continue;
         }
+
+        continue_times(m, target, packet);
+        shift_times(m, target, packet);
 
         if (packet->flags & AV_PKT_FLAG_CORRUPT) {
             m->damage++;
@@ -1069,6 +1319,16 @@ int32_t wren_next_picture(WrenMedia *m, WrenPicture *out) {
                                                                      : 0;
         out->top_left_chroma = frame->chroma_location == AVCHROMA_LOC_TOPLEFT;
 
+        const AVFrameSideData *matrix_data = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
+        out->rotation =
+            matrix_data ? rotation_of((const int32_t *)matrix_data->data, matrix_data->size) : m->rotation;
+
+        if (frame->flags & AV_FRAME_FLAG_INTERLACED) {
+            out->interlaced = frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? 1 : 2;
+        }
+
+        out->key = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+
         if (frame->format == AV_PIX_FMT_D3D11) {
             D3D11_TEXTURE2D_DESC description;
             ID3D11Texture2D_GetDesc((ID3D11Texture2D *)frame->data[0], &description);
@@ -1422,6 +1682,53 @@ void wren_set_speed(WrenMedia *m, double speed) {
     drop_tempo(m);
 }
 
+void wren_set_skip(WrenMedia *m, int32_t skip) {
+    if (m->decoder[VIDEO]) {
+        m->decoder[VIDEO]->skip_frame = skip == WREN_SKIP_MOST   ? AVDISCARD_NONKEY
+                                        : skip == WREN_SKIP_SOME ? AVDISCARD_NONREF
+                                                                 : AVDISCARD_DEFAULT;
+    }
+}
+
+int32_t wren_select_sound(WrenMedia *m, int32_t index) {
+    if (!m->format || index < 0 || index >= (int)FFMIN(m->format->nb_streams, TRACKS)) {
+        return 0;
+    }
+
+    const AVStream *stream = m->format->streams[index];
+
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+        return 0;
+    }
+
+    if (index == m->stream[AUDIO]) {
+        return 1;
+    }
+
+    if (m->opened[AUDIO]) {
+        AVCodecContext *decoder = open_decoder(stream, avcodec_find_decoder(stream->codecpar->codec_id), NULL, 1);
+
+        if (!decoder) {
+            return 0;
+        }
+
+        clear_queue(m, AUDIO);
+        avcodec_free_context(&m->decoder[AUDIO]);
+        m->decoder[AUDIO] = decoder;
+        av_frame_unref(m->frame[AUDIO]);
+        swr_free(&m->resampler);
+        drop_tempo(m);
+        m->pending_sound = 0;
+        // A track that ends early has ended, not failed.
+        m->produced[AUDIO] = 1;
+    }
+
+    m->stream[AUDIO] = index;
+    discard_other_streams(m);
+
+    return 1;
+}
+
 int32_t wren_seek(WrenMedia *m, double seconds) {
     int32_t result = WREN_MOVED;
 
@@ -1455,6 +1762,10 @@ int32_t wren_seek(WrenMedia *m, double seconds) {
     av_packet_free(&m->sent);
     swr_free(&m->resampler);
     drop_tempo(m);
+    clear_subtitles(m);
+    memset(m->times, 0, sizeof(m->times));
+    m->jumped = 0;
+    wren_set_skip(m, WREN_SKIP_NOTHING);
     m->pending_sound = 0;
     m->has_probed = 0;
     m->at_end = 0;

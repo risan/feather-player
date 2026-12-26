@@ -3,7 +3,7 @@
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 
 use super::App;
-use crate::layout::{self, Kind, Part, SPEEDS};
+use crate::layout::{self, Kind, Layout, MenuKind, Part, Rect, SPEEDS};
 
 /// The number of a part, as `drive.ps1` knows it.
 fn number(part: Part) -> isize {
@@ -23,32 +23,89 @@ fn number(part: Part) -> isize {
         Part::FullScreen => 13,
         Part::Open => 14,
         Part::List => 15,
-        Part::Choice(index) => 20 + index as isize,
+        Part::Tracks => 16,
+        Part::Choice(index) => 100 + index as isize,
+        Part::Recent(index) => 1000 + index as isize,
     }
 }
 
 impl App {
+    /// Where a choice of the open menu is, when it is in view.
+    fn choice_rectangle(&self, layout: &Layout, kind: MenuKind, index: usize) -> Option<Rect> {
+        match kind {
+            MenuKind::Speed => {
+                let menu = layout::menu(layout.part(Part::Speed)?, layout.stage.bottom);
+
+                (index < SPEEDS.len()).then(|| layout::menu_item(menu, index))
+            }
+            MenuKind::Tracks => {
+                let rows = self.rows();
+                let menu =
+                    layout::tracks_menu(layout.part(Part::Tracks)?, layout.stage.bottom, &rows);
+                let scroll = self.ui.borrow().menu_scroll;
+                let row =
+                    (index < rows.len()).then(|| layout::tracks_row(menu, &rows, index, scroll))?;
+                let view = layout::tracks_view(menu);
+
+                (row.top >= view.top - 0.5 && row.bottom <= view.bottom + 0.5).then_some(row)
+            }
+        }
+    }
+
     /// The rectangle of a part in client pixels, as x, y, width and height of 16 bits each. Zero
     /// when the part is not there.
     fn rectangle(&self, wanted: isize) -> isize {
         let layout = self.layout();
-        let menu = layout
-            .part(Part::Speed)
-            .filter(|_| self.ui.borrow().menu.is_some())
-            .map(|button| layout::menu(button, layout.stage.bottom));
-        let rect = match menu {
-            Some(menu) if wanted >= 20 => (0..SPEEDS.len())
-                .find(|index| number(Part::Choice(*index)) == wanted)
-                .map(|index| layout::menu_item(menu, index)),
+        let open = self.ui.borrow().menu;
+        let rect = match open {
+            Some((kind, _)) if (100..1000).contains(&wanted) => {
+                self.choice_rectangle(&layout, kind, wanted as usize - 100)
+            }
             _ => layout
                 .parts
                 .iter()
                 .find(|(part, _)| number(*part) == wanted)
                 .map(|(_, rect)| *rect),
         };
-        let Some(rect) = rect else {
-            return 0;
-        };
+        rect.map_or(0, |rect| self.pixels(rect))
+    }
+
+    /// Words that the latest present drew: the subtitle (0), the tracks menu (1), the recent files
+    /// (2) or the label (3).
+    fn drawn_text(&self, which: usize) -> String {
+        let drawn = self
+            .renderer
+            .borrow()
+            .as_ref()
+            .and_then(|renderer| renderer.drawn())
+            .unwrap_or_default();
+
+        match which {
+            0 => drawn.report.subtitle,
+            1 => drawn.report.menu,
+            2 => drawn.report.recent,
+            _ => drawn.report.label,
+        }
+    }
+
+    /// Where the latest present drew the subtitle (0) and the picture (1), in client pixels.
+    fn drawn_box(&self, which: isize) -> isize {
+        let drawn = self
+            .renderer
+            .borrow()
+            .as_ref()
+            .and_then(|renderer| renderer.drawn())
+            .unwrap_or_default();
+
+        match which {
+            0 if drawn.report.subtitle.is_empty() => 0,
+            0 => self.pixels(drawn.report.subtitle_box),
+            _ => self.pixels(drawn.report.picture),
+        }
+    }
+
+    /// A rectangle as x, y, width and height of 16 bits each.
+    fn pixels(&self, rect: Rect) -> isize {
         let scale = self.dpi() / 96.0;
         let pixels = |value: f32| (value * scale).round().max(0.0) as isize;
 
@@ -59,8 +116,18 @@ impl App {
     }
 
     pub(super) fn answer_query(&self, what: WPARAM, which: LPARAM) -> LRESULT {
-        if what.0 == 7 {
-            return LRESULT(self.rectangle(which.0));
+        // One UTF-16 unit of a drawn text: the text in the upper bits of `which`, the place in the
+        // lower 16. -1 past its end.
+        match what.0 {
+            7 => return LRESULT(self.rectangle(which.0)),
+            21 => {
+                let text = self.drawn_text(which.0 as usize >> 16);
+                let unit = text.encode_utf16().nth(which.0 as usize & 0xffff);
+
+                return LRESULT(unit.map_or(-1, |unit| unit as isize));
+            }
+            22 => return LRESULT(self.drawn_box(which.0)),
+            _ => {}
         }
 
         let (kind, duration) = self.playing();
@@ -127,7 +194,7 @@ impl App {
             14 => (drawn.controls * 100.0).round() as isize,
             15 => (gain * 1000.0).round() as isize,
             16 => picture_drawn,
-            17 => drawn.tooltip.map_or(0, number),
+            17 => drawn.report.tooltip.map_or(0, number),
             18 => isize::from(presented),
             19 => drawn.scroll.round() as isize,
             20 => isize::from(running),

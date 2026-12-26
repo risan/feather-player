@@ -20,10 +20,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, Result};
 
-use crate::layout::{self, Kind, Layout, Part, Shape};
+use crate::layout::{self, Kind, Layout, Rect, Shape};
 use crate::media::Picture;
-use crate::paint::{Painter, Playback, View};
+use crate::paint::{Painter, Playback, Report, View};
 use crate::player::{Clock, Shared, Shown, State};
+use crate::subtitle::Text;
 use crate::sys::{self, Event, SECOND, Timer};
 use crate::video::{Blitter, Gpu};
 
@@ -39,7 +40,7 @@ const SOON: f64 = 0.05;
 
 /// What the latest present put on the screen. `scripts/drive.ps1` asks for it, so that it checks
 /// what is there and not what was asked for.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Drawn {
     /// The file that it belongs to, as `Control::generation` counts them.
     generation: u64,
@@ -51,7 +52,7 @@ pub struct Drawn {
     pub controls: f32,
     /// How far the list is scrolled.
     pub scroll: f32,
-    pub tooltip: Option<Part>,
+    pub report: Report,
 }
 
 struct Control {
@@ -152,7 +153,7 @@ impl Renderer {
     pub fn drawn(&self) -> Option<Drawn> {
         let control = self.link.control();
 
-        (control.drawn.generation == control.generation).then_some(control.drawn)
+        (control.drawn.generation == control.generation).then(|| control.drawn.clone())
     }
 
     pub fn resize(&self, size: (u32, u32), dpi: f32) {
@@ -210,6 +211,11 @@ pub fn kind(state: &State) -> Kind {
     }
 }
 
+/// Whether there is something to choose: a video can always turn subtitles on or off.
+pub fn has_tracks(state: &State) -> bool {
+    !state.failed && (state.info.is_some_and(|info| info.has_video) || state.sounds.list.len() > 1)
+}
+
 fn playback(state: &State) -> Playback {
     Playback {
         kind: kind(state),
@@ -220,6 +226,8 @@ fn playback(state: &State) -> Playback {
         message: state.message.clone().unwrap_or_default(),
         tags: state.tags.clone(),
         cover: state.cover.clone(),
+        said: state.said(),
+        tracks: has_tracks(state),
     }
 }
 
@@ -249,6 +257,8 @@ struct Appearance {
     duration: Option<f64>,
     stopped: bool,
     message: String,
+    said: Vec<Arc<Text>>,
+    tracks: bool,
 }
 
 impl Appearance {
@@ -263,6 +273,8 @@ impl Appearance {
             duration: playback.duration,
             stopped: controls && playback.stopped,
             message: playback.message.clone(),
+            said: playback.said.clone(),
+            tracks: playback.tracks,
         }
     }
 }
@@ -277,11 +289,12 @@ struct Scene<'a> {
 }
 
 impl Scene<'_> {
-    /// A video without controls, message or list is only its picture.
+    /// A video without controls, message, subtitles or list is only its picture.
     fn is_empty(&self) -> bool {
         matches!(self.playback.kind, Kind::Video | Kind::Opening)
             && self.controls <= 0.0
             && self.playback.message.is_empty()
+            && self.playback.said.is_empty()
             && self.view.label.is_none()
             && self.layout.list.is_none()
     }
@@ -359,13 +372,8 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
-    /// Returns the tooltip that was drawn.
-    fn present(
-        &mut self,
-        picture: Option<&Picture>,
-        scene: &Scene,
-        dpi: f32,
-    ) -> Result<Option<Part>> {
+    /// Returns what was drawn over the picture.
+    fn present(&mut self, picture: Option<&Picture>, scene: &Scene, dpi: f32) -> Result<Report> {
         // Music needs none of what draws video, which holds surfaces of the graphics card.
         if picture.is_none() && scene.playback.kind == Kind::Music && self.blitter.take().is_some()
         {
@@ -384,7 +392,7 @@ impl<'a> Screen<'a> {
 
         // SAFETY: buffer 0 of a flip swap chain is the one to draw into.
         let back_buffer: ID3D11Texture2D = unsafe { self.chain.GetBuffer(0)? };
-        let mut drawn = false;
+        let mut drawn = None;
 
         if let Some(picture) = picture {
             if self.blitter.is_none() {
@@ -400,11 +408,17 @@ impl<'a> Screen<'a> {
                 right: pixels(stage.right).min(self.size.0 as i32),
                 bottom: pixels(stage.bottom).min(self.size.1 as i32),
             };
-            blitter.draw(&self.gpu.context, picture, &back_buffer, self.size, area)?;
-            drawn = true;
+            let at = blitter.draw(&self.gpu.context, picture, &back_buffer, self.size, area)?;
+            let dips = |value: i32| value as f32 * 96.0 / dpi;
+            drawn = Some(Rect::new(
+                dips(at.left),
+                dips(at.top),
+                dips(at.right - at.left),
+                dips(at.bottom - at.top),
+            ));
         }
 
-        let mut tooltip = None;
+        let mut report = Report::default();
 
         if !scene.is_empty() {
             if self.painter.is_none() {
@@ -412,7 +426,7 @@ impl<'a> Screen<'a> {
             }
 
             let painter = self.painter.as_mut().unwrap();
-            tooltip = painter.draw(
+            report = painter.draw(
                 &back_buffer,
                 dpi,
                 scene.view,
@@ -421,7 +435,7 @@ impl<'a> Screen<'a> {
                 scene.controls,
                 drawn,
             )?;
-        } else if !drawn {
+        } else if drawn.is_none() {
             // SAFETY: the view is made for this buffer and released at the end of this block.
             unsafe {
                 let mut view = None;
@@ -437,7 +451,7 @@ impl<'a> Screen<'a> {
         // SAFETY: the swap chain is live.
         unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok()? };
 
-        Ok(tooltip)
+        Ok(report)
     }
 }
 
@@ -623,8 +637,9 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
     let mut stale = false;
     let mut alpha = 0.0;
     let mut faded = sys::now();
-    // Whether the file was known, over and failed when the window was last told.
-    let mut told = (false, false, false);
+    // Whether the file was known, over and failed when the window was last told, and how much
+    // was known of its tracks.
+    let mut told = (false, false, false, 0);
     let mut awake = EXECUTION_STATE(0);
 
     while !link.quit.load(Ordering::Relaxed) {
@@ -642,7 +657,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 display.sent.clear();
                 ran = None;
                 reached.clear();
-                told = (false, false, false);
+                told = (false, false, false, 0);
                 dirty = true;
             }
 
@@ -735,7 +750,12 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
 
             seen = playback(&state);
             let has_video = state.info.is_some_and(|info| info.has_video);
-            let known = (state.info.is_some(), state.ended, state.failed);
+            let known = (
+                state.info.is_some(),
+                state.ended,
+                state.failed,
+                state.changes,
+            );
 
             if known != told {
                 told = known;
@@ -806,6 +826,8 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 duration: seen.duration,
                 list: view.list,
                 full_screen: view.full_screen,
+                tracks: seen.tracks,
+                recent: view.recent.len(),
             };
             let layout = layout::layout(&shape);
             let scene = Scene {
@@ -815,8 +837,8 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 controls: alpha,
             };
 
-            let tooltip = match screen.present(current.as_ref(), &scene, dpi) {
-                Ok(tooltip) => tooltip,
+            let report = match screen.present(current.as_ref(), &scene, dpi) {
+                Ok(report) => report,
                 Err(error) => {
                     // SAFETY: the device is live. It only reports whether the driver dropped it.
                     unsafe { target.gpu.device.GetDeviceRemovedReason()? };
@@ -841,7 +863,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                     .map(Picture::time),
                 controls: alpha,
                 scroll: view.scroll,
-                tooltip,
+                report,
             };
 
             if let Some(mut picture) = new_picture {

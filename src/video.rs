@@ -80,6 +80,10 @@ pub fn fit(width: f64, height: f64, window: (u32, u32)) -> RECT {
 struct Setup {
     input: (u32, u32),
     output: (u32, u32),
+    /// Made for pictures of two fields.
+    fields: bool,
+    /// The graphics card can turn a picture.
+    rotates: bool,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
 }
@@ -115,19 +119,27 @@ impl Blitter {
         self.target = None;
     }
 
-    fn set_up(&mut self, input: (u32, u32), output: (u32, u32)) -> Result<()> {
-        if self
-            .setup
-            .as_ref()
-            .is_some_and(|setup| setup.input == input && setup.output == output)
-        {
+    fn set_up(&mut self, input: (u32, u32), output: (u32, u32), fields: bool) -> Result<()> {
+        // Once made for fields it also takes whole pictures, which some files mix with them.
+        let fields = fields
+            || self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup.input == input && setup.fields);
+
+        if self.setup.as_ref().is_some_and(|setup| {
+            setup.input == input && setup.output == output && setup.fields == fields
+        }) {
             return Ok(());
         }
 
         self.setup = None;
         self.target = None;
         let description = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameFormat: match fields {
+                true => D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST,
+                false => D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            },
             InputWidth: input.0,
             InputHeight: input.1,
             OutputWidth: output.0,
@@ -143,9 +155,15 @@ impl Blitter {
             // The driver's picture "enhancements" change what the file holds.
             self.context
                 .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+            enumerator.GetVideoProcessorCaps(&mut caps)?;
+            let rotates =
+                caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32 != 0;
             self.setup = Some(Setup {
                 input,
                 output,
+                fields,
+                rotates,
                 enumerator,
                 processor,
             });
@@ -211,7 +229,7 @@ impl Blitter {
     }
 
     /// Draws `picture` into `area` of `back_buffer`, which is `window` large, with black around it
-    /// where its shape differs.
+    /// where its shape differs. Returns where the picture went.
     pub fn draw(
         &mut self,
         context: &ID3D11DeviceContext,
@@ -219,8 +237,9 @@ impl Blitter {
         back_buffer: &ID3D11Texture2D,
         window: (u32, u32),
         area: RECT,
-    ) -> Result<()> {
-        self.set_up(picture.storage(), window)?;
+    ) -> Result<RECT> {
+        let field = picture.top_field_first();
+        self.set_up(picture.storage(), window, field.is_some())?;
         let (texture, slice) = match picture.pixels() {
             Pixels::Texture { texture, slice } => (texture.clone(), slice),
             Pixels::Memory { data, pitch } => (self.upload(context, picture, data, pitch)?, 0),
@@ -237,11 +256,21 @@ impl Blitter {
             (area.right - area.left).max(1) as u32,
             (area.bottom - area.top).max(1) as u32,
         );
-        let inside = fit(
-            f64::from(width) * picture.pixel_aspect(),
-            f64::from(height),
-            room,
-        );
+        let rotation = match picture.rotation() {
+            90 if setup.rotates => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+            180 if setup.rotates => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            270 if setup.rotates => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+            _ => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+        };
+        let shape = (f64::from(width) * picture.pixel_aspect(), f64::from(height));
+        // On its side, the picture's width is its height.
+        let (across, down) = match rotation {
+            D3D11_VIDEO_PROCESSOR_ROTATION_90 | D3D11_VIDEO_PROCESSOR_ROTATION_270 => {
+                (shape.1, shape.0)
+            }
+            _ => shape,
+        };
+        let inside = fit(across, down, room);
         let destination = RECT {
             left: area.left + inside.left,
             top: area.top + inside.top,
@@ -295,6 +324,19 @@ impl Blitter {
             self.context
                 .VideoProcessorSetStreamDestRect(processor, 0, true, Some(&destination));
 
+            if setup.rotates {
+                self.context
+                    .VideoProcessorSetStreamRotation(processor, 0, true, rotation);
+            }
+
+            let format = match field {
+                Some(true) => D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST,
+                Some(false) => D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST,
+                None => D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            };
+            self.context
+                .VideoProcessorSetStreamFrameFormat(processor, 0, format);
+
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: std::mem::ManuallyDrop::new(view),
@@ -308,7 +350,7 @@ impl Blitter {
             );
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
 
-            result
+            result.map(|()| destination)
         }
     }
 }

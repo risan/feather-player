@@ -8,6 +8,8 @@ mod ui;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -30,13 +32,15 @@ use crate::folder::{Answer, Reader, Request};
 use crate::frame;
 use crate::input::{self, Command};
 use crate::layout::{self, Kind, Layout, Shape, Situation};
+use crate::memory::{self, Change, Entry, Memory, Store};
 use crate::paint::{Files, View};
 use crate::player::{Session, Settings};
 use crate::playlist::{self, Playlist};
-use crate::render::{DEVICE_LOST, Renderer, STATE_CHANGED, kind};
+use crate::render::{DEVICE_LOST, Renderer, STATE_CHANGED, has_tracks, kind};
 use crate::selftest::SelfTest;
 use crate::shell;
 use crate::sys::{self, SECOND};
+use crate::tracks;
 use crate::video::Gpu;
 use ui::{Drag, FirstClick, Grab, Ui};
 
@@ -49,6 +53,9 @@ const TOOLTIP_TIMER: usize = 3;
 const LABEL_TIMER: usize = 4;
 /// Jumps to where the seek bar was dragged, when the last jump was too recent.
 const DRAG_TIMER: usize = 5;
+/// Notes where the playing file is, so that a crash or a power cut loses little.
+const KEEP_TIMER: usize = 6;
+const KEEP_PERIOD: u32 = 5000;
 /// How much higher the list makes a music window, in DIP.
 const LIST_GROWTH: f32 = 220.0;
 /// Milliseconds that a notice about what was opened stays.
@@ -62,6 +69,8 @@ pub struct Options {
     pub test: Option<SelfTest>,
     /// The speed to play at.
     pub speed: f64,
+    /// Makes the picture decoder this much slower, for the self test.
+    pub slow: Duration,
 }
 
 /// How much taller a window of `height` DIP gets, or shorter when negative, as the wish for a list
@@ -87,6 +96,13 @@ struct App {
     volume: Cell<f32>,
     muted: Cell<bool>,
     speed: Cell<f64>,
+    slow: Duration,
+    /// What is remembered between runs, and the thread that writes it. The self test has neither a
+    /// memory nor a thread.
+    memory: RefCell<Memory>,
+    store: RefCell<Option<Store>>,
+    /// The user gave the window its size.
+    sized: Cell<bool>,
     /// The style and place of the window before full screen.
     windowed: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     /// The window has the size that it started with, and no file was opened yet.
@@ -180,6 +196,87 @@ impl App {
         situation
     }
 
+    fn remember(&self, change: Change) {
+        self.memory.borrow_mut().apply(&change);
+
+        if let Some(store) = self.store.borrow().as_ref() {
+            store.change(change);
+        }
+    }
+
+    /// Notes where the playing file is and what was chosen for it, once it is known what it is.
+    fn keep_file(&self) {
+        let entry = self.session.borrow().as_ref().and_then(|session| {
+            let state = session.shared.state();
+            let info = state.info.filter(|_| !state.failed)?;
+
+            Some(Entry {
+                path: session.path.clone(),
+                duration: info.duration,
+                position: memory::worth_resuming(state.position(), info.duration),
+                sound: state.sounds.chosen,
+                subtitle: state.subtitles.chosen.clone(),
+            })
+        });
+        let Some(entry) = entry else {
+            return;
+        };
+        let known = self.memory.borrow().files.first() == Some(&entry);
+
+        if !known {
+            self.remember(Change::File(entry));
+        }
+    }
+
+    /// Notes where the window is. A list below music does not count to its size.
+    fn keep_place(&self) {
+        let windowed = self.windowed.get().map(|(_, placement)| placement);
+        let Some(mut place) = frame::place(self.window, windowed) else {
+            return;
+        };
+        let grown = self.grown.get().unwrap_or(0.0);
+        place.height -= (grown * self.dpi() / 96.0).round() as i32;
+        place.sized = self.sized.get();
+        self.remember(Change::Place(place));
+    }
+
+    /// Writes what is left to write, before the process ends.
+    fn finish(&self) {
+        self.keep_file();
+        self.keep_place();
+        let store = self.store.borrow_mut().take();
+        drop(store);
+    }
+
+    /// The recent files of the empty window: their names, and where each was left or how long it
+    /// is.
+    fn recent(&self) -> Vec<(String, String)> {
+        self.memory
+            .borrow()
+            .files
+            .iter()
+            .map(|entry| {
+                let time = match (entry.position, entry.duration) {
+                    (Some(position), Some(duration)) => format!(
+                        "{} of {}",
+                        layout::clock_text(position),
+                        layout::clock_text(duration)
+                    ),
+                    (_, Some(duration)) => layout::clock_text(duration),
+                    _ => String::new(),
+                };
+
+                (playlist::name(&entry.path), time)
+            })
+            .collect()
+    }
+
+    /// Shows a label that is not of a control, for long enough to read it.
+    fn notify(&self, text: String) {
+        self.ui.borrow_mut().label = Some((text, None));
+        self.set_timer(LABEL_TIMER, NOTICE);
+    }
+
     /// The self test plays the one file that it was given, at the one speed: nothing changes them.
     fn testing_a_file(&self) -> bool {
         self.test.borrow().is_some() && self.session.borrow().is_some()
@@ -190,6 +287,15 @@ impl App {
         let (width, height) = self.size();
         let scale = 96.0 / self.dpi();
         let (kind, duration) = self.playing();
+        let tracks = self
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| has_tracks(&session.shared.state()));
+        let recent = match kind {
+            Kind::Empty => self.memory.borrow().files.len(),
+            _ => 0,
+        };
 
         layout::layout(&Shape {
             width: width as f32 * scale,
@@ -198,6 +304,8 @@ impl App {
             duration,
             list: self.ui.borrow().list,
             full_screen: self.windowed.get().is_some(),
+            tracks,
+            recent,
         })
     }
 
@@ -215,6 +323,11 @@ impl App {
         let video = matches!(kind, Kind::Video | Kind::Opening);
         let layout = self.layout();
         let situation = self.situation();
+        let recent = match kind {
+            Kind::Empty => self.recent(),
+            _ => Vec::new(),
+        };
+        let rows = self.settle_menu(&layout);
         let playlist = self.playlist.borrow();
         let mut ui = self.ui.borrow_mut();
         ui.settle(&layout, kind, &situation, self.sessions.get());
@@ -251,6 +364,9 @@ impl App {
                 _ => None,
             },
             menu: ui.menu,
+            rows: Arc::new(rows),
+            menu_scroll: ui.menu_scroll,
+            recent: Arc::new(recent),
             tooltip: ui.tooltip,
             label: ui.label.as_ref().map(|(text, _)| text.clone()),
             time_left: ui.time_left,
@@ -345,6 +461,7 @@ impl App {
 
     fn try_play(&self, path: &Path) -> Result<()> {
         self.start_renderer()?;
+        self.keep_file();
         // The old file stops before the new one starts, so that only one plays.
         let old = self.session.borrow_mut().take();
         drop(old);
@@ -355,12 +472,22 @@ impl App {
             let (Some(renderer), Some(gpu)) = (renderer.as_ref(), gpu.as_ref()) else {
                 return Ok(());
             };
+            let remembered = self
+                .memory
+                .borrow()
+                .entry(path)
+                .cloned()
+                .unwrap_or_default();
             let settings = Settings {
                 volume: self.volume.get(),
                 muted: self.muted.get(),
                 speed: self.speed.get(),
                 cover_size: (layout::COVER * self.dpi() / 96.0).round() as u32,
                 record: self.test.borrow().is_some(),
+                resume: remembered.position,
+                sound: remembered.sound,
+                subtitle: remembered.subtitle,
+                slow: self.slow,
             };
             let session = Session::start(path, &gpu.device, renderer.wake(), settings)?;
             renderer.play(Some(session.shared.clone()));
@@ -430,6 +557,18 @@ impl App {
     /// Opens what the user chose: a file, a folder or several files.
     fn open(&self, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.testing_a_file() {
+            return;
+        }
+
+        // A subtitle file that is dropped on a video, or chosen for it, is shown with it.
+        if let [only] = paths.as_slice()
+            && tracks::is_subtitle_file(only)
+            && self.playing().0 == Kind::Video
+        {
+            if let Some(session) = self.session.borrow().as_ref() {
+                session.open_subtitle(std::path::absolute(only).unwrap_or(only.clone()));
+            }
+
             return;
         }
 
@@ -503,14 +642,32 @@ impl App {
     /// Reacts to what the player found out: the kind of the file, its end or its failure.
     fn state_changed(&self) {
         let found = self.session.borrow().as_ref().map(|session| {
-            let state = session.shared.state();
+            let mut state = session.shared.state();
             let size = state.info.map_or((0, 0), |info| info.size);
+            let notice = state.notice.take();
+            let resumed = state.resumed.take();
+            let gone = state.missing.then(|| session.path.clone());
 
-            (kind(&state), state.completed(), size)
+            (kind(&state), state.completed(), size, notice, resumed, gone)
         });
-        let Some((kind, completed, size)) = found else {
+        let Some((kind, completed, size, notice, resumed, gone)) = found else {
             return;
         };
+
+        if let Some(at) = resumed {
+            let at = layout::clock_text(at);
+            self.notify(format!("Resumed at {at}  Home: from start"));
+        }
+
+        if let Some(notice) = notice {
+            self.notify(notice.into());
+        }
+
+        // Its message says that it is gone, and so it leaves the recent files.
+        match gone {
+            Some(path) => self.remember(Change::Remove(path)),
+            None => self.keep_file(),
+        }
 
         // Only a first file sizes the window.
         if kind != Kind::Opening
@@ -541,6 +698,7 @@ impl App {
 
     /// Builds the device and the playback again after the driver reset the graphics card.
     fn recover(&self) {
+        self.keep_file();
         let now = sys::now();
 
         // A device that fails again at once would otherwise be rebuilt for ever.
@@ -611,9 +769,10 @@ impl App {
     }
 
     fn timer(&self, timer: usize) {
-        if timer == TEST_TIMER {
-            self.test_step();
-            return;
+        match timer {
+            TEST_TIMER => return self.test_step(),
+            KEEP_TIMER => return self.keep_file(),
+            _ => {}
         }
 
         self.stop_timer(timer);
@@ -664,8 +823,11 @@ impl App {
                 self.fresh.set(false);
                 self.sizing.set(None);
                 self.grown.set(None);
+                self.sized.set(true);
                 return None;
             }
+            // Windows is shutting down or signing out, and may end the process after this.
+            WM_ENDSESSION if wparam.0 != 0 => self.finish(),
             // The renderer draws the whole window, so erasing it first would only flicker.
             WM_ERASEBKGND if self.renderer.borrow().is_some() => return Some(LRESULT(1)),
             WM_PAINT => {
@@ -765,6 +927,7 @@ impl App {
                     test.closed();
                 }
 
+                self.finish();
                 // The threads stop while the window still exists, because the renderer draws in it.
                 let session = self.session.borrow_mut().take();
                 drop(session);
@@ -854,6 +1017,21 @@ fn create_window() -> Result<HWND> {
 pub fn run(options: Options) -> Result<i32> {
     let window = create_window()?;
     let testing = options.test.is_some();
+    // The self test neither reads nor writes what is remembered.
+    let folder = (!testing)
+        .then(|| {
+            memory::folder(
+                std::env::var_os("WREN_DATA"),
+                std::env::var_os("LOCALAPPDATA"),
+            )
+        })
+        .flatten();
+    let (store, memory) = match folder.map(Store::open) {
+        Some((store, memory)) => (Some(store), memory),
+        None => (None, Memory::default()),
+    };
+    let place = memory.place;
+    let sized = place.is_some_and(|place| place.sized);
     // SAFETY: the name is a static string.
     let query = unsafe { RegisterWindowMessageW(w!("Wren.Query")) };
     let handle = window.0 as isize;
@@ -870,12 +1048,17 @@ pub fn run(options: Options) -> Result<i32> {
         }),
         sessions: Cell::new(0),
         ui: RefCell::default(),
-        volume: Cell::new(1.0),
+        volume: Cell::new(memory.volume),
         // The self test plays at no volume, without touching the volume that Windows remembers.
-        muted: Cell::new(testing),
+        muted: Cell::new(testing || memory.muted),
         speed: Cell::new(options.speed),
+        slow: options.slow,
+        memory: RefCell::new(memory),
+        store: RefCell::new(store),
+        sized: Cell::new(sized),
         windowed: Cell::new(None),
-        fresh: Cell::new(true),
+        // A window that has the size that the user gave it keeps it.
+        fresh: Cell::new(!sized),
         sizing: Cell::new(None),
         list_below: Cell::new(false),
         grown: Cell::new(None),
@@ -909,6 +1092,11 @@ pub fn run(options: Options) -> Result<i32> {
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )?;
         DragAcceptFiles(window, true);
+
+        if let Some(place) = place {
+            frame::restore(window, place);
+        }
+
         // The self test must not take the focus from the user.
         let show = if testing {
             SW_SHOWNOACTIVATE
@@ -916,6 +1104,10 @@ pub fn run(options: Options) -> Result<i32> {
             SW_SHOWDEFAULT
         };
         let _ = ShowWindow(window, show);
+
+        if place.is_some_and(|place| place.maximized) && frame::may_maximize() {
+            let _ = ShowWindow(window, SW_MAXIMIZE);
+        }
     }
 
     // The renderer draws the empty window too.
@@ -926,6 +1118,10 @@ pub fn run(options: Options) -> Result<i32> {
 
     if testing {
         app.set_timer(TEST_TIMER, TEST_PERIOD);
+    }
+
+    if app.store.borrow().is_some() {
+        app.set_timer(KEEP_TIMER, KEEP_PERIOD);
     }
 
     if let Some(file) = options.file {

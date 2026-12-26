@@ -27,6 +27,14 @@ const SEEK_MARGIN: f32 = 14.0;
 const GAP: f32 = 2.0;
 const EDGE: f32 = 8.0;
 const MENU: (f32, f32) = (96.0, 26.0);
+/// The menu of sound and subtitle tracks: how wide, and how tall each kind of row is.
+const TRACKS_WIDTH: f32 = 206.0;
+const HEADING_HEIGHT: f32 = 23.0;
+const ITEM_HEIGHT: f32 = 26.0;
+const SEPARATOR_HEIGHT: f32 = 11.0;
+/// The empty window with recent files: its margins, and the height of one of them.
+const RECENT_MARGIN: f32 = 14.0;
+pub const RECENT_ROW: f32 = 28.0;
 const MENU_PADDING: f32 = 5.0;
 /// The empty window: the Open button, the box of its key and the words after it, which are
 /// centred together.
@@ -87,8 +95,42 @@ pub enum Part {
     Open,
     /// The list of files, as a whole.
     List,
-    /// A speed in the speed menu.
+    /// The button of the menu of sound and subtitles.
+    Tracks,
+    /// A speed in the speed menu, or a row of the tracks menu.
     Choice(usize),
+    /// A recent file of the empty window.
+    Recent(usize),
+}
+
+/// Which menu is open above its button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKind {
+    Speed,
+    Tracks,
+}
+
+/// What a row of the tracks menu does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Sound(usize),
+    /// A subtitle track, or none.
+    Subtitle(Option<usize>),
+    OpenSubtitle,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    Heading(&'static str),
+    Separator,
+    Item {
+        text: String,
+        action: Action,
+        /// It is the one that is on.
+        on: bool,
+        /// Picture subtitles are listed, and cannot be chosen.
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -111,6 +153,10 @@ pub struct Shape {
     pub duration: Option<f64>,
     pub list: bool,
     pub full_screen: bool,
+    /// There are sound or subtitle tracks to choose from.
+    pub tracks: bool,
+    /// The recent files that the empty window has to show.
+    pub recent: usize,
 }
 
 #[derive(Debug, Default)]
@@ -257,7 +303,7 @@ fn bar(layout: &mut Layout, shape: &Shape, area: Rect) {
 
     // What a narrow window leaves out, in this order.
     for step in 0..4 {
-        let buttons = 3 + usize::from(video) + 2 * usize::from(skips);
+        let buttons = 3 + usize::from(video) + usize::from(shape.tracks) + 2 * usize::from(skips);
         let needed = buttons as f32 * (BUTTON.0 + GAP)
             + time_width(length)
             + if volume { VOLUME_WIDTH + GAP } else { 0.0 }
@@ -315,8 +361,44 @@ fn bar(layout: &mut Layout, shape: &Shape, area: Rect) {
 
     put(layout, Part::Files, BUTTON.0);
 
+    if shape.tracks {
+        put(layout, Part::Tracks, BUTTON.0);
+    }
+
     if faster {
         put(layout, Part::Speed, speed);
+    }
+}
+
+/// The Open button, in the middle of the window, or at its top with the recent files below it.
+fn empty(layout: &mut Layout, shape: &Shape) {
+    let (width, height) = (shape.width, shape.height);
+
+    if shape.recent == 0 {
+        let left = ((width - EMPTY_WIDTH) / 2.0).round();
+        let top = TITLE_HEIGHT + ((height - TITLE_HEIGHT - OPEN.1) / 2.0).round();
+        layout
+            .parts
+            .push((Part::Open, Rect::new(left, top, OPEN.0, OPEN.1)));
+        return;
+    }
+
+    let top = TITLE_HEIGHT + 10.0;
+    let left = RECENT_MARGIN + 10.0;
+    layout
+        .parts
+        .push((Part::Open, Rect::new(left, top, OPEN.0, OPEN.1)));
+    let rows = top + OPEN.1 + 10.0;
+    let room = ((height - RECENT_MARGIN - rows) / RECENT_ROW).max(0.0) as usize;
+
+    for index in 0..shape.recent.min(room) {
+        let row = Rect::new(
+            RECENT_MARGIN,
+            rows + index as f32 * RECENT_ROW,
+            width - 2.0 * RECENT_MARGIN,
+            RECENT_ROW,
+        );
+        layout.parts.push((Part::Recent(index), row));
     }
 }
 
@@ -360,13 +442,7 @@ pub fn layout(shape: &Shape) -> Layout {
     }
 
     match shape.kind {
-        Kind::Empty => {
-            let left = ((width - EMPTY_WIDTH) / 2.0).round();
-            let top = TITLE_HEIGHT + ((height - TITLE_HEIGHT - OPEN.1) / 2.0).round();
-            layout
-                .parts
-                .push((Part::Open, Rect::new(left, top, OPEN.0, OPEN.1)));
-        }
+        Kind::Empty => empty(&mut layout, shape),
         Kind::Opening => {}
         Kind::Video | Kind::Music => {
             let stage = layout.stage;
@@ -420,6 +496,96 @@ pub fn menu_item(menu: Rect, index: usize) -> Rect {
         width,
         MENU.1,
     )
+}
+
+fn height(row: &Row) -> f32 {
+    match row {
+        Row::Heading(_) => HEADING_HEIGHT,
+        Row::Separator => SEPARATOR_HEIGHT,
+        Row::Item { .. } => ITEM_HEIGHT,
+    }
+}
+
+fn content_height(rows: &[Row]) -> f32 {
+    rows.iter().map(height).sum::<f32>() + 2.0 * MENU_PADDING
+}
+
+/// The tracks menu above its button, as tall as its rows, or else as fits under the title bar.
+pub fn tracks_menu(button: Rect, window_height: f32, rows: &[Row]) -> Rect {
+    let bottom = window_height - BAR_HEIGHT - 8.0;
+    let tall = content_height(rows).min(bottom - TITLE_HEIGHT);
+
+    Rect::new(
+        (button.right - TRACKS_WIDTH).max(0.0),
+        bottom - tall,
+        TRACKS_WIDTH,
+        tall,
+    )
+}
+
+/// The part of the menu that its rows show in.
+pub fn tracks_view(menu: Rect) -> Rect {
+    Rect {
+        left: menu.left + MENU_PADDING,
+        top: menu.top + MENU_PADDING,
+        right: menu.right - MENU_PADDING,
+        bottom: menu.bottom - MENU_PADDING,
+    }
+}
+
+/// Where a row of a menu is that is scrolled by `scroll`.
+pub fn tracks_row(menu: Rect, rows: &[Row], index: usize, scroll: f32) -> Rect {
+    let view = tracks_view(menu);
+    let above: f32 = rows[..index].iter().map(height).sum();
+
+    Rect::new(
+        view.left,
+        view.top + above - scroll,
+        view.width(),
+        height(&rows[index]),
+    )
+}
+
+/// The row under a point that can be chosen.
+pub fn tracks_item_at(menu: Rect, rows: &[Row], x: f32, y: f32, scroll: f32) -> Option<usize> {
+    if !tracks_view(menu).contains(x, y) {
+        return None;
+    }
+
+    (0..rows.len()).find(|index| {
+        is_choice(&rows[*index]) && tracks_row(menu, rows, *index, scroll).contains(x, y)
+    })
+}
+
+pub fn is_choice(row: &Row) -> bool {
+    matches!(row, Row::Item { enabled: true, .. })
+}
+
+pub fn clamp_menu_scroll(menu: Rect, rows: &[Row], scroll: f32) -> f32 {
+    scroll.clamp(0.0, (content_height(rows) - menu.height()).max(0.0))
+}
+
+/// The scroll that shows the whole row, moved no more than that. The first choice also shows what
+/// is above it.
+pub fn reveal_row(menu: Rect, rows: &[Row], index: usize, scroll: f32) -> f32 {
+    let top: f32 = rows[..index].iter().map(height).sum();
+    let above = if rows[..index].iter().any(is_choice) {
+        top
+    } else {
+        0.0
+    };
+    let lowest = top + height(&rows[index]) - tracks_view(menu).height();
+
+    clamp_menu_scroll(menu, rows, scroll.clamp(lowest.min(above), above))
+}
+
+/// The choice `step` rows of choices away from `from`, which stays at the ends.
+pub fn next_choice(rows: &[Row], from: usize, step: i32) -> usize {
+    let choices: Vec<usize> = (0..rows.len()).filter(|i| is_choice(&rows[*i])).collect();
+    let at = choices.iter().position(|one| *one >= from).unwrap_or(0) as i32;
+    let at = (at + step).clamp(0, choices.len().saturating_sub(1) as i32);
+
+    choices.get(at as usize).copied().unwrap_or(from)
 }
 
 /// The tooltip of a button: centred over it, within the stage, and above the seek bar.
@@ -495,7 +661,7 @@ mod tests {
             kind: Kind::Video,
             duration: Some(2538.0),
             list,
-            full_screen: false,
+            ..Shape::default()
         })
     }
 
@@ -568,7 +734,7 @@ mod tests {
             kind: Kind::Music,
             duration: Some(247.0),
             list: true,
-            full_screen: false,
+            ..Shape::default()
         };
         let layout = layout(&shape);
 
@@ -709,6 +875,103 @@ mod tests {
         assert_eq!(reveal(list, 2, 27.0, 10), 27.0);
         assert_eq!(row_at(list, LIST_HEADER + 1.0, 54.0, 10), Some(2));
         assert_eq!(row_at(list, 10.0, 54.0, 10), None);
+    }
+
+    fn tracks(count: usize) -> Vec<Row> {
+        let item = |index: usize, enabled: bool| Row::Item {
+            text: format!("Track {index}"),
+            action: Action::Sound(index),
+            on: index == 0,
+            enabled,
+        };
+        let mut rows = vec![Row::Heading("Sound")];
+        rows.extend((0..count).map(|index| item(index, index != 1)));
+        rows.push(Row::Separator);
+        rows.push(item(count, true));
+
+        rows
+    }
+
+    #[test]
+    fn a_long_tracks_menu_stays_under_the_title_bar_and_scrolls_to_every_choice() {
+        let rows = tracks(30);
+
+        for (width, height) in [(MINIMUM.0, MINIMUM.1), (SMALL.0, SMALL.1), (960.0, 2000.0)] {
+            let window = layout(&Shape {
+                width,
+                height,
+                kind: Kind::Video,
+                duration: Some(60.0),
+                tracks: true,
+                ..Shape::default()
+            });
+            let button = window.part(Part::Tracks).unwrap();
+            let menu = tracks_menu(button, height, &rows);
+            assert!(menu.top >= TITLE_HEIGHT && menu.bottom <= height - BAR_HEIGHT);
+            assert!(
+                menu.left >= 0.0 && menu.right <= width,
+                "{menu:?} at {width}"
+            );
+
+            let mut scroll = 0.0;
+
+            for index in (0..rows.len()).filter(|i| is_choice(&rows[*i])) {
+                scroll = reveal_row(menu, &rows, index, scroll);
+                let row = tracks_row(menu, &rows, index, scroll);
+                let view = tracks_view(menu);
+                assert!(row.top >= view.top - 0.1 && row.bottom <= view.bottom + 0.1);
+                let middle = (row.top + row.bottom) / 2.0;
+                let found = tracks_item_at(menu, &rows, row.left + 1.0, middle, scroll);
+                assert_eq!(found, Some(index));
+            }
+        }
+    }
+
+    #[test]
+    fn headings_and_dimmed_rows_are_not_chosen() {
+        // Sound, track 0, track 1 (dimmed), track 2, separator, track 3.
+        let rows = tracks(3);
+        let menu = Rect::new(0.0, 0.0, TRACKS_WIDTH, content_height(&rows));
+
+        for (index, row) in rows.iter().enumerate() {
+            let place = tracks_row(menu, &rows, index, 0.0);
+            let found = tracks_item_at(menu, &rows, place.left + 1.0, place.top + 1.0, 0.0);
+            assert_eq!(found, is_choice(row).then_some(index), "{row:?}");
+        }
+
+        assert_eq!(next_choice(&rows, 0, 0), 1);
+        assert_eq!(next_choice(&rows, 1, 1), 3);
+        assert_eq!(next_choice(&rows, 3, 1), 5);
+        assert_eq!(next_choice(&rows, 5, 1), 5);
+        assert_eq!(next_choice(&rows, 3, -1), 1);
+        assert_eq!(next_choice(&rows, 2, 0), 3);
+    }
+
+    #[test]
+    fn recent_files_fill_the_empty_window_below_its_button() {
+        let window = |height, recent| {
+            layout(&Shape {
+                width: SMALL.0,
+                height,
+                recent,
+                ..Shape::default()
+            })
+        };
+        let rows = |layout: &Layout| {
+            layout
+                .parts
+                .iter()
+                .filter(|(part, _)| matches!(part, Part::Recent(_)))
+                .count()
+        };
+
+        let small = window(SMALL.1, 50);
+        assert_eq!(rows(&small), 4);
+        assert!(small.part(Part::Recent(3)).unwrap().bottom <= SMALL.1);
+        let open = small.part(Part::Open).unwrap();
+        assert!(open.bottom <= small.part(Part::Recent(0)).unwrap().top);
+        assert_eq!(rows(&window(MINIMUM.1, 50)), 3);
+        assert_eq!(rows(&window(900.0, 2)), 2);
     }
 
     #[test]
