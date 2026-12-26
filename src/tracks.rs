@@ -152,7 +152,7 @@ impl PartialEq for Source {
 #[derive(Clone, Debug)]
 pub struct Offer<'a> {
     pub source: &'a Source,
-    /// Text, which Wren can show.
+    /// Text, which Feather can show.
     pub supported: bool,
     /// Flagged as forced or as the default.
     pub flagged: bool,
@@ -268,7 +268,7 @@ pub struct Subtitle {
     pub source: Source,
     pub described: Described,
     pub name: String,
-    /// Text, which Wren can show.
+    /// Text, which Feather can show.
     pub supported: bool,
     pub flagged: bool,
     pub cues: Cues,

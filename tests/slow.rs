@@ -7,7 +7,7 @@ use std::process::Command;
 #[test]
 fn a_slow_decoder_skips_pictures_to_stay_with_the_sound() {
     // Each picture takes 45 ms more, and the file has one every 33 ms.
-    let output = Command::new(env!("CARGO_BIN_EXE_wren"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feather-player"))
         .arg("--self-test")
         .arg(common::media("sync_1080p.mkv"))
         .args(["--seconds", "10", "--slow", "45"])

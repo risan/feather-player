@@ -13,7 +13,7 @@ use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, Multi
 /// A larger subtitle file is refused.
 pub const FILE_LIMIT: u64 = 10 * 1024 * 1024;
 const TOO_LARGE: &str = "This subtitle file is too large (over 10 MB)";
-const UNREADABLE: &str = "Wren cannot read this subtitle file";
+const UNREADABLE: &str = "Feather Player cannot read this subtitle file";
 const NOTHING: &str = "There are no subtitles in this file";
 /// Of one cue.
 const LINES: usize = 8;
@@ -205,7 +205,7 @@ fn ass_text(text: &str) -> Option<Text> {
                 match tag.trim_end() {
                     "i1" => builder.italic(true),
                     "i0" | "i" => builder.italic(false),
-                    // Back to the style, of which Wren knows only that it is upright.
+                    // Back to the style, of which Feather knows only that it is upright.
                     tag if tag.starts_with('r') => {
                         builder.italic(false);
                         drawing = false;
@@ -986,7 +986,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_too_large_or_says_nothing_is_refused() {
-        let folder = std::env::temp_dir().join(format!("wren-subtitle-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("feather-subtitle-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let large = folder.join("large.srt");
         std::fs::write(&large, vec![b'\n'; FILE_LIMIT as usize + 1]).unwrap();

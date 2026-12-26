@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Feather Player: a light video and music player for Windows</title>
+<meta name="description" content="Feather Player is a free video and music player for Windows. It opens at once, plays nearly any file, and plays music in about 7 MB of memory. One small program, nothing to install.">
+<link rel="canonical" href="https://feather.risanb.com/">
+<meta name="theme-color" content="#d3e2ea">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Feather Player">
+<meta property="og:url" content="https://feather.risanb.com/">
+<meta property="og:title" content="Feather Player: a light video and music player for Windows">
+<meta property="og:description" content="Opens at once, plays nearly any file, and plays music in about 7 MB of memory. Free and open source.">
+<meta property="og:image" content="https://feather.risanb.com/img/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A barred feather above the Feather Player window">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Feather Player",
+  "url": "https://feather.risanb.com/",
+  "image": "https://feather.risanb.com/img/og.jpg",
+  "screenshot": "https://feather.risanb.com/img/screenshot.webp",
+  "description": "A free, light video and music player for Windows.",
+  "applicationCategory": "MultimediaApplication",
+  "operatingSystem": "Windows",
+  "softwareVersion": "0.1.0",
+  "downloadUrl": "https://github.com/risan/feather-player/releases/latest/download/feather-player.exe",
+  "license": "https://github.com/risan/feather-player/blob/main/LICENSE",
+  "sameAs": "https://github.com/risan/feather-player",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+}
+</script>
+<link rel="stylesheet" href="/site.css">
+<script src="/feather.js" defer></script>
+<script src="/film.js" defer></script>
+<script src="/player.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="wide top">
+  <a class="brand" href="/"><img src="/favicon.svg" width="32" height="32" alt="">Feather Player</a>
+  <nav aria-label="Site">
+    <a class="extra" href="#weight">Memory</a>
+    <a class="extra" href="#files">Files</a>
+    <a class="extra" href="#keys">Keys</a>
+    <a href="https://github.com/risan/feather-player">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="wide hero">
+    <div id="feather" aria-hidden="true"></div>
+    <h1><span>A</span> <span>video</span> <span>and</span> <span>music</span> <span>player</span> <span>that</span> <span>weighs</span> <span>almost</span> <span>nothing</span></h1>
+    <p class="lead">Feather Player opens at once, plays nearly any file, and stays out of your way. It is free, for Windows 10 and 11.</p>
+    <div class="get">
+      <a class="button" href="https://github.com/risan/feather-player/releases/latest/download/feather-player.exe">
+        <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 20h16"/></svg>
+        Download for Windows
+      </a>
+      <p><b>18 MB</b>, one file, nothing to install.<br><a href="#first">Windows may warn you. Here is why</a></p>
+    </div>
+  </section>
+
+  <section class="wide stage" aria-label="Try the player">
+    <div id="player" tabindex="0" role="group" aria-label="Demo of Feather Player. Space plays, the arrow keys jump, S changes the subtitles.">
+      <noscript><img src="/img/screenshot.webp" width="1482" height="835" alt="Feather Player showing a film of a feather over a lake, with its controls"></noscript>
+    </div>
+    <p class="under">This is a drawing of the player, and it works. Click it, then use the keys. It has no sound.</p>
+  </section>
+
+  <section class="wide split" id="weight">
+    <div class="side">
+      <h2>What it weighs</h2>
+      <p>Private memory of the whole program, in MB. Most of the memory for video belongs to the driver of the graphics card.</p>
+    </div>
+    <div>
+      <table class="weights">
+        <thead><tr><th scope="col">While it</th><th scope="col">Memory</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">waits for a file</th><td style="--mb:4.6">5</td></tr>
+          <tr><th scope="row">plays FLAC</th><td style="--mb:6.0">6</td></tr>
+          <tr><th scope="row">plays MP3</th><td style="--mb:6.6">7</td></tr>
+          <tr><th scope="row">plays 1080p video</th><td style="--mb:46.0">46</td></tr>
+          <tr><th scope="row">plays 4K video</th><td style="--mb:97.8">98</td></tr>
+        </tbody>
+      </table>
+      <p class="note">Measured on Windows 11 with a GeForce RTX 5070 Ti. The window is on the screen 0.03 seconds after a click. 4K changes from run to run, from 86 to 112 MB. Your PC will differ.</p>
+    </div>
+  </section>
+
+  <section class="wide split" id="files">
+    <div class="side">
+      <h2>What it plays</h2>
+      <p>The decoders of FFmpeg are built in. There are no codec packs to look for.</p>
+    </div>
+    <dl class="plays">
+      <div><dt>Video</dt><dd>H.264, HEVC, AV1, VP9, VP8, MPEG-2, MPEG-4, VC-1, ProRes and many older kinds. The graphics card does the work where it can.</dd></div>
+      <div><dt>Music</dt><dd>MP3, AAC, FLAC, Opus, Vorbis, ALAC, WAV, AC-3, DTS, WMA, APE and more, with the cover and the tags.</dd></div>
+      <div><dt>Files</dt><dd>MKV, MP4, MOV, AVI, WebM, TS, M2TS, WMV, FLV, OGG and more. Damaged files play as far as they can.</dd></div>
+      <div><dt>Subtitles</dt><dd>SRT, ASS and WebVTT, inside the file or beside it. Shift them with <kbd>G</kbd> and <kbd>H</kbd> when they come too soon or too late.</dd></div>
+      <div><dt>Not yet</dt><dd>Streams from the web, menus of DVD and Blu-ray, picture subtitles, and the styles of ASS.</dd></div>
+    </dl>
+  </section>
+
+  <section class="wide split" id="keys">
+    <div class="side">
+      <h2>Your hands stay on the keys</h2>
+      <p>The mouse works too: the wheel is the volume, and a double click fills the screen.</p>
+    </div>
+    <ul class="keys">
+      <li><kbd>Space</kbd> Play or pause</li>
+      <li><span><kbd>←</kbd><kbd>→</kbd></span> Jump 5 seconds</li>
+      <li><span><kbd>↑</kbd><kbd>↓</kbd></span> Volume</li>
+      <li><span><kbd>,</kbd><kbd>.</kbd></span> Picture by picture</li>
+      <li><span><kbd>[</kbd><kbd>]</kbd></span> Slower or faster</li>
+      <li><kbd>F</kbd> Full screen</li>
+      <li><kbd>S</kbd> Next subtitles</li>
+      <li><kbd>A</kbd> Next sound track</li>
+      <li><span><kbd>P</kbd><kbd>N</kbd></span> File before or after</li>
+      <li><kbd>L</kbd> Files in the folder</li>
+      <li><kbd>M</kbd> Mute</li>
+      <li><span><kbd>Ctrl</kbd><kbd>O</kbd></span> Open a file</li>
+    </ul>
+  </section>
+
+  <section class="wide split" id="good">
+    <div class="side">
+      <h2>Good to know</h2>
+    </div>
+    <dl class="plays">
+      <div><dt>Picks up again</dt><dd>Long films go on where you stopped. The empty window lists what you played last.</dd></div>
+      <div><dt>Updates</dt><dd>A small button appears when there is a new version. One click installs it. Every update must carry the signature of Feather Player, or it is refused.</dd></div>
+      <div><dt>Privacy</dt><dd>No account and no tracking. Once a day it asks GitHub for the newest version, and you can turn that off.</dd></div>
+      <div><dt>Price</dt><dd>Free, and open source under the MIT license. FFmpeg is included under the LGPL.</dd></div>
+      <div id="first"><dt>First start</dt><dd>Windows may say “Windows protected your PC”, because the program has no paid certificate. Click <b>More info</b>, then <b>Run anyway</b>. To check the file first, compare it with the <a href="https://github.com/risan/feather-player/releases/latest/download/SHA256SUMS.txt">published checksum</a>.</dd></div>
+    </dl>
+  </section>
+</main>
+
+<footer class="wide">
+  <span>Feather Player 0.1.0</span>
+  <nav aria-label="Project">
+    <a href="https://github.com/risan/feather-player#readme">Guide</a>
+    <a href="https://github.com/risan/feather-player/releases">Releases</a>
+    <a href="https://github.com/risan/feather-player/issues">Report a problem</a>
+  </nav>
+</footer>
+</body>
+</html>

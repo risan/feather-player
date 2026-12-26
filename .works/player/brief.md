@@ -1,13 +1,13 @@
-# Wren, a small media player for Windows
+# Feather Player, a small media player for Windows
 Goal: a fast, light and good-looking video and audio player, a successor to Media Player Classic.
-Wren is a working name.
+The user chose the name. It was called Wren before.
 Risk: normal
 
 ## Criteria
 - AC1 H.264, HEVC 10-bit, VP9 and AV1 files play on the graphics card, and other formats fall back to
   the processor. Proven by an integration test that decodes a generated file of each kind.
 - AC2 Sound and picture stay within 40 ms of each other for 60 s, and after 20 seeks. Proven by the
-  clock log of `wren --self-test`.
+  clock log of `feather-player --self-test`.
 - AC3 Private working set is 20 MB or less with an empty window and while music plays. Proven by
   `scripts/measure.ps1`. Video has no fixed limit: the script reports it for 1080p and 4K.
 - AC4 The window is on screen within 200 ms of a warm start. Proven by `scripts/measure.ps1`.
@@ -32,7 +32,7 @@ it by trimming the working set: the pages come back and playback can stutter.
 ## Decisions
 - Rust, with a C layer in `native/` for FFmpeg: this PC has no libclang for bindings, and a small C API
   keeps FFmpeg's structs out of Rust. (agent)
-- FFmpeg 9.1, LGPL, as DLLs next to the program. Trim our own build in slice 5. (agent)
+- FFmpeg 9.1, LGPL, our own static build inside the program. (agent)
 - Drawing with the D3D11 video processor and Direct2D on one device. No UI toolkit: it costs more
   memory than the whole goal. (agent)
 - WASAPI shared mode. The sound clock leads and the picture follows. (agent)
@@ -44,9 +44,9 @@ it by trimming the working set: the pages come back and playback can stutter.
   agent)
 
 ## Slices
-1. wren, `feat/playback`: open, decode, sound, picture, clock, seek, keyboard (after: none)
-2. wren, `feat/controls`: the designed controls, full screen, playlist of the folder (after: 1)
-3. wren, `feat/tracks`: subtitles, track choice, settings, resume (after: 2)
-4. wren, `feat/access`: names and states of the controls for screen readers (UI Automation), Windows
+1. feather, `feat/playback`: open, decode, sound, picture, clock, seek, keyboard (after: none)
+2. feather, `feat/controls`: the designed controls, full screen, playlist of the folder (after: 1)
+3. feather, `feat/tracks`: subtitles, track choice, settings, resume (after: 2)
+4. feather, `feat/access`: names and states of the controls for screen readers (UI Automation), Windows
    high contrast and text size (after: 3)
-5. wren, `feat/release`: small FFmpeg build, icon, file types, updates, measured release (after: 1)
+5. feather, `feat/release`: see `../release/brief.md` (after: 3)

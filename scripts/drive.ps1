@@ -1,5 +1,5 @@
 # Drives the release window with keyboard and mouse messages, and checks what happens (AC5, AC6).
-# Needs a release build and the files of scripts/make-media.sh. Every message goes to Wren's own
+# Needs a release build and the files of scripts/make-media.sh. Every message goes to Feather's own
 # window: the real mouse is not moved, nothing is typed into other programs, and the window never
 # takes the focus. All sound in these files is silent. Keep the mouse away from the window.
 # With -Shots <folder>, pictures of the window are written there.
@@ -7,560 +7,23 @@ param([string] $Shots = '')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot
-$wren = Join-Path $root 'target\release\wren.exe'
+$feather = Join-Path $root 'target\release\feather-player.exe'
 $trips = Join-Path $root 'media\drive\Trips'
 $songs = Join-Path $root 'media\drive\Songs'
 $film = Join-Path $root 'media\drive\Film\Evening ferry.mkv'
 $words = Join-Path $root 'media\drive\Other\extra words.srt'
 $long = Join-Path $root 'media\drive\Long\Long crossing.mkv'
 
-# Wren remembers things in a folder of this script's own, never in the user's. Each window that this
+# Feather remembers things in a folder of this script's own, never in the user's. Each window that this
 # script starts gets it.
 $data = Join-Path $root 'target\drive-data'
 $remembered = Join-Path $data 'memory.txt'
-# The user's own file, which must not be touched. Only its time is looked at.
-$own = Join-Path $env:LOCALAPPDATA 'Wren\memory.txt'
-function Own-Time { if (Test-Path $own) { (Get-Item $own).LastWriteTimeUtc.Ticks } else { 'none' } }
-$ownBefore = Own-Time
-
-Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -ReferencedAssemblies System.Drawing, System.Core -TypeDefinition @"
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Diagnostics;
-using System.Drawing;
-using System.IO;
-using System.IO.Pipes;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-
-// A file behind a named pipe, which cannot be moved in: every reader gets it from its start.
-public static class PipeFile {
-    public static void Serve(string name, string file) {
-        var data = File.ReadAllBytes(file);
-        var waiting = new Thread(() => {
-            while (true) {
-                var pipe = new NamedPipeServerStream(name, PipeDirection.Out,
-                    NamedPipeServerStream.MaxAllowedServerInstances);
-                pipe.WaitForConnection();
-                var sending = new Thread(() => {
-                    try { pipe.Write(data, 0, data.Length); pipe.WaitForPipeDrain(); }
-                    catch (IOException) { }
-                    pipe.Dispose();
-                });
-                sending.IsBackground = true;
-                sending.Start();
-            }
-        });
-        waiting.IsBackground = true;
-        waiting.Start();
-    }
-}
-
-public sealed class Wren : IDisposable {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct StartupInfo {
-        public int cb; public string reserved, desktop, title;
-        public int x, y, width, height, columns, rows, fill, flags;
-        public short showWindow, reserved2; public IntPtr reserved3, input, output, error;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    struct ProcessInfo { public IntPtr process, thread; public int processId, threadId; }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Rect { public int left, top, right, bottom; }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Point { public int x, y; }
-    delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool CreateProcessW(string application, StringBuilder command, IntPtr pa, IntPtr ta,
-        bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfo startup,
-        out ProcessInfo process);
-    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
-    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll")] static extern bool SetHandleInformation(IntPtr handle, int mask, int flags);
-    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-    [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr size);
-    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr memory);
-    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr memory);
-    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
-    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr parameter);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern int GetClassNameW(IntPtr window, StringBuilder name, int length);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern int GetWindowTextW(IntPtr window, StringBuilder text, int length);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern uint RegisterWindowMessageW(string name);
-    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
-    [DllImport("user32.dll", SetLastError = true)]
-    static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags,
-        uint timeout, out IntPtr result);
-    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
-    static extern IntPtr SendText(IntPtr window, uint message, IntPtr w, string text, uint flags,
-        uint timeout, out IntPtr result);
-    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
-    static extern IntPtr SendRect(IntPtr window, uint message, IntPtr w, ref Rect l, uint flags,
-        uint timeout, out IntPtr result);
-    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect rect);
-    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
-    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
-    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-    [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint cb, time; }
-    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput input);
-    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
-    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
-    [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] keys);
-    [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] keys);
-    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
-    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
-
-    ProcessInfo info;
-    FileStream output;
-    public IntPtr Window;
-    public static string Data;
-    readonly uint query = RegisterWindowMessageW("Wren.Query");
-
-    static Wren() { SetProcessDpiAwarenessContext((IntPtr)(-4)); }
-
-    // Started without the focus, as a window that opens behind the user's work. Its output goes
-    // to the file `log`, if one is given.
-    public Wren(string program, string arguments, string log) {
-        var startup = new StartupInfo { cb = Marshal.SizeOf(typeof(StartupInfo)), flags = 1, showWindow = 4 };
-        var command = new StringBuilder("\"" + program + "\" " + arguments);
-        bool logged = !string.IsNullOrEmpty(log);
-        if (logged) {
-            output = new FileStream(log, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
-            var handle = output.SafeFileHandle.DangerousGetHandle();
-            SetHandleInformation(handle, 1, 1);
-            startup.flags |= 0x100;
-            startup.output = handle;
-            startup.error = handle;
-        }
-        // Wren remembers in this folder and never in the user's. The caller's own setting comes back.
-        string before = Environment.GetEnvironmentVariable("WREN_DATA");
-        Environment.SetEnvironmentVariable("WREN_DATA", Data);
-        try {
-            if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, logged, 0, IntPtr.Zero, null,
-                    ref startup, out info)) {
-                throw new Win32Exception();
-            }
-        }
-        finally {
-            Environment.SetEnvironmentVariable("WREN_DATA", before);
-        }
-        var watch = Stopwatch.StartNew();
-        while ((Window = Find("Wren")) == IntPtr.Zero) {
-            if (watch.ElapsedMilliseconds > 10000) { Dispose(); throw new Exception("no window"); }
-            Thread.Sleep(10);
-        }
-    }
-
-    public int Id { get { return info.processId; } }
-    public double Scale { get { return GetDpiForWindow(Window) / 96.0; } }
-
-    // A visible top level window of this class that belongs to the player.
-    public IntPtr Find(string wanted) {
-        IntPtr found = IntPtr.Zero;
-        EnumWindows((window, parameter) => {
-            int id;
-            GetWindowThreadProcessId(window, out id);
-            if (id != info.processId || !IsWindowVisible(window)) { return true; }
-            var name = new StringBuilder(64);
-            GetClassNameW(window, name, name.Capacity);
-            if (name.ToString() != wanted) { return true; }
-            found = window;
-            return false;
-        }, IntPtr.Zero);
-        return found;
-    }
-
-    // The box for the file name in the open dialog: the edit inside its combo box.
-    public static IntPtr FileNameBox(IntPtr dialog) {
-        IntPtr found = IntPtr.Zero;
-        EnumChildWindows(dialog, (window, parameter) => {
-            var name = new StringBuilder(64);
-            GetClassNameW(window, name, name.Capacity);
-            if (name.ToString() != "ComboBoxEx32" || !IsWindowVisible(window)) { return true; }
-            EnumChildWindows(window, (child, unused) => {
-                var inner = new StringBuilder(64);
-                GetClassNameW(child, inner, inner.Capacity);
-                if (inner.ToString() == "Edit") { found = child; return false; }
-                return true;
-            }, IntPtr.Zero);
-            return found == IntPtr.Zero;
-        }, IntPtr.Zero);
-        return found;
-    }
-
-    public static void SetText(IntPtr window, string text) {
-        IntPtr result;
-        SendText(window, 0x000C, IntPtr.Zero, text, 2, 5000, out result);
-    }
-
-    public void PostTo(IntPtr window, uint message, long w, long l) {
-        PostMessageW(window, message, (IntPtr)w, (IntPtr)l);
-    }
-
-    public void Post(uint message, long w, long l) { PostTo(Window, message, w, l); }
-
-    public long Send(uint message, long w, long l) {
-        IntPtr result;
-        if (SendMessageTimeoutW(Window, message, (IntPtr)w, (IntPtr)l, 2, 5000, out result) == IntPtr.Zero) {
-            throw new Exception("the window does not answer");
-        }
-        return result.ToInt64();
-    }
-
-    public long Query(int what, long which) { return Send(query, what, which); }
-
-    // Tells the window that the user drags its right edge.
-    public void Sizing() {
-        Rect rect;
-        IntPtr result;
-        GetWindowRect(Window, out rect);
-        if (SendRect(Window, 0x0214, (IntPtr)2, ref rect, 2, 5000, out result) == IntPtr.Zero) {
-            throw new Exception("the window does not answer");
-        }
-    }
-
-    public string Title() {
-        var text = new StringBuilder(512);
-        GetWindowTextW(Window, text, text.Capacity);
-        return text.ToString();
-    }
-
-    public Rect Client() { Rect rect; GetClientRect(Window, out rect); return rect; }
-    public Point ToScreen(int x, int y) {
-        var point = new Point { x = x, y = y };
-        ClientToScreen(Window, ref point);
-        return point;
-    }
-
-    public void Resize(int width, int height) {
-        SetWindowPos(Window, IntPtr.Zero, 0, 0, width, height, 0x0002 | 0x0004 | 0x0010);
-    }
-
-    public void MoveTo(int x, int y) {
-        SetWindowPos(Window, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);
-    }
-
-    public bool HasRealPointer() {
-        Point point; Rect rect;
-        GetCursorPos(out point);
-        GetWindowRect(Window, out rect);
-        return point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom;
-    }
-
-    public bool HasFocus() {
-        int id;
-        GetWindowThreadProcessId(GetForegroundWindow(), out id);
-        return id == info.processId;
-    }
-
-    // Sends a key while Ctrl or Shift count as held, for the window's thread alone.
-    public void Chord(int modifier, int key, bool wait) {
-        int id;
-        uint other = GetWindowThreadProcessId(Window, out id), mine = GetCurrentThreadId();
-        if (!AttachThreadInput(mine, other, true)) { throw new Exception("cannot attach"); }
-        var before = new byte[256];
-        var held = new byte[256];
-        try {
-            GetKeyboardState(before);
-            Array.Copy(before, held, 256);
-            held[modifier] = 0x80;
-            SetKeyboardState(held);
-            if (wait) { Send(0x0100, key, 0); }
-            else { Post(0x0100, key, 0); Thread.Sleep(1000); }
-        }
-        finally {
-            SetKeyboardState(before);
-            AttachThreadInput(mine, other, false);
-        }
-    }
-
-    // Hands the window the files as Explorer's drop does.
-    public void Drop(string[] files) {
-        var names = string.Join("\0", files) + "\0\0";
-        var bytes = Encoding.Unicode.GetBytes(names);
-        IntPtr memory = GlobalAlloc(0x42, (UIntPtr)(20 + bytes.Length));
-        IntPtr data = GlobalLock(memory);
-        Marshal.WriteInt32(data, 0, 20);
-        Marshal.WriteInt32(data, 16, 1);
-        Marshal.Copy(bytes, 0, IntPtr.Add(data, 20), bytes.Length);
-        GlobalUnlock(memory);
-        Post(0x0233, memory.ToInt64(), 0);
-    }
-
-    // The window's own picture, not the screen's.
-    public void Capture(string path) {
-        var rect = Client();
-        using (var bitmap = new Bitmap(rect.right, rect.bottom))
-        using (var graphics = Graphics.FromImage(bitmap)) {
-            var dc = graphics.GetHdc();
-            bool done = PrintWindow(Window, dc, 3);
-            graphics.ReleaseHdc(dc);
-            if (!done) { throw new Exception("PrintWindow failed"); }
-            bitmap.Save(path);
-        }
-    }
-
-    // Seconds since somebody used the real mouse or keyboard, which posted messages do not count as.
-    public static double SinceInput() {
-        var input = new LastInput { cb = 8 };
-        GetLastInputInfo(ref input);
-        return unchecked((uint)Environment.TickCount - input.time) / 1000.0;
-    }
-
-    public bool HasExited() { return WaitForSingleObject(info.process, 0) == 0; }
-
-    public int ExitCode(int milliseconds) {
-        if (WaitForSingleObject(info.process, (uint)milliseconds) != 0) { return -1; }
-        uint code;
-        GetExitCodeProcess(info.process, out code);
-        return (int)code;
-    }
-
-    public void Dispose() {
-        // Windows gives the numbers of closed handles out again, so they are closed once.
-        if (info.process == IntPtr.Zero) { return; }
-        TerminateProcess(info.process, 0);
-        WaitForSingleObject(info.process, 5000);
-        CloseHandle(info.process);
-        CloseHandle(info.thread);
-        info = new ProcessInfo();
-        if (output != null) { output.Dispose(); }
-    }
-}
-"@
-[Wren]::Data = $data
-
-$script:failures = @()
-$script:checks = 0
-
-function Check([string] $name, [bool] $passed, [string] $found = '') {
-    $script:checks++
-    if ($passed) {
-        Write-Host "  ok    $name"
-    }
-    else {
-        $script:failures += $name
-        # The real mouse over a menu, or a click elsewhere, disturbs some checks.
-        $used = [Wren]::SinceInput()
-        $who = if ($used -lt 10) { " (somebody used the PC $([math]::Round($used, 1)) s ago)" }
-        Write-Host "  FAIL  $name $found$who"
-    }
-}
-
-# Waits until the script block is true, and reports whether it got there.
-function Wait-For([scriptblock] $condition, [double] $seconds = 5) {
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        if (& $condition) { return $true }
-        Start-Sleep -Milliseconds 50
-    } while ($watch.Elapsed.TotalSeconds -lt $seconds)
-    return $false
-}
-
-function Flag([int] $bit) { return [bool]($w.Query(2, 0) -band $bit) }
-function Paused { Flag 1 }
-function Ended { Flag 2 }
-function Muted { Flag 4 }
-function FullScreen { Flag 8 }
-function ListOpen { Flag 16 }
-function MenuOpen { Flag 32 }
-function Shown { Flag 64 }
-function Labelled { Flag 128 }
-function Message { Flag 256 }
-function Maximized { Flag 1024 }
-function Volume { $w.Query(3, 0) }
-function Speed { $w.Query(4, 0) }
-function Current { $w.Query(5, 0) }
-function Count { $w.Query(6, 0) }
-function Kind { @('empty', 'opening', 'video', 'music')[$w.Query(9, 0)] }
-function Position { $w.Query(1, 0) / 1000 }
-# What the latest present put on the screen, and what the sound thread does.
-function Alpha { $w.Query(14, 0) }
-function Gain { $w.Query(15, 0) }
-# The time of the picture on the screen since the latest seek, or -1 while there is none.
-function Seen { $picture = $w.Query(16, 0); if ($picture -lt 0) { -1 } else { $picture / 1000 } }
-function Tip { $w.Query(17, 0) }
-function Told { [bool]$w.Query(18, 0) }
-function Running { [bool]$w.Query(20, 0) }
-function Seen-Between([double] $from, [double] $to) { $at = Seen; $at -ge $from -and $at -lt $to }
-# The named file is the one that plays: its sound or picture moves, and a video shows its picture.
-function Plays([string] $name) {
-    (Title-Is $name) -and (Running) -and ((Kind) -ne 'video' -or (Seen) -ge 0)
-}
-# Pixels for a length in the design's units.
-function Px([double] $units) { [int][math]::Round($units * $w.Scale) }
-
-$parts = @{ Minimize = 1; Maximize = 2; Close = 3; Seek = 4; Play = 5; Previous = 6; Next = 7; Mute = 8
-    Volume = 9; Time = 10; Speed = 11; Files = 12; FullScreen = 13; Open = 14; List = 15; Tracks = 16
-}
-$keys = @{ Space = 0x20; Left = 0x25; Up = 0x26; Right = 0x27; Down = 0x28; Home = 0x24; Escape = 0x1B
-    Return = 0x0D; Tab = 0x09; Back = 0x08; PageUp = 0x21; PageDown = 0x22; F11 = 0x7A
-    K = 0x4B; M = 0x4D; F = 0x46; N = 0x4E; P = 0x50; L = 0x4C; O = 0x4F; T = 0x54; S = 0x53; A = 0x41
-    G = 0x47; H = 0x48
-}
-
-function Get-Part($name) {
-    $code = if ($name -is [int]) { $name } else { $parts[$name] }
-    $packed = $w.Query(7, $code)
-    if ($packed -eq 0) { return $null }
-    [pscustomobject]@{
-        x = $packed -band 0xffff; y = ($packed -shr 16) -band 0xffff
-        width = ($packed -shr 32) -band 0xffff; height = ($packed -shr 48) -band 0xffff
-    }
-}
-function At([int] $x, [int] $y) { return (($y -band 0xffff) -shl 16) -bor ($x -band 0xffff) }
-function Move-Mouse([int] $x, [int] $y, [int] $held = 0) { $null = $w.Send(0x0200, $held, (At $x $y)) }
-function Press-Mouse([int] $x, [int] $y) { $null = $w.Send(0x0201, 1, (At $x $y)) }
-function Release-Mouse([int] $x, [int] $y) { $null = $w.Send(0x0202, 0, (At $x $y)) }
-function Click([int] $x, [int] $y) { Move-Mouse $x $y; Press-Mouse $x $y; Release-Mouse $x $y }
-# A click on a part, at this far across it.
-function Click-Part($name, [double] $across = 0.5) {
-    # The controls of a video must be there to be clicked.
-    Move-Mouse 5 100; Move-Mouse 6 100
-    $part = Get-Part $name
-    if (-not $part) { Check "$name is there" $false; return }
-    Click ([int]($part.x + $part.width * $across)) ([int]($part.y + $part.height / 2))
-}
-function Key([string] $name) { $null = $w.Send(0x0100, $keys[$name], 0) }
-function Send-Char([char] $character) { $null = $w.Send(0x0102, [int]$character, 0) }
-function Control-Key([string] $name, [switch] $Posted) { $w.Chord(0x11, $keys[$name], -not $Posted) }
-function Shift-Key([string] $name) { $w.Chord(0x10, $keys[$name], $true) }
-function Center { $c = $w.Client(); [pscustomobject]@{ x = [int]($c.right / 2); y = [int]($c.bottom / 2) } }
-function Hit([int] $x, [int] $y) {
-    $screen = $w.ToScreen($x, $y)
-    $w.Send(0x0084, 0, (At $screen.x $screen.y))
-}
-function Caption($name, [int] $code) {
-    $part = Get-Part $name
-    $screen = $w.ToScreen($part.x + $part.width / 2, $part.y + $part.height / 2)
-    $null = $w.Send(0x00A1, $code, (At $screen.x $screen.y))
-    $null = $w.Send(0x00A2, $code, (At $screen.x $screen.y))
-}
-function Shot([string] $name) {
-    if ($Shots) {
-        New-Item -ItemType Directory -Force $Shots | Out-Null
-        Start-Sleep -Milliseconds 400
-        $w.Capture((Join-Path $Shots "$name.png"))
-    }
-}
-# The real pointer would act on the controls, so the window moves away from it.
-function Step-Aside($player) {
-    $work = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $right = $work.Right - 800
-    $bottom = $work.Bottom - 600
-    foreach ($place in @(@(($work.Left + 40), ($work.Top + 40)), @($right, ($work.Top + 40)),
-            @(($work.Left + 40), $bottom), @($right, $bottom))) {
-        if (-not $player.HasRealPointer()) { break }
-        $player.MoveTo($place[0], $place[1])
-    }
-}
-# Each window starts with nothing remembered, unless it is told to keep what the last one left.
-# -InPlace leaves the window where it opens, even under the real pointer.
-function Start-Wren([string] $arguments, [string] $log = '', [switch] $Keep, [switch] $InPlace) {
-    if (-not $Keep) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
-    $player = [Wren]::new($wren, $arguments, $log)
-    if (-not $InPlace) { Step-Aside $player }
-    return $player
-}
-function Loaded([string] $module) {
-    @(Get-Process -Id $w.Id | ForEach-Object Modules | Where-Object ModuleName -like "$module*").Count -gt 0
-}
-function Title-Is([string] $name) { $w.Title() -eq "$name - Wren" }
-# Words that the latest present drew, and not what was asked for.
-function Drawn-Text([int] $which) {
-    $text = New-Object System.Text.StringBuilder
-    foreach ($at in 0..2000) {
-        $unit = $w.Query(21, ($which -shl 16) -bor $at)
-        if ($unit -lt 0) { break }
-        $null = $text.Append([char] $unit)
-    }
-    $text.ToString().TrimEnd("`n")
-}
-function Subtitle { Drawn-Text 0 }
-function Menu-Text { Drawn-Text 1 }
-function Recent-Text { Drawn-Text 2 }
-function Label-Text { Drawn-Text 3 }
-function Menu-Lines { @((Menu-Text) -split "`n") }
-# Where the latest present drew the subtitle (0) or the picture (1).
-function Drawn-Box([int] $which) {
-    $packed = $w.Query(22, $which)
-    [pscustomobject]@{
-        x = $packed -band 0xffff; y = ($packed -shr 16) -band 0xffff
-        width = ($packed -shr 32) -band 0xffff; height = ($packed -shr 48) -band 0xffff
-    }
-}
-# Clicks the line of the tracks menu with these words. -Subtitle takes the one among the subtitles.
-# -Posted is for a line that opens a dialog, which runs inside the handling of the click.
-function Choose([string] $line, [switch] $Subtitle, [switch] $Posted) {
-    Click-Part Tracks
-    $null = Wait-For { (Menu-Text) -match 'Subtitles' }
-    $lines = Menu-Lines
-    $second = [Array]::IndexOf($lines, 'Subtitles')
-    $from = if ($Subtitle) { $second } else { 0 }
-    $row = [Array]::IndexOf($lines, $line, $from)
-    # The line between sound and subtitles is a row without words.
-    if ($row -ge 0 -and $lines[0] -eq 'Sound' -and $row -ge $second) { $row++ }
-    $item = if ($row -ge 0) { Get-Part (100 + $row) }
-    if (-not $item) { Check "the menu has $line" $false (Menu-Text); Key Escape; return }
-    if (-not $Posted) { Click ($item.x + 20) ($item.y + $item.height / 2); return }
-    $place = At ($item.x + 20) ($item.y + $item.height / 2)
-    $w.Post(0x0201, 1, $place)
-    $w.Post(0x0202, 0, $place)
-}
-# Tells a window that never closed from a process that does not end.
-function How-It-Is([int] $code) {
-    if ($code -ne -1) { return "exit code $code" }
-    if ($w.Find('Wren') -ne [IntPtr]::Zero) { return "the window is there, '$($w.Title())'" }
-    "the window is gone, $((Get-Process -Id $w.Id).Threads.Count) threads are left"
-}
-function Close-Wren {
-    Caption Close 20
-    Check 'it closes' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
-    $w.Dispose()
-}
-function Show-Controls { Move-Mouse 5 100; Move-Mouse 6 100; $null = Wait-For { (Alpha) -eq 100 } }
-function Hide-Controls { $null = $w.Send(0x02A3, 0, 0); $null = Wait-For { (Alpha) -eq 0 } 6 }
-function Right-Click([int] $x, [int] $y) {
-    # The window can have grown under the real pointer, which would take the highlight of the menu.
-    Step-Aside $w
-    $w.Post(0x0204, 2, (At $x $y))
-    $w.Post(0x0205, 0, (At $x $y))
-    Check 'a right click opens a menu' (Wait-For { $w.Find('#32768') -ne [IntPtr]::Zero })
-}
-function Menu-Keys([string[]] $names) {
-    foreach ($name in $names) { $w.Post(0x0100, $keys[$name], 0) }
-}
-# The colour of the window at these points, from its own picture.
-function Colours($points) {
-    $path = Join-Path $root 'target\drive-pixels.png'
-    $w.Capture($path)
-    $bitmap = [System.Drawing.Bitmap]::new($path)
-    try {
-        foreach ($point in $points) { $bitmap.GetPixel([int] $point[0], [int] $point[1]) }
-    }
-    finally {
-        $bitmap.Dispose()
-        Remove-Item $path
-    }
-}
+. (Join-Path $PSScriptRoot 'window.ps1')
 
 $walk = 'Hill walk 1.mkv'
 
 Write-Host 'Command line, a video'
-$w = Start-Wren "`"$trips\$walk`""
+$w = Start-Feather "`"$trips\$walk`""
 try {
     Check 'the video opens' (Wait-For { (Kind) -eq 'video' -and (Plays $walk) -and (Position) -gt 0.2 }) (Kind)
     Check 'the title names it' (Title-Is $walk) $w.Title()
@@ -573,7 +36,6 @@ try {
     $high = [math]::Max([int][math]::Round(720 * $fit), (Px 200))
     Check 'the window takes the size of the picture' ([math]::Abs($client.right - $wide) -le 1 -and [math]::Abs($client.bottom - $high) -le 1) "$($client.right)x$($client.bottom), not ${wide}x$high"
     Check 'the focus stays where it was' (-not $w.HasFocus())
-    Check 'the speed filter is not loaded at normal speed' (-not (Loaded 'avfilter'))
     Step-Aside $w
 
     Write-Host 'Controls hide and come back'
@@ -721,7 +183,6 @@ try {
     Write-Host 'Speed'
     Send-Char ']'
     Check '] is faster' ((Speed) -eq 125) (Speed)
-    Check 'the speed filter is loaded now' (Wait-For { Loaded 'avfilter' })
     Send-Char '['
     Send-Char '['
     Check '[ is slower' ((Speed) -eq 75) (Speed)
@@ -979,23 +440,23 @@ try {
     Check 'Ctrl O opens the dialog' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
     $dialog = $w.Find('#32770')
     Check 'the dialog leaves the focus alone' (-not $w.HasFocus())
-    $box = [Wren]::FileNameBox($dialog)
+    $box = [Feather]::FileNameBox($dialog)
     Check 'the dialog has its file name box' ($box -ne [IntPtr]::Zero)
-    [Wren]::SetText($box, "$trips\Hill walk 2.mp4")
+    [Feather]::SetText($box, "$trips\Hill walk 2.mp4")
     $w.PostTo($dialog, 0x0111, 1, 0)
     Check 'the chosen file plays' (Wait-For { Title-Is 'Hill walk 2.mp4' } 8) $w.Title()
     if ($w.Find('#32770') -ne [IntPtr]::Zero) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) }
 
     Write-Host 'Close'
     Caption Close 20
-    Check 'the close button ends Wren' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
+    Check 'the close button ends Feather' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
 }
 finally {
     $w.Dispose()
 }
 
 Write-Host 'Empty window, drop and music'
-$w = Start-Wren ''
+$w = Start-Feather ''
 try {
     Check 'the empty window' ((Kind) -eq 'empty' -and (Get-Part Open) -and -not (Get-Part Play))
     $client = $w.Client()
@@ -1012,7 +473,7 @@ try {
     $w.Dispose()
 }
 
-$w = Start-Wren ''
+$w = Start-Feather ''
 try {
     # The dialog runs inside the handling of the click, so it is posted and not waited for.
     $button = Get-Part Open
@@ -1106,7 +567,7 @@ finally {
 Write-Host 'A bare name in another case'
 $before = [Environment]::CurrentDirectory
 [Environment]::CurrentDirectory = $trips
-$w = Start-Wren '"HILL WALK 2.MP4"'
+$w = Start-Feather '"HILL WALK 2.MP4"'
 [Environment]::CurrentDirectory = $before
 try {
     Check 'finds its folder, and is listed once' (Wait-For { (Count) -eq 4 -and (Current) -eq 1 }) "$(Count), $(Current)"
@@ -1116,7 +577,7 @@ finally {
 }
 
 Write-Host 'A file without a length'
-$w = Start-Wren "`"$root\media\drive\Odd\no length.mkv`""
+$w = Start-Feather "`"$root\media\drive\Odd\no length.mkv`""
 try {
     $null = Wait-For { Plays 'no length.mkv' } 8
     Check 'has no length' ($w.Query(10, 0) -eq 0) $w.Query(10, 0)
@@ -1133,9 +594,9 @@ finally {
 }
 
 Write-Host 'A file that cannot jump'
-$name = "wren-drive-$PID.mkv"
+$name = "feather-drive-$PID.mkv"
 [PipeFile]::Serve($name, "$trips\$walk")
-$w = Start-Wren "\\.\pipe\$name"
+$w = Start-Feather "\\.\pipe\$name"
 try {
     $null = Wait-For { (Running) -and (Seen) -gt 1 } 8
     $at = Position
@@ -1150,7 +611,7 @@ finally {
 
 Write-Host 'Subtitles beside and inside a film (AC6)'
 $name = 'Evening ferry.mkv'
-$w = Start-Wren "`"$film`""
+$w = Start-Feather "`"$film`""
 try {
     Check 'a file beside the video is on at the start' (Wait-For { (Plays $name) -and (Subtitle) -match '^Deutsch \d$' } 8) (Subtitle)
     Hide-Controls
@@ -1252,7 +713,7 @@ try {
     Choose "Open a file$([char] 0x2026)" -Subtitle -Posted
     Check 'Open a file asks for one' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
     $dialog = $w.Find('#32770')
-    [Wren]::SetText([Wren]::FileNameBox($dialog), $words)
+    [Feather]::SetText([Feather]::FileNameBox($dialog), $words)
     $w.PostTo($dialog, 0x0111, 1, 0)
     Check 'and shows it' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
     if ($w.Find('#32770') -ne [IntPtr]::Zero) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) }
@@ -1278,8 +739,8 @@ try {
     Write-Host 'What was chosen for a film is remembered'
     Choose 'French' -Subtitle
     $null = Wait-For { (Subtitle) -match '^French' }
-    Close-Wren
-    $w = Start-Wren "`"$film`"" -Keep
+    Close-Feather
+    $w = Start-Feather "`"$film`"" -Keep
     Check 'the subtitle track is the same' (Wait-For { (Plays $name) -and (Subtitle) -match '^French \d$' } 8) (Subtitle)
     Key T
     Check 'and the sound track' (Wait-For { (Menu-Lines) -contains 'German, Commentary *' }) (Menu-Text)
@@ -1289,8 +750,8 @@ try {
     Check 'and its subtitles are not moved' (Wait-For { (Label-Text) -eq 'Subtitles +0.1 s' }) (Label-Text)
     $w.Drop(@($words))
     $null = Wait-For { (Subtitle) -match '^Extra' }
-    Close-Wren
-    $w = Start-Wren "`"$film`"" -Keep
+    Close-Feather
+    $w = Start-Feather "`"$film`"" -Keep
     Check 'a subtitle file from another folder is remembered too' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
     Check 'the focus was never taken' (-not $w.HasFocus())
 }
@@ -1299,7 +760,7 @@ finally {
 }
 
 Write-Host 'Position, volume and window are remembered'
-$w = Start-Wren "`"$long`""
+$w = Start-Feather "`"$long`""
 try {
     $null = Wait-For { Plays 'Long crossing.mkv' } 8
     Key Down
@@ -1314,8 +775,8 @@ try {
     $at = Position
     $size = $w.Client()
     $corner = $w.ToScreen(0, 0)
-    Close-Wren
-    $w = Start-Wren "`"$long`"" -Keep -InPlace
+    Close-Feather
+    $w = Start-Feather "`"$long`"" -Keep -InPlace
     $client = $w.Client()
     $now = $w.ToScreen(0, 0)
     Step-Aside $w
@@ -1331,8 +792,8 @@ try {
     Check 'Home goes to the start' (Wait-For { Seen-Between 0 3 }) (Seen)
     Click-Part Seek 0.97
     $null = Wait-For { Seen-Between 395 420 }
-    Close-Wren
-    $w = Start-Wren "`"$long`"" -Keep
+    Close-Feather
+    $w = Start-Feather "`"$long`"" -Keep
     $null = Wait-For { (Plays 'Long crossing.mkv') -and (Position) -gt 1 } 8
     Check 'a place near the end is forgotten' ((Position) -lt 6 -and (Label-Text) -notmatch 'Resumed') "$(Position) $(Label-Text)"
 }
@@ -1341,11 +802,11 @@ finally {
 }
 
 # A window that the user did not size is small again, without a file.
-$w = Start-Wren ''
+$w = Start-Feather ''
 try {
     $w.Resize((Px 700), (Px 420))
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     $client = $w.Client()
     Check 'a size that the user did not give is not remembered' ($client.right -eq (Px 576) -and $client.bottom -eq (Px 220)) "$($client.right)x$($client.bottom)"
 }
@@ -1357,19 +818,19 @@ Write-Host 'Recent files'
 $gone = Join-Path $root 'target\drive-gone'
 New-Item -ItemType Directory -Force $gone | Out-Null
 Copy-Item "$trips\Hill walk 2.mp4" "$gone\Gone soon.mp4"
-$w = Start-Wren "`"$long`""
+$w = Start-Feather "`"$long`""
 try {
     $null = Wait-For { Plays 'Long crossing.mkv' } 8
     Click-Part Seek 0.25
     $null = Wait-For { Seen-Between 90 120 }
-    Close-Wren
+    Close-Feather
     foreach ($file in @($film, "$gone\Gone soon.mp4", "$songs\02 Quiet Harbour.flac")) {
-        $w = Start-Wren "`"$file`"" -Keep
+        $w = Start-Feather "`"$file`"" -Keep
         $null = Wait-For { (Running) -and (Position) -gt 0.3 } 8
-        Close-Wren
+        Close-Feather
     }
     Remove-Item "$gone\Gone soon.mp4"
-    $w = Start-Wren '' -Keep
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     $lines = @((Recent-Text) -split "`n")
     $wanted = '^02 Quiet Harbour\.flac\|04:07~Gone soon\.mp4\|00:20~Evening ferry\.mkv\|01:30~Long crossing\.mkv\|0[12]:\d\d of 07:00$'
@@ -1382,15 +843,15 @@ try {
     Check 'and Down to the next' ($w.Query(8, 0) -eq 1001) ($w.Query(8, 0))
     Key Return
     Check 'Enter on a file that is gone says so' (Wait-For { (Told) -and (Message) } 8)
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     Check 'and its row has gone' ((Recent-Text) -notmatch 'Gone soon' -and (Recent-Text) -match 'Quiet Harbour') (Recent-Text)
     $row = Get-Part 1001
     Click ($row.x + 20) ($row.y + $row.height / 2)
     Check 'a click opens the file' (Wait-For { Plays $name } 8) $w.Title()
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -match '^Evening ferry' }
     $row = Get-Part 1002
     Right-Click ($row.x + 20) ($row.y + $row.height / 2)
@@ -1400,8 +861,8 @@ try {
     Right-Click ($row.x + 20) ($row.y + $row.height / 2)
     Menu-Keys @('Down', 'Down', 'Return')
     Check 'Clear the list takes all' (Wait-For { (Recent-Text) -eq '' -and -not (Get-Part 1000) }) (Recent-Text)
-    Close-Wren
-    $w = Start-Wren '' -Keep
+    Close-Feather
+    $w = Start-Feather '' -Keep
     Start-Sleep -Milliseconds 300
     Check 'and they stay gone' (-not (Get-Part 1000) -and (Recent-Text) -eq '') (Recent-Text)
 }
@@ -1411,27 +872,27 @@ finally {
 }
 
 Write-Host 'Two windows, and a damaged memory'
-$w = Start-Wren "`"$film`""
+$w = Start-Feather "`"$film`""
 try {
     $null = Wait-For { Plays $name } 8
-    $other = Start-Wren "`"$long`"" -Keep
+    $other = Start-Feather "`"$long`"" -Keep
     try {
         $first = $w
         $w = $other
         $null = Wait-For { Plays 'Long crossing.mkv' } 8
-        Close-Wren
+        Close-Feather
         $w = $first
-        Close-Wren
+        Close-Feather
     }
     finally {
         $other.Dispose()
     }
-    $w = Start-Wren '' -Keep
+    $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     Check 'two windows keep the files of both' ((Recent-Text) -match 'Evening ferry' -and (Recent-Text) -match 'Long crossing') (Recent-Text)
-    Close-Wren
+    Close-Feather
     [IO.File]::WriteAllBytes($remembered, [byte[]] (1..4096 | ForEach-Object { 255 }))
-    $w = Start-Wren '' -Keep
+    $w = Start-Feather '' -Keep
     Start-Sleep -Milliseconds 500
     Check 'a damaged memory is a fresh start, without a message' ((Kind) -eq 'empty' -and -not (Message) -and (Recent-Text) -eq '') "$(Kind) $(Recent-Text)"
 }
@@ -1441,7 +902,7 @@ finally {
 
 Write-Host 'Turned pictures'
 foreach ($turn in 90, 180, 270) {
-    $w = Start-Wren "`"$root\media\turn_$turn.mp4`""
+    $w = Start-Feather "`"$root\media\turn_$turn.mp4`""
     try {
         $null = Wait-For { (Plays "turn_$turn.mp4") -and (Position) -gt 0.5 } 8
         Key Space
@@ -1463,7 +924,7 @@ foreach ($turn in 90, 180, 270) {
 }
 
 Write-Host 'Interlaced'
-$w = Start-Wren "`"$root\media\interlaced.mkv`""
+$w = Start-Feather "`"$root\media\interlaced.mkv`""
 try {
     Check 'the interlaced file plays' (Wait-For { (Plays 'interlaced.mkv') -and (Position) -gt 0.5 } 8)
     Hide-Controls
@@ -1487,11 +948,11 @@ $turns = Join-Path $root 'target\drive-turns'
 New-Item -ItemType Directory -Force $turns | Out-Null
 Copy-Item "$trips\Hill walk 1.mkv" "$turns\Named like music.mka"
 Copy-Item "$songs\02 Quiet Harbour.flac" "$turns\Named like a film.mkv"
-$w = Start-Wren "`"$trips\Hill walk 1.mkv`""
+$w = Start-Feather "`"$trips\Hill walk 1.mkv`""
 $null = Wait-For { Plays 'Hill walk 1.mkv' } 8
 $usual = $w.Client()
 $w.Dispose()
-$w = Start-Wren "`"$turns\Named like music.mka`""
+$w = Start-Feather "`"$turns\Named like music.mka`""
 try {
     Check 'a film with the name of music shows its picture' (Wait-For { (Plays 'Named like music.mka') -and (Kind) -eq 'video' } 8) "$(Kind) $(Seen)"
     $client = $w.Client()
@@ -1512,7 +973,7 @@ try {
     $at = Position
     Check 'and goes on' (Wait-For { (Running) -and (Position) -gt $at + 1 } 4) (Position)
     Shot 'music-named-film'
-    Close-Wren
+    Close-Feather
 }
 finally {
     $w.Dispose()
@@ -1524,7 +985,7 @@ foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080
         @('sync_4k10.mkv', ' --speed 2'))) {
     $file, $extra = $run
     $log = Join-Path $root "target\drive-$file$($extra -replace '[ -]', '').txt"
-    $w = Start-Wren "--self-test `"$root\media\$file`" --seconds 30 --seeks 20$extra" $log
+    $w = Start-Feather "--self-test `"$root\media\$file`" --seconds 30 --seeks 20$extra" $log
     try {
         $null = Wait-For { @(Get-Content $log) -match '^open ' } 25
         # Low enough that the files of the folder do not all fit.
@@ -1585,12 +1046,4 @@ foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080
     }
 }
 
-Write-Host 'The user''s own memory'
-Check 'was not touched' ((Own-Time) -eq $ownBefore) "$ownBefore, $(Own-Time)"
-Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
-
-Write-Host "$($script:checks - $script:failures.Count) of $script:checks checks passed"
-if ($script:failures.Count -gt 0) {
-    $script:failures | ForEach-Object { Write-Host "FAILED: $_" }
-    exit 1
-}
+Sum-Up

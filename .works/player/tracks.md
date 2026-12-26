@@ -33,12 +33,12 @@ Part of the contract for slice 3, together with the items marked (3) in `control
   lines without end are bounded, and nothing in them can open another file. A file with more cues than
   fit (20,000 or 4 MB) shows its first ones.
 
-## What Wren remembers
+## What Feather remembers
 - Volume, mute, window size and place, and per file: position, sound and subtitle track. Speed always
   starts at 1. A place that is not on any screen now is ignored.
 - The size is kept only when the user gave it, by dragging an edge. A window that fitted itself to a
   video is not kept at that size: it fits the next one anew. Maximized is kept.
-- One file in `%LOCALAPPDATA%\Wren\`, written on a thread, first to a temporary file and then renamed. A
+- One file in `%LOCALAPPDATA%\Feather Player\`, written on a thread, first to a temporary file and then renamed. A
   damaged file means a fresh start, never a message or a crash. Two open windows do not lose each
   other's files: read again before writing. A file that is there and cannot be read is left as it is,
   and the write is tried again.

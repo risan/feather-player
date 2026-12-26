@@ -27,7 +27,7 @@ fn speed_index(speed: f64) -> usize {
 }
 
 impl App {
-    /// Returns false for a key that means nothing to Wren.
+    /// Returns false for a key that means nothing to Feather.
     pub(super) fn key(&self, key: VIRTUAL_KEY, control: bool, shift: bool, repeated: bool) -> bool {
         let (focused, arrows) = {
             let ui = self.ui.borrow();
@@ -577,6 +577,7 @@ impl App {
                 ui.tooltip = None;
             }
             Part::Tracks => self.command(Command::Tracks),
+            Part::Update => self.press_update(self.update.get()),
             Part::Choice(index) => {
                 let Some((kind, _)) = self.ui.borrow_mut().menu.take() else {
                     return;
@@ -773,6 +774,7 @@ impl App {
 
         let (kind, _) = self.playing();
         let situation = self.situation();
+        let offered = self.update.get();
         let state = {
             MenuState {
                 file: kind != Kind::Empty,
@@ -785,6 +787,9 @@ impl App {
                 full_screen: self.windowed.get().is_some(),
                 speed: self.speed.get(),
                 tracks: self.rows(),
+                update: offered.button(),
+                can_check: !self.checking.get(),
+                daily: self.memory.borrow().updates,
             }
         };
         {
@@ -808,6 +813,9 @@ impl App {
                     shell::show_in_explorer(path);
                 }
             }
+            Some(Chosen::Update) => self.press_update(offered),
+            Some(Chosen::CheckForUpdates) => self.check_for_updates(),
+            Some(Chosen::CheckDaily) => self.toggle_daily(),
             Some(Chosen::Track(_)) | None => {}
         }
 

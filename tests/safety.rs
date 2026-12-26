@@ -4,7 +4,7 @@
 mod common;
 
 use common::pipe::{AT_ONCE, Pipe};
-use wren::media::{Media, Stop};
+use feather_player::media::{Media, Stop};
 
 /// Opens, and reads on as the player does, so that a demuxer that opens late is caught too.
 fn open(path: &std::path::Path) -> Result<(), String> {
@@ -31,7 +31,7 @@ fn the_file_that_a_playlist_names_is_never_opened() {
     let second = std::fs::read(common::media("second.ts")).unwrap();
     let pipe = Pipe::serve(second, AT_ONCE, ".ts");
     let named = pipe.path.to_str().unwrap();
-    let directory = std::env::temp_dir().join(format!("wren-safety-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("feather-safety-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
 
     let hls = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n{named}\n#EXT-X-ENDLIST\n");

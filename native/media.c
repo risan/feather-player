@@ -87,15 +87,15 @@ typedef struct {
     double gap;
 } Join;
 
-struct WrenMedia {
+struct FeatherMedia {
     char *url;
-    WrenCheck check;
+    FeatherCheck check;
     const void *opaque;
     AVIOContext *file;
     AVFormatContext *format;
     // -1 when the file has no such stream or it cannot be decoded.
     int stream[2];
-    // wren_open_video or wren_open_audio was called.
+    // feather_open_video or feather_open_audio was called.
     int opened[2];
     // The stream gave at least one picture or some sound.
     int produced[2];
@@ -138,7 +138,7 @@ struct WrenMedia {
     int64_t tempo_out;
     int tempo_ended;
     // Sound after a jump of the timestamps, which waits until the old filter is empty.
-    WrenSound held;
+    FeatherSound held;
     int has_held;
     SwsContext *converter;
     AVBufferPool *pool;
@@ -162,12 +162,12 @@ struct WrenMedia {
     int no_length;
 };
 
-static int stopped(const WrenMedia *m, int reasons) {
+static int stopped(const FeatherMedia *m, int reasons) {
     return m->check(m->opaque) & reasons;
 }
 
 static int interrupted(void *media) {
-    return stopped(media, WREN_QUIT);
+    return stopped(media, FEATHER_QUIT);
 }
 
 // Refuses what a demuxer wants to open besides the file itself.
@@ -177,7 +177,7 @@ static int deny_open(AVFormatContext *format, AVIOContext **file, const char *ur
     return AVERROR(EPERM);
 }
 
-static void clear_queue(WrenMedia *m, int kind) {
+static void clear_queue(FeatherMedia *m, int kind) {
     AVPacket *packet;
 
     while (av_fifo_read(m->queue[kind], &packet, 1) >= 0) {
@@ -198,7 +198,7 @@ static size_t packet_cost(const AVPacket *packet) {
     return cost;
 }
 
-static void clear_subtitles(WrenMedia *m) {
+static void clear_subtitles(FeatherMedia *m) {
     AVPacket *packet;
 
     while (av_fifo_read(m->subtitles, &packet, 1) >= 0) {
@@ -209,17 +209,13 @@ static void clear_subtitles(WrenMedia *m) {
     m->subtitle_bytes = 0;
 }
 
-static void drop_tempo(WrenMedia *m) {
-    // Any call into avfilter loads it, so there must be a graph.
-    if (m->tempo) {
-        avfilter_graph_free(&m->tempo);
-    }
-
+static void drop_tempo(FeatherMedia *m) {
+    avfilter_graph_free(&m->tempo);
     m->tempo_ended = 0;
     m->has_held = 0;
 }
 
-static void close_input(WrenMedia *m) {
+static void close_input(FeatherMedia *m) {
     avformat_close_input(&m->format);
     avio_closep(&m->file);
 }
@@ -260,7 +256,7 @@ static int find_streams(AVFormatContext *format) {
 }
 
 // Opens m->url, and nothing else, whatever the file says.
-static int open_input(WrenMedia *m) {
+static int open_input(FeatherMedia *m) {
     const AVIOInterruptCB interrupt = {interrupted, m};
     AVDictionary *options = NULL;
 
@@ -311,21 +307,21 @@ static int is_text(enum AVCodecID id) {
 }
 
 // Whether the packets of this stream are subtitles that are kept.
-static int is_read_subtitle(const WrenMedia *m, int index) {
+static int is_read_subtitle(const FeatherMedia *m, int index) {
     const AVCodecParameters *stream = m->format->streams[index]->codecpar;
 
     return m->reads_subtitles && index < TRACKS && stream->codec_type == AVMEDIA_TYPE_SUBTITLE &&
            is_text(stream->codec_id);
 }
 
-static void discard_other_streams(WrenMedia *m) {
+static void discard_other_streams(FeatherMedia *m) {
     for (unsigned i = 0; i < m->format->nb_streams; i++) {
         int used = (int)i == m->stream[VIDEO] || (int)i == m->stream[AUDIO] || is_read_subtitle(m, i);
         m->format->streams[i]->discard = used ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     }
 }
 
-// An attached picture can be many megabytes, and nothing reads it after wren_cover. The header says
+// An attached picture can be many megabytes, and nothing reads it after feather_cover. The header says
 // that only libavformat changes it, and offers no way to drop it. Unref is safe: in libavformat 9.1
 // only the freeing of the stream and the queue after a seek read it, both accept an empty packet, and
 // that queue skips a discarded stream.
@@ -338,7 +334,7 @@ static void drop_covers(AVFormatContext *format) {
 }
 
 // Opens the file again, for one that cannot go back to its start.
-static int reopen(WrenMedia *m) {
+static int reopen(FeatherMedia *m) {
     close_input(m);
 
     if (open_input(m) < 0) {
@@ -361,7 +357,7 @@ static int reopen(WrenMedia *m) {
     return 1;
 }
 
-void wren_close(WrenMedia *m) {
+void feather_close(FeatherMedia *m) {
     if (!m) {
         return;
     }
@@ -396,9 +392,9 @@ void wren_close(WrenMedia *m) {
     av_free(m);
 }
 
-static WrenMedia *fail(WrenMedia *m, char *error, int size, const char *what) {
+static FeatherMedia *fail(FeatherMedia *m, char *error, int size, const char *what) {
     av_strlcpy(error, what, size);
-    wren_close(m);
+    feather_close(m);
 
     return NULL;
 }
@@ -419,19 +415,19 @@ static int rotation_of(const int32_t *matrix, size_t size) {
 static const char *reason(int code) {
     switch (code) {
     case AVERROR(ENOENT):
-        return "Wren cannot find this file. It may have been moved or deleted";
+        return "Feather Player cannot find this file. It may have been moved or deleted";
     case AVERROR(EACCES):
-        return "Wren may not open this file. You may lack permission, or another program uses it";
+        return "Feather Player may not open this file. You may lack permission, or another program uses it";
     case AVERROR_INVALIDDATA:
         return "This file is damaged, or it is not a video or music file";
     // What the demuxer answers to a container that is not in FORMATS.
     case AVERROR(EINVAL):
     case AVERROR_DEMUXER_NOT_FOUND:
-        return "Wren does not play this kind of file";
+        return "Feather Player does not play this kind of file";
     case AVERROR(ENOMEM):
         return "Not enough memory";
     default:
-        return "Wren cannot read this file";
+        return "Feather Player cannot read this file";
     }
 }
 
@@ -469,11 +465,11 @@ static int find_video(const AVFormatContext *format) {
     return found;
 }
 
-WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, WrenInfo *info, char *error,
+FeatherMedia *feather_open(const char *path, FeatherCheck check, const void *opaque, FeatherInfo *info, char *error,
                      int32_t error_size) {
     av_log_set_level(AV_LOG_ERROR);
 
-    WrenMedia *m = av_mallocz(sizeof(*m));
+    FeatherMedia *m = av_mallocz(sizeof(*m));
 
     if (!m) {
         return fail(NULL, error, error_size, "Not enough memory");
@@ -507,7 +503,7 @@ WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, Wren
 
     int result = open_input(m);
 
-    if (result < 0 || stopped(m, WREN_QUIT)) {
+    if (result < 0 || stopped(m, FEATHER_QUIT)) {
         return fail(m, error, error_size, reason(result));
     }
 
@@ -572,7 +568,7 @@ WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, Wren
     return m;
 }
 
-void wren_tag(const WrenMedia *m, const char *name, char *text, int32_t size) {
+void feather_tag(const FeatherMedia *m, const char *name, char *text, int32_t size) {
     const AVDictionaryEntry *entry = NULL;
 
     if (m->format) {
@@ -592,7 +588,7 @@ static void copy_metadata(const AVStream *stream, const char *name, char *text, 
     av_strlcpy(text, entry ? entry->value : "", size);
 }
 
-int32_t wren_stream(const WrenMedia *m, int32_t index, WrenStream *out) {
+int32_t feather_stream(const FeatherMedia *m, int32_t index, FeatherStream *out) {
     memset(out, 0, sizeof(*out));
     out->codec = "";
 
@@ -602,15 +598,15 @@ int32_t wren_stream(const WrenMedia *m, int32_t index, WrenStream *out) {
 
     const AVStream *stream = m->format->streams[index];
     const AVCodecParameters *codec = stream->codecpar;
-    out->kind = codec->codec_type == AVMEDIA_TYPE_AUDIO      ? WREN_SOUND
-                : codec->codec_type == AVMEDIA_TYPE_SUBTITLE ? WREN_SUBTITLE
+    out->kind = codec->codec_type == AVMEDIA_TYPE_AUDIO      ? FEATHER_SOUND
+                : codec->codec_type == AVMEDIA_TYPE_SUBTITLE ? FEATHER_SUBTITLE
                                                              : 0;
     out->text = is_text(codec->codec_id);
     out->forced = (stream->disposition & AV_DISPOSITION_FORCED) != 0;
     out->is_default = (stream->disposition & AV_DISPOSITION_DEFAULT) != 0;
     out->codec = avcodec_get_name(codec->codec_id);
 
-    if (out->kind == WREN_SOUND) {
+    if (out->kind == FEATHER_SOUND) {
         out->channels = codec->ch_layout.nb_channels;
         out->sample_rate = codec->sample_rate;
         out->bits = bits_of(codec);
@@ -627,11 +623,11 @@ int32_t wren_stream(const WrenMedia *m, int32_t index, WrenStream *out) {
     return 1;
 }
 
-int32_t wren_sound_stream(const WrenMedia *m) {
+int32_t feather_sound_stream(const FeatherMedia *m) {
     return m->stream[AUDIO];
 }
 
-void wren_read_subtitles(WrenMedia *m) {
+void feather_read_subtitles(FeatherMedia *m) {
     m->reads_subtitles = 1;
 
     if (m->format) {
@@ -639,7 +635,7 @@ void wren_read_subtitles(WrenMedia *m) {
     }
 }
 
-int32_t wren_next_subtitle(WrenMedia *m, WrenSubtitle *out) {
+int32_t feather_next_subtitle(FeatherMedia *m, FeatherSubtitle *out) {
     av_packet_free(&m->subtitle);
 
     if (!m->format || av_fifo_read(m->subtitles, &m->subtitle, 1) < 0) {
@@ -658,7 +654,7 @@ int32_t wren_next_subtitle(WrenMedia *m, WrenSubtitle *out) {
     return 1;
 }
 
-double wren_duration(const WrenMedia *m) {
+double feather_duration(const FeatherMedia *m) {
     if (!m->format || m->format->duration == AV_NOPTS_VALUE || m->no_length) {
         return -1;
     }
@@ -754,7 +750,7 @@ static int draw_cover(const AVStream *stream, int size, uint8_t *pixels) {
     return drawn;
 }
 
-int32_t wren_cover(WrenMedia *m, int32_t size, uint8_t *pixels) {
+int32_t feather_cover(FeatherMedia *m, int32_t size, uint8_t *pixels) {
     int drawn = 0;
 
     if (!m->format) {
@@ -776,7 +772,7 @@ int32_t wren_cover(WrenMedia *m, int32_t size, uint8_t *pixels) {
 
 // Seconds that the jumps before this raw time left out. A packet of one stream can come a little
 // before the join that the other one noted.
-static double gaps_before(const WrenMedia *m, double raw) {
+static double gaps_before(const FeatherMedia *m, double raw) {
     double gaps = 0;
 
     for (int i = 0; i < m->join_count && m->joins[i].at - JUMP / 2 <= raw; i++) {
@@ -787,7 +783,7 @@ static double gaps_before(const WrenMedia *m, double raw) {
 }
 
 // The raw time of a moment of the time that goes on, as far as the joins are known.
-static double raw_time(const WrenMedia *m, double time) {
+static double raw_time(const FeatherMedia *m, double time) {
     double gaps = 0;
 
     for (int i = 0; i < m->join_count && time >= m->joins[i].at - gaps - m->joins[i].gap; i++) {
@@ -797,7 +793,7 @@ static double raw_time(const WrenMedia *m, double time) {
     return time + gaps;
 }
 
-static void note_join(WrenMedia *m, double at, double gap) {
+static void note_join(FeatherMedia *m, double at, double gap) {
     // After a jump back the raw times no longer tell the place.
     if (m->no_length || m->join_count == JOINS) {
         return;
@@ -822,7 +818,7 @@ static void note_join(WrenMedia *m, double at, double gap) {
 
 // Takes jumps of the timestamps out, so that time goes on. Sound and picture jump together: the
 // stream that shows the jump second follows the first, and so keeps its place to it.
-static void continue_times(WrenMedia *m, int kind, AVPacket *packet) {
+static void continue_times(FeatherMedia *m, int kind, AVPacket *packet) {
     AVRational base = m->format->streams[packet->stream_index]->time_base;
     int64_t stamp = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
 
@@ -862,7 +858,7 @@ static void continue_times(WrenMedia *m, int kind, AVPacket *packet) {
     own->next = raw + (packet->duration > 0 ? packet->duration * av_q2d(base) : 0);
 }
 
-static void shift_times(const WrenMedia *m, int kind, AVPacket *packet) {
+static void shift_times(const FeatherMedia *m, int kind, AVPacket *packet) {
     AVRational base = m->format->streams[packet->stream_index]->time_base;
 
     if (m->times[kind].offset == 0 || base.num <= 0 || base.den <= 0) {
@@ -881,7 +877,7 @@ static void shift_times(const WrenMedia *m, int kind, AVPacket *packet) {
 }
 
 // Keeps a subtitle until it is asked for. They are small, and the oldest goes when nobody asks.
-static void keep_subtitle(WrenMedia *m, AVPacket *packet) {
+static void keep_subtitle(FeatherMedia *m, AVPacket *packet) {
     AVPacket *oldest = NULL;
 
     if (packet->pts == AV_NOPTS_VALUE || packet->size > SUBTITLE_BYTES || packet_cost(packet) > SUBTITLE_QUEUE) {
@@ -908,7 +904,7 @@ static void keep_subtitle(WrenMedia *m, AVPacket *packet) {
 }
 
 // Reads one packet of the file, and keeps it for its stream. At the end, sets at_end.
-static int read_packet(WrenMedia *m, int reasons) {
+static int read_packet(FeatherMedia *m, int reasons) {
     int retries = 0;
     AVPacket *packet = NULL;
 
@@ -924,7 +920,7 @@ static int read_packet(WrenMedia *m, int reasons) {
 
         // A read that was cut short says nothing about the file.
         if (stopped(m, reasons)) {
-            return WREN_INTERRUPTED;
+            return FEATHER_INTERRUPTED;
         }
 
         if (result == AVERROR(EAGAIN) && ++retries < READ_RETRIES) {
@@ -938,7 +934,7 @@ static int read_packet(WrenMedia *m, int reasons) {
 
         m->at_end = 1;
 
-        return WREN_OK;
+        return FEATHER_OK;
     }
 
     int target = packet->stream_index == m->stream[VIDEO]   ? VIDEO
@@ -961,7 +957,7 @@ static int read_packet(WrenMedia *m, int reasons) {
             av_packet_free(&packet);
         }
 
-        return WREN_OK;
+        return FEATHER_OK;
     }
 
     continue_times(m, target, packet);
@@ -984,44 +980,44 @@ static int read_packet(WrenMedia *m, int reasons) {
         m->damage++;
         av_packet_free(&packet);
 
-        return WREN_OK;
+        return FEATHER_OK;
     }
 
     m->queued[target] += cost;
 
-    return WREN_OK;
+    return FEATHER_OK;
 }
 
 // Gives the next packet of one stream. Reads the file until there is one, and keeps the packets of
 // the other stream for later. `reasons` are the ones that stop it.
-static int next_packet(WrenMedia *m, int kind, int reasons, AVPacket **out) {
+static int next_packet(FeatherMedia *m, int kind, int reasons, AVPacket **out) {
     for (;;) {
         if (stopped(m, reasons)) {
-            return WREN_INTERRUPTED;
+            return FEATHER_INTERRUPTED;
         }
 
         if (av_fifo_read(m->queue[kind], out, 1) >= 0) {
             m->queued[kind] -= packet_cost(*out);
 
-            return WREN_OK;
+            return FEATHER_OK;
         }
 
         if (m->at_end || !m->format) {
-            return WREN_END;
+            return FEATHER_END;
         }
 
         if (m->queued[1 - kind] > QUEUE_LIMIT[1 - kind] || av_fifo_can_read(m->queue[1 - kind]) >= QUEUE_PACKETS) {
-            return WREN_BLOCKED;
+            return FEATHER_BLOCKED;
         }
 
-        if (read_packet(m, reasons) == WREN_INTERRUPTED) {
-            return WREN_INTERRUPTED;
+        if (read_packet(m, reasons) == FEATHER_INTERRUPTED) {
+            return FEATHER_INTERRUPTED;
         }
     }
 }
 
-int32_t wren_read_ahead(WrenMedia *m, double until) {
-    const int reasons = WREN_QUIT | WREN_SEEK;
+int32_t feather_read_ahead(FeatherMedia *m, double until) {
+    const int reasons = FEATHER_QUIT | FEATHER_SEEK;
 
     for (int count = 0; count < READ_AHEAD; count++) {
         if (!m->format || m->at_end || m->read_to >= until) {
@@ -1035,7 +1031,7 @@ int32_t wren_read_ahead(WrenMedia *m, double until) {
             }
         }
 
-        if (stopped(m, reasons) || read_packet(m, reasons) == WREN_INTERRUPTED) {
+        if (stopped(m, reasons) || read_packet(m, reasons) == FEATHER_INTERRUPTED) {
             return 0;
         }
     }
@@ -1044,7 +1040,7 @@ int32_t wren_read_ahead(WrenMedia *m, double until) {
 }
 
 // Drops a stream for good, so that its packets do not hold up the other one.
-static void give_up(WrenMedia *m, int kind) {
+static void give_up(FeatherMedia *m, int kind) {
     if (m->format && m->stream[kind] >= 0) {
         m->format->streams[m->stream[kind]]->discard = AVDISCARD_ALL;
     }
@@ -1063,7 +1059,7 @@ static int software_threads(void) {
 
 // Replaces the decoder of the graphics card, which refused the picture or keeps failing, with one
 // on the processor. That one starts with the packet that the card could not take.
-static int use_processor(WrenMedia *m) {
+static int use_processor(FeatherMedia *m) {
     if (!m->format) {
         return 0;
     }
@@ -1089,19 +1085,19 @@ static int use_processor(WrenMedia *m) {
     return 1;
 }
 
-static int decode(WrenMedia *m, int kind, int reasons) {
+static int decode(FeatherMedia *m, int kind, int reasons) {
     int failures = 0;
 
     for (;;) {
         if (stopped(m, reasons)) {
-            return WREN_INTERRUPTED;
+            return FEATHER_INTERRUPTED;
         }
 
         AVCodecContext *decoder = m->decoder[kind];
 
         if (decoder->opaque || failures > DECODE_FAILURES) {
             if (!decoder->hw_device_ctx || !use_processor(m)) {
-                return WREN_FAILED;
+                return FEATHER_FAILED;
             }
 
             failures = 0;
@@ -1117,12 +1113,12 @@ static int decode(WrenMedia *m, int kind, int reasons) {
 
             m->fresh[kind] = 0;
 
-            return WREN_OK;
+            return FEATHER_OK;
         }
 
         if (result == AVERROR_EOF) {
             // A stream that never gave anything did not just end.
-            return m->produced[kind] ? WREN_END : WREN_FAILED;
+            return m->produced[kind] ? FEATHER_END : FEATHER_FAILED;
         }
 
         if (result != AVERROR(EAGAIN)) {
@@ -1133,13 +1129,13 @@ static int decode(WrenMedia *m, int kind, int reasons) {
         AVPacket *packet = NULL;
         int read = next_packet(m, kind, reasons, &packet);
 
-        if (read == WREN_BLOCKED || read == WREN_INTERRUPTED) {
+        if (read == FEATHER_BLOCKED || read == FEATHER_INTERRUPTED) {
             return read;
         }
 
-        if (read == WREN_END) {
+        if (read == FEATHER_END) {
             if (avcodec_send_packet(decoder, NULL) == AVERROR_EOF && result != AVERROR(EAGAIN)) {
-                return m->produced[kind] ? WREN_END : WREN_FAILED;
+                return m->produced[kind] ? FEATHER_END : FEATHER_FAILED;
             }
 
             continue;
@@ -1168,7 +1164,7 @@ static enum AVPixelFormat only_d3d11(AVCodecContext *decoder, const enum AVPixel
         }
     }
 
-    // Fails the decoder, so that wren_open_video starts again on the processor.
+    // Fails the decoder, so that feather_open_video starts again on the processor.
     decoder->opaque = decoder;
 
     return AV_PIX_FMT_NONE;
@@ -1246,7 +1242,7 @@ static AVCodecContext *open_decoder(const AVStream *stream, const AVCodec *codec
     return decoder;
 }
 
-int32_t wren_open_video(WrenMedia *m, void *d3d11_device) {
+int32_t feather_open_video(FeatherMedia *m, void *d3d11_device) {
     if (m->opened[VIDEO] || m->stream[VIDEO] < 0) {
         return -1;
     }
@@ -1263,7 +1259,7 @@ int32_t wren_open_video(WrenMedia *m, void *d3d11_device) {
 
         // Only a decoded picture proves that the card takes this profile and size. A pending seek
         // must not end the probe.
-        if (m->decoder[VIDEO] && decode(m, VIDEO, WREN_QUIT) == WREN_OK && m->frame[VIDEO]->format == AV_PIX_FMT_D3D11) {
+        if (m->decoder[VIDEO] && decode(m, VIDEO, FEATHER_QUIT) == FEATHER_OK && m->frame[VIDEO]->format == AV_PIX_FMT_D3D11) {
             m->has_probed = 1;
             m->produced[VIDEO] = 1;
 
@@ -1273,7 +1269,7 @@ int32_t wren_open_video(WrenMedia *m, void *d3d11_device) {
         avcodec_free_context(&m->decoder[VIDEO]);
         av_frame_unref(m->frame[VIDEO]);
 
-        if (stopped(m, WREN_QUIT) || wren_seek(m, 0) == WREN_LOST) {
+        if (stopped(m, FEATHER_QUIT) || feather_seek(m, 0) == FEATHER_LOST) {
             give_up(m, VIDEO);
 
             return -1;
@@ -1297,7 +1293,7 @@ int32_t wren_open_video(WrenMedia *m, void *d3d11_device) {
     return 0;
 }
 
-int32_t wren_open_audio(WrenMedia *m, int32_t rate, int32_t channels, uint32_t channel_mask) {
+int32_t feather_open_audio(FeatherMedia *m, int32_t rate, int32_t channels, uint32_t channel_mask) {
     if (m->opened[AUDIO] || m->stream[AUDIO] < 0) {
         return -1;
     }
@@ -1323,7 +1319,7 @@ int32_t wren_open_audio(WrenMedia *m, int32_t rate, int32_t channels, uint32_t c
     return 0;
 }
 
-static double frame_time(WrenMedia *m, int kind, const AVFrame *frame) {
+static double frame_time(FeatherMedia *m, int kind, const AVFrame *frame) {
     if (frame->best_effort_timestamp == AV_NOPTS_VALUE) {
         return m->next_time[kind];
     }
@@ -1333,7 +1329,7 @@ static double frame_time(WrenMedia *m, int kind, const AVFrame *frame) {
 
 // Converts a picture from the processor's decoder to NV12 or P010, the formats that the video
 // processor of every graphics card takes.
-static AVFrame *convert(WrenMedia *m, const AVFrame *source, int matrix, int full_range) {
+static AVFrame *convert(FeatherMedia *m, const AVFrame *source, int matrix, int full_range) {
     const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(source->format);
 
     if (!format) {
@@ -1395,20 +1391,20 @@ static AVFrame *convert(WrenMedia *m, const AVFrame *source, int matrix, int ful
     return picture;
 }
 
-int32_t wren_next_picture(WrenMedia *m, WrenPicture *out) {
+int32_t feather_next_picture(FeatherMedia *m, FeatherPicture *out) {
     if (!m->decoder[VIDEO]) {
-        return WREN_END;
+        return FEATHER_END;
     }
 
     for (;;) {
         if (!m->has_probed) {
-            int result = decode(m, VIDEO, WREN_QUIT | WREN_SEEK);
+            int result = decode(m, VIDEO, FEATHER_QUIT | FEATHER_SEEK);
 
-            if (result == WREN_FAILED) {
+            if (result == FEATHER_FAILED) {
                 give_up(m, VIDEO);
             }
 
-            if (result != WREN_OK) {
+            if (result != FEATHER_OK) {
                 return result;
             }
         }
@@ -1475,7 +1471,7 @@ int32_t wren_next_picture(WrenMedia *m, WrenPicture *out) {
             if (!held) {
                 give_up(m, VIDEO);
 
-                return WREN_FAILED;
+                return FEATHER_FAILED;
             }
 
             av_frame_move_ref(held, frame);
@@ -1489,7 +1485,7 @@ int32_t wren_next_picture(WrenMedia *m, WrenPicture *out) {
             out->ten_bit = description.Format != DXGI_FORMAT_NV12;
             m->produced[VIDEO] = 1;
 
-            return WREN_OK;
+            return FEATHER_OK;
         }
 
         if (format && (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL))) {
@@ -1513,22 +1509,22 @@ int32_t wren_next_picture(WrenMedia *m, WrenPicture *out) {
         out->ten_bit = held->format == AV_PIX_FMT_P010LE;
         m->produced[VIDEO] = 1;
 
-        return WREN_OK;
+        return FEATHER_OK;
     }
 }
 
-void wren_picture_free(void *frame) {
+void feather_picture_free(void *frame) {
     AVFrame *held = frame;
     av_frame_free(&held);
 }
 
 // Whether the resampler was set up for sound like this frame.
-static int fits_resampler(const WrenMedia *m, const AVFrame *frame, const AVChannelLayout *layout) {
+static int fits_resampler(const FeatherMedia *m, const AVFrame *frame, const AVChannelLayout *layout) {
     return m->resampler && m->in_rate == frame->sample_rate && m->in_format == frame->format &&
            !av_channel_layout_compare(&m->in_layout, layout);
 }
 
-static int set_up_resampler(WrenMedia *m, const AVFrame *frame, const AVChannelLayout *layout) {
+static int set_up_resampler(FeatherMedia *m, const AVFrame *frame, const AVChannelLayout *layout) {
     swr_free(&m->resampler);
     m->in_rate = frame->sample_rate;
     m->in_format = frame->format;
@@ -1547,7 +1543,7 @@ static int set_up_resampler(WrenMedia *m, const AVFrame *frame, const AVChannelL
 
 // Converts a frame, or takes out what the resampler holds back when `frame` is NULL. Returns the
 // number of frames, or a negative number on failure.
-static int resample(WrenMedia *m, const AVFrame *frame) {
+static int resample(FeatherMedia *m, const AVFrame *frame) {
     int input = frame ? frame->nb_samples : 0;
     int capacity = swr_get_out_samples(m->resampler, input);
 
@@ -1575,34 +1571,34 @@ static int resample(WrenMedia *m, const AVFrame *frame) {
                        frame ? (const uint8_t *const *)frame->extended_data : NULL, input);
 }
 
-static int32_t hand_out_sound(WrenMedia *m, WrenSound *out, int frames, double time) {
+static int32_t hand_out_sound(FeatherMedia *m, FeatherSound *out, int frames, double time) {
     out->samples = m->samples;
     out->count = frames * m->out_layout.nb_channels;
     out->time = time;
     m->sound_time = time + (double)frames / m->out_rate;
     m->produced[AUDIO] = 1;
 
-    return WREN_OK;
+    return FEATHER_OK;
 }
 
-static int32_t fail_sound(WrenMedia *m) {
+static int32_t fail_sound(FeatherMedia *m) {
     swr_free(&m->resampler);
     give_up(m, AUDIO);
 
-    return WREN_FAILED;
+    return FEATHER_FAILED;
 }
 
 // The next sound at normal speed.
-static int32_t next_sound(WrenMedia *m, WrenSound *out) {
+static int32_t next_sound(FeatherMedia *m, FeatherSound *out) {
     if (!m->decoder[AUDIO]) {
-        return WREN_END;
+        return FEATHER_END;
     }
 
     for (;;) {
         if (!m->pending_sound) {
-            int result = decode(m, AUDIO, WREN_QUIT | WREN_SEEK);
+            int result = decode(m, AUDIO, FEATHER_QUIT | FEATHER_SEEK);
 
-            if (result == WREN_END && m->resampler) {
+            if (result == FEATHER_END && m->resampler) {
                 // The resampler still holds the last samples.
                 int frames = resample(m, NULL);
                 swr_free(&m->resampler);
@@ -1612,11 +1608,11 @@ static int32_t next_sound(WrenMedia *m, WrenSound *out) {
                 }
             }
 
-            if (result == WREN_FAILED) {
+            if (result == FEATHER_FAILED) {
                 return fail_sound(m);
             }
 
-            if (result != WREN_OK) {
+            if (result != FEATHER_OK) {
                 return result;
             }
         }
@@ -1668,7 +1664,7 @@ static int32_t next_sound(WrenMedia *m, WrenSound *out) {
     }
 }
 
-static int set_up_tempo(WrenMedia *m) {
+static int set_up_tempo(FeatherMedia *m) {
     char layout[64];
     char source[192];
     char tempo[32];
@@ -1696,7 +1692,7 @@ static int set_up_tempo(WrenMedia *m) {
     return 1;
 }
 
-static int feed_tempo(WrenMedia *m, const WrenSound *sound) {
+static int feed_tempo(FeatherMedia *m, const FeatherSound *sound) {
     int frames = sound->count / m->out_layout.nb_channels;
 
     if (!m->tempo) {
@@ -1732,13 +1728,13 @@ static int feed_tempo(WrenMedia *m, const WrenSound *sound) {
 }
 
 // Tells the filter that no more sound comes, so that it gives what it holds.
-static int end_tempo(WrenMedia *m) {
+static int end_tempo(FeatherMedia *m) {
     m->tempo_ended = 1;
 
     return av_buffersrc_add_frame(m->tempo_source, NULL) >= 0;
 }
 
-int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
+int32_t feather_next_sound(FeatherMedia *m, FeatherSound *out) {
     if (m->speed == 1) {
         return next_sound(m, out);
     }
@@ -1758,7 +1754,7 @@ int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
                 out->time = m->tempo_start + (double)m->tempo_out * m->speed / m->out_rate;
                 m->tempo_out += m->stretched->nb_samples;
 
-                return WREN_OK;
+                return FEATHER_OK;
             }
 
             if (got != AVERROR(EAGAIN) && got != AVERROR_EOF) {
@@ -1767,10 +1763,10 @@ int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
 
             if (got == AVERROR_EOF) {
                 if (!m->has_held) {
-                    return WREN_END;
+                    return FEATHER_END;
                 }
 
-                WrenSound next = m->held;
+                FeatherSound next = m->held;
                 drop_tempo(m);
 
                 if (!feed_tempo(m, &next)) {
@@ -1781,10 +1777,10 @@ int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
             }
         }
 
-        WrenSound sound;
+        FeatherSound sound;
         int32_t result = next_sound(m, &sound);
 
-        if (result == WREN_END && m->tempo) {
+        if (result == FEATHER_END && m->tempo) {
             if (!end_tempo(m)) {
                 return fail_sound(m);
             }
@@ -1792,7 +1788,7 @@ int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
             continue;
         }
 
-        if (result != WREN_OK) {
+        if (result != FEATHER_OK) {
             return result;
         }
 
@@ -1815,20 +1811,20 @@ int32_t wren_next_sound(WrenMedia *m, WrenSound *out) {
     }
 }
 
-void wren_set_speed(WrenMedia *m, double speed) {
+void feather_set_speed(FeatherMedia *m, double speed) {
     m->speed = speed;
     drop_tempo(m);
 }
 
-void wren_set_skip(WrenMedia *m, int32_t skip) {
+void feather_set_skip(FeatherMedia *m, int32_t skip) {
     if (m->decoder[VIDEO]) {
-        m->decoder[VIDEO]->skip_frame = skip == WREN_SKIP_MOST   ? AVDISCARD_NONKEY
-                                        : skip == WREN_SKIP_SOME ? AVDISCARD_NONREF
+        m->decoder[VIDEO]->skip_frame = skip == FEATHER_SKIP_MOST   ? AVDISCARD_NONKEY
+                                        : skip == FEATHER_SKIP_SOME ? AVDISCARD_NONREF
                                                                  : AVDISCARD_DEFAULT;
     }
 }
 
-int32_t wren_select_sound(WrenMedia *m, int32_t index) {
+int32_t feather_select_sound(FeatherMedia *m, int32_t index) {
     if (!m->format || index < 0 || index >= (int)FFMIN(m->format->nb_streams, TRACKS)) {
         return 0;
     }
@@ -1867,11 +1863,11 @@ int32_t wren_select_sound(WrenMedia *m, int32_t index) {
     return 1;
 }
 
-int32_t wren_seek(WrenMedia *m, double seconds) {
-    int32_t result = WREN_MOVED;
+int32_t feather_seek(FeatherMedia *m, double seconds) {
+    int32_t result = FEATHER_MOVED;
 
     if (!m->format) {
-        return WREN_LOST;
+        return FEATHER_LOST;
     }
 
     int64_t target = llround(raw_time(m, seconds + m->start) * AV_TIME_BASE);
@@ -1881,7 +1877,7 @@ int32_t wren_seek(WrenMedia *m, double seconds) {
         (avformat_seek_file(m->format, -1, INT64_MIN, target, target, 0) < 0 &&
          av_seek_frame(m->format, -1, target, AVSEEK_FLAG_BACKWARD) < 0)) {
         // A failed seek leaves the file at no known place.
-        result = reopen(m) ? WREN_AT_START : WREN_LOST;
+        result = reopen(m) ? FEATHER_AT_START : FEATHER_LOST;
         seconds = 0;
     }
 
@@ -1903,7 +1899,7 @@ int32_t wren_seek(WrenMedia *m, double seconds) {
     clear_subtitles(m);
     memset(m->times, 0, sizeof(m->times));
     m->read_to = seconds;
-    wren_set_skip(m, WREN_SKIP_NOTHING);
+    feather_set_skip(m, FEATHER_SKIP_NOTHING);
     m->pending_sound = 0;
     m->has_probed = 0;
     m->at_end = 0;
@@ -1911,6 +1907,6 @@ int32_t wren_seek(WrenMedia *m, double seconds) {
     return result;
 }
 
-int32_t wren_damage(const WrenMedia *m) {
+int32_t feather_damage(const FeatherMedia *m) {
     return m->damage;
 }

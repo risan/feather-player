@@ -1,4 +1,4 @@
-//! What Wren remembers between runs: the volume, the window and the files that it played, in one
+//! What Feather remembers between runs: the volume, the window and the files that it played, in one
 //! small text file. A thread writes it, so that the window never waits for the disk.
 
 use std::ffi::OsString;
@@ -15,8 +15,8 @@ use crate::playlist::same_path;
 /// The newest files that are remembered.
 pub const FILES: usize = 50;
 const NAME: &str = "memory.txt";
-const HEADER: &str = "wren 1";
-/// Far more than 50 long paths take. A larger file is not one that Wren wrote.
+const HEADER: &str = "feather 1";
+/// Far more than 50 long paths take. A larger file is not one that Feather wrote.
 const LIMIT: u64 = 8 * 1024 * 1024;
 /// A position is kept for files of this length or longer.
 const LONG: f64 = 300.0;
@@ -65,6 +65,8 @@ pub struct Place {
 pub struct Memory {
     pub volume: f32,
     pub muted: bool,
+    /// Look for a new version of Feather once a day.
+    pub updates: bool,
     pub place: Option<Place>,
     /// The newest first.
     pub files: Vec<Entry>,
@@ -75,6 +77,7 @@ impl Default for Memory {
         Memory {
             volume: 1.0,
             muted: false,
+            updates: true,
             place: None,
             files: Vec::new(),
         }
@@ -84,6 +87,7 @@ impl Default for Memory {
 #[derive(Clone, Debug)]
 pub enum Change {
     Volume(f32, bool),
+    Updates(bool),
     Place(Place),
     /// The file is the newest now.
     File(Entry),
@@ -186,6 +190,7 @@ impl Memory {
                         memory.muted = *muted == "1";
                     }
                 }
+                ["updates", on] => memory.updates = *on != "0",
                 ["window", rest @ ..] => memory.place = place(rest),
                 ["file", rest @ ..] if memory.files.len() < FILES => {
                     memory.files.extend(entry(rest))
@@ -199,9 +204,10 @@ impl Memory {
 
     pub fn text(&self) -> String {
         let mut text = format!(
-            "{HEADER}\nvolume\t{}\t{}\n",
+            "{HEADER}\nvolume\t{}\t{}\nupdates\t{}\n",
             self.volume,
-            u8::from(self.muted)
+            u8::from(self.muted),
+            u8::from(self.updates),
         );
 
         if let Some(place) = self.place {
@@ -252,6 +258,7 @@ impl Memory {
                 self.volume = *volume;
                 self.muted = *muted;
             }
+            Change::Updates(on) => self.updates = *on,
             Change::Place(place) => self.place = Some(*place),
             Change::File(entry) => {
                 if field(&entry.path).is_some() {
@@ -267,8 +274,8 @@ impl Memory {
     }
 }
 
-/// The folder of the file. `chosen` is the variable WREN_DATA, which tests and scripts set to a
-/// folder of their own, and `local` is LOCALAPPDATA. A WREN_DATA that is not a full path means that
+/// The folder of the file. `chosen` is the variable FEATHER_DATA, which tests and scripts set to a
+/// folder of their own, and `local` is LOCALAPPDATA. A FEATHER_DATA that is not a full path means that
 /// nothing is remembered: a mistake in a script must not reach the user's file.
 pub fn folder(chosen: Option<OsString>, local: Option<OsString>) -> Option<PathBuf> {
     match chosen {
@@ -276,13 +283,13 @@ pub fn folder(chosen: Option<OsString>, local: Option<OsString>) -> Option<PathB
         None => local
             .map(PathBuf::from)
             .filter(|folder| folder.is_absolute())
-            .map(|folder| folder.join("Wren")),
+            .map(|folder| folder.join("Feather Player")),
     }
 }
 
 /// A file that is not there, or whose text is damaged, means a fresh start. Any other error says
 /// nothing about what the file holds, so it must not be written over.
-fn read(folder: &Path) -> io::Result<Memory> {
+pub fn read(folder: &Path) -> io::Result<Memory> {
     let mut bytes = Vec::new();
     let read =
         File::open(folder.join(NAME)).and_then(|file| file.take(LIMIT).read_to_end(&mut bytes));
@@ -410,7 +417,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Folder {
-            let path = std::env::temp_dir().join(format!("wren-{name}-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("feather-{name}-{}", std::process::id()));
             fs::remove_dir_all(&path).ok();
 
             Folder(path)
@@ -439,7 +446,7 @@ mod tests {
 
         assert_eq!(
             folder(None, local()),
-            Some(r"C:\Users\someone\AppData\Local\Wren".into())
+            Some(r"C:\Users\someone\AppData\Local\Feather Player".into())
         );
         assert_eq!(
             folder(Some(r"D:\test data".into()), local()),
@@ -456,6 +463,7 @@ mod tests {
         let mut memory = Memory {
             volume: 0.35,
             muted: true,
+            updates: false,
             place: Some(Place {
                 left: -1440,
                 top: 20,
@@ -482,7 +490,7 @@ mod tests {
     fn damage_means_a_fresh_start_or_a_line_less() {
         for text in [
             "",
-            "wren 2\nvolume\t0.5\t0\n",
+            "feather 2\nvolume\t0.5\t0\n",
             "\0\0\0\0",
             "volume\t0.5\t0\n",
         ] {
@@ -490,7 +498,7 @@ mod tests {
         }
 
         let memory = Memory::parse(
-            "wren 1\nvolume\tNaN\t1\nwindow\t1\t2\nwindow\t0\t0\t-5\t10\t0\t0\n\
+            "feather 1\nvolume\tNaN\t1\nwindow\t1\t2\nwindow\t0\t0\t-5\t10\t0\t0\n\
              file\t\t\t\t\t\nfile\tx\tinf\t-1\tt99999999999\ta.mkv\nfile\t1\nnonsense\n\
              file\t5\t600\t1\to\tb.mkv",
         );
@@ -515,6 +523,13 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_version_looks_for_updates() {
+        let memory = Memory::parse("feather 1\nvolume\t0.5\t0\n");
+
+        assert_eq!((memory.volume, memory.updates), (0.5, true));
     }
 
     #[test]

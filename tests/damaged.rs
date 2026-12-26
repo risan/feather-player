@@ -29,7 +29,7 @@ struct Player {
 
 impl Player {
     fn start(file: &Path, seconds: &str, seeks: &str) -> Player {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_wren"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_feather-player"))
             .arg("--self-test")
             .arg(file)
             .args(["--seconds", seconds, "--seeks", seeks])

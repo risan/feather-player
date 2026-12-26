@@ -4,8 +4,8 @@
 mod common;
 
 use common::pipe::{AT_ONCE, Pipe};
-use wren::media::{Media, Next, Pixels, Sought, SoundFormat, Stop};
-use wren::video::Gpu;
+use feather_player::media::{Media, Next, Pixels, Sought, SoundFormat, Stop};
+use feather_player::video::Gpu;
 
 fn decode(name: &str, on_the_card: bool, ten_bit: bool) {
     let gpu = Gpu::new(true).expect("a D3D11 device");
@@ -127,11 +127,11 @@ fn a_file_that_cannot_be_opened_is_explained_in_plain_words() {
 
     assert_eq!(
         why(&nowhere),
-        "Wren cannot find this file. It may have been moved or deleted"
+        "Feather Player cannot find this file. It may have been moved or deleted"
     );
     assert_eq!(
         why(nowhere.parent().unwrap()),
-        "Wren may not open this file. You may lack permission, or another program uses it"
+        "Feather Player may not open this file. You may lack permission, or another program uses it"
     );
     assert_eq!(
         why(&common::media("broken_noise.mkv")),
@@ -139,7 +139,7 @@ fn a_file_that_cannot_be_opened_is_explained_in_plain_words() {
     );
     assert_eq!(
         why(&common::media("names_hls.m3u8")),
-        "Wren does not play this kind of file"
+        "Feather Player does not play this kind of file"
     );
 }
 

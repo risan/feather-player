@@ -3,9 +3,9 @@
 
 mod common;
 
+use feather_player::media::{Media, Next, SoundFormat, Stop};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::GetCurrentProcess;
-use wren::media::{Media, Next, SoundFormat, Stop};
 
 fn peak_megabytes() -> usize {
     let mut counters = PROCESS_MEMORY_COUNTERS::default();

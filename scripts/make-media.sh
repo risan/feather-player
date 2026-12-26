@@ -313,7 +313,7 @@ def ass(language):
     return (head + "".join(lines)).encode()
 
 
-# Picture subtitles with nothing in them: Wren lists them and cannot show them.
+# Picture subtitles with nothing in them: Feather lists them and cannot show them.
 def pgs():
     def segment(seconds, kind, content):
         return b"PG" + struct.pack(">IIBH", seconds * 90000, 0, kind, len(content)) + content

@@ -4,11 +4,11 @@ of the contract for slice 2. Slice 3 adds what is marked (3); until then it is n
 button that does nothing is worse than no button.
 
 ## Frame
-- Wren draws its own title bar and keeps the Windows behaviour: resize edges, shadow, rounded corners,
+- Feather draws its own title bar and keeps the Windows behaviour: resize edges, shadow, rounded corners,
   snap layouts on the maximize button, system menu (Alt Space, right click), double click to maximize.
-- The bar shows the file name. The taskbar shows `name - Wren`.
+- The bar shows the file name. The taskbar shows `name - Feather Player`.
 - A fresh window is small (576 x 220 DIP), which a first music file keeps. A first video makes it fit
-  the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Wren
+  the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Feather
   leaves the size alone. The smallest size is 360 x 200 DIP.
 
 ## Showing and hiding (video)
@@ -55,7 +55,7 @@ Tab move the focus with a visible ring; Space or Enter presses it; arrows move i
 the bars. Without focus the arrows mean seek and volume.
 
 ## Files in the folder
-- The files of the same folder that Wren can open, sorted like Explorer (`StrCmpLogicalW`). Only names:
+- The files of the same folder that Feather can open, sorted like Explorer (`StrCmpLogicalW`). Only names:
   lengths would mean opening every file. Read on a thread, because a network folder can be slow.
 - The list takes 250 DIP beside the picture. In full screen, or below 700 DIP, it lies over it.
 - A music window has no picture to stand beside, and is too low to lie over. It grows 220 DIP for a
@@ -69,8 +69,8 @@ the bars. Without focus the arrows mean seek and volume.
 - The step at the end goes by the name of the file, so that nothing has to be opened to find it. An MKV
   or MP4 with only sound plays when it is chosen, and this step skips it.
 - A file that is gone or broken shows its message, and next and previous still work. The message says
-  in plain words what is wrong: damaged, not found, not allowed or a kind that Wren does not play.
-- A folder without files that Wren plays, or one that cannot be read, is said in the top left for 4 s.
+  in plain words what is wrong: damaged, not found, not allowed or a kind that Feather does not play.
+- A folder without files that Feather plays, or one that cannot be read, is said in the top left for 4 s.
 - Several dropped files play in Explorer order and are the list. A dropped folder opens its files.
 
 ## Music
@@ -80,6 +80,26 @@ the bars. Without focus the arrows mean seek and volume.
 ## Empty window
 - Open file, `Ctrl O`, `or drop it here`, in the middle of the window until there are recent files to
   stand below them. Recent files (3).
+
+## Updates
+- Nothing shows while there is no newer version, and no dialog ever opens. A film whose controls are away
+  is not disturbed: the button waits in the title bar until that shows.
+- The button has the accent colour and stands left of the caption buttons. The file name is cut to make
+  room. It says `Update to 0.2.0`, then `Updating 42 %` (dimmed), then `Restart to update`. Tab reaches it
+  last.
+- A restart opens the same file at the same place, also a short one, playing or paused as before, with
+  the same speed. Full screen, the open list and the files that were dropped together are not kept.
+  Without a restart, the next start is the new version. The old window closes only once the new one is up,
+  and otherwise goes on and says `The new version could not be started`.
+- A click does what the button or the menu showed when the mouse went down or the menu opened. If that has
+  changed since, it does nothing.
+- A failure is said in the top left while the controls show, and the button says `Try update again`. In a
+  folder that cannot be written it says `Download 0.2.0` and opens the download page in the browser.
+- The right click menu ends with what the button does, `Check for updates`, and `Check for updates daily`
+  with a check mark, which is remembered. A check from the menu answers in the top left: `Feather Player
+  0.1.0 is up to date`, `Could not reach GitHub` or `Could not read the latest release`.
+- The daily check comes 5 s after the start, at most once a day over all windows, also after one that
+  failed. A window that stays open looks every hour whether a day has passed.
 
 ## Limits
 - AC3 and AC4 stay true with all of this: 20 MB empty and with music, also with a cover, 200 ms to start.

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    # dav1d 1.5.4 does not build with the compiler of Visual Studio 2026.
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --check
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/ffmpeg-static
+          key: ffmpeg-${{ hashFiles('scripts/build-ffmpeg.ps1', 'third_party/ports/**', 'third_party/triplets/**') }}
+      - run: ./scripts/build-ffmpeg.ps1
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # These tests, and those outside of the library, need the made-up films of scripts/make-media.sh.
+      - run: >-
+          cargo test --locked --lib --
+          --skip the_clock_waits_for_a_full_queue_of_pictures
+          --skip the_sound_waits_for_the_first_picture_to_be_on_screen
+          --skip closing_does_not_wait_for_a_read_that_hangs
+          --skip a_picture_without_a_card_for_it_asks_for_one
+          --skip subtitles_that_are_shown_earlier_are_there_in_time
+          --skip hostile_subtitles_neither_stop_playback_nor_hold_up_closing
+          --skip closing_and_replacing_during_seeks_in_a_damaged_file

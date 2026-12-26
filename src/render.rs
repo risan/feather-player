@@ -825,6 +825,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 full_screen: view.full_screen,
                 tracks: seen.tracks,
                 recent: view.recent.len(),
+                update: view.update.is_some(),
             };
             let layout = layout::layout(&shape);
             let scene = Scene {

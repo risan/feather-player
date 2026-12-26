@@ -1,0 +1,41 @@
+# Maintaining Feather Player
+
+A native Windows video and audio player in Rust, with a C layer over FFmpeg in `native/`. Low memory is
+the main goal: read `.works/player/progress.md` before you change how anything is drawn or loaded.
+
+## Build and test
+```powershell
+scripts\build-ffmpeg.ps1                    # once, about 9 minutes
+cargo build --release --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -- --test-threads=2     # needs media/, made by scripts/make-media.sh in WSL
+scripts\drive.ps1                           # every control, about 7 minutes, on a quiet PC
+scripts\update.ps1                          # an update from one build to the next, with a local server
+scripts\measure.ps1                         # memory and start time, on a quiet PC
+```
+
+CI runs the format, the lints and the tests that need no films.
+
+## Rules
+- No test, script or self-test may ask GitHub for updates.
+- Installed copies trust only `PUBLIC_KEY` in `src/update.rs`. A change of it, of the names of the files,
+  of the tag format `v1.2.3`, of the signed comment `feather-player 1.2.3`, of the lines of `--update` or
+  of the arguments of `--resume` cuts them off from updates.
+- Never install a program before its signature and its version are checked.
+
+## Release
+1. Raise the version in `Cargo.toml` and `Cargo.lock`, `CHANGELOG.md` and `site/public/index.html`, and
+   merge that with green checks.
+2. On a quiet PC, on that commit: `scripts\build-release.ps1`, then every test and script above. A plain
+   `cargo build --release` puts the folders of this PC into the program, and `sign.ps1` refuses it.
+3. `scripts\sign.ps1 -Key <secret key>` signs the program and collects the files of the release.
+4. Make a draft release with the tag `v1.2.3` on that commit and attach all of these files. The FFmpeg
+   source and the notices belong to it: its license asks for them. Publish it only when it is complete,
+   because installed copies look at the latest release.
+5. Deploy the homepage. Then let an older copy update itself.
+
+## Homepage
+`site/public` is served at https://feather.risanb.com by a Cloudflare Worker without a build step. In
+`site`, `npm ci`, then `npm run check` for a dry run and `npm run deploy` to publish. `player.js` draws
+the player and `film.js` its film: keep them like the program. Keep the numbers true to `measure.ps1`.

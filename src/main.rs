@@ -3,14 +3,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use feather_player::selftest::SelfTest;
+use feather_player::update;
+use feather_player::window::{self, Options, Resume};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
-use wren::selftest::SelfTest;
-use wren::window::{self, Options};
 
-const USAGE: &str =
-    "usage: wren [file] | wren --self-test <file> --seconds N [--seeks N] [--speed X] [--slow MS]";
+const USAGE: &str = "usage: feather-player [file] | feather-player --self-test <file> --seconds N [--seeks N] [--speed X] [--slow MS]";
 
 fn options(arguments: &[String]) -> Option<Options> {
     let mut options = Options {
@@ -18,6 +18,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         test: None,
         speed: 1.0,
         slow: Duration::ZERO,
+        resume: None,
     };
 
     match arguments {
@@ -44,6 +45,13 @@ fn options(arguments: &[String]) -> Option<Options> {
             options.file = Some(PathBuf::from(file));
             options.test = Some(SelfTest::new(seconds.parse().ok()?, seeks));
         }
+        // Not for the user: an update starts the new program like this.
+        [name, position, mode, speed, file @ ..] if name == "--resume" && file.len() <= 1 => {
+            let resume = Resume::parse(position, mode, speed)?;
+            options.speed = resume.speed;
+            options.resume = Some(resume);
+            options.file = file.first().map(PathBuf::from);
+        }
         [file] if !file.starts_with("--") => options.file = Some(PathBuf::from(file)),
         _ => return None,
     }
@@ -68,6 +76,13 @@ fn main() {
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
+
+    // Not for the user: the player asks a process of its own about updates.
+    if let [name, work] = arguments.as_slice()
+        && name == "--update"
+    {
+        std::process::exit(update::serve(work));
+    }
 
     if arguments
         .first()

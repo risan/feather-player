@@ -14,12 +14,12 @@ mod ffi {
     use std::ffi::{c_char, c_void};
 
     #[repr(C)]
-    pub struct WrenMedia {
+    pub struct FeatherMedia {
         _private: [u8; 0],
     }
 
     #[repr(C)]
-    pub struct WrenInfo {
+    pub struct FeatherInfo {
         pub duration: f64,
         pub frame_duration: f64,
         pub has_video: i32,
@@ -32,7 +32,7 @@ mod ffi {
     }
 
     #[repr(C)]
-    pub struct WrenPicture {
+    pub struct FeatherPicture {
         pub frame: *mut c_void,
         pub texture: *mut c_void,
         pub slice: i32,
@@ -59,14 +59,14 @@ mod ffi {
     }
 
     #[repr(C)]
-    pub struct WrenSound {
+    pub struct FeatherSound {
         pub samples: *const f32,
         pub count: i32,
         pub time: f64,
     }
 
     #[repr(C)]
-    pub struct WrenStream {
+    pub struct FeatherStream {
         pub kind: i32,
         pub text: i32,
         pub forced: i32,
@@ -80,7 +80,7 @@ mod ffi {
     }
 
     #[repr(C)]
-    pub struct WrenSubtitle {
+    pub struct FeatherSubtitle {
         pub stream: i32,
         pub data: *const u8,
         pub size: i32,
@@ -94,38 +94,50 @@ mod ffi {
     pub const SEEK: i32 = 2;
 
     unsafe extern "C" {
-        pub fn wren_open(
+        pub fn feather_open(
             path: *const c_char,
             check: extern "C" fn(*const c_void) -> i32,
             opaque: *const c_void,
-            info: *mut WrenInfo,
+            info: *mut FeatherInfo,
             error: *mut c_char,
             error_size: i32,
-        ) -> *mut WrenMedia;
-        pub fn wren_close(media: *mut WrenMedia);
-        pub fn wren_stream(media: *const WrenMedia, index: i32, stream: *mut WrenStream) -> i32;
-        pub fn wren_sound_stream(media: *const WrenMedia) -> i32;
-        pub fn wren_select_sound(media: *mut WrenMedia, stream: i32) -> i32;
-        pub fn wren_read_subtitles(media: *mut WrenMedia);
-        pub fn wren_read_ahead(media: *mut WrenMedia, until: f64) -> i32;
-        pub fn wren_next_subtitle(media: *mut WrenMedia, subtitle: *mut WrenSubtitle) -> i32;
-        pub fn wren_set_skip(media: *mut WrenMedia, skip: i32);
-        pub fn wren_duration(media: *const WrenMedia) -> f64;
-        pub fn wren_open_video(media: *mut WrenMedia, d3d11_device: *mut c_void) -> i32;
-        pub fn wren_open_audio(
-            media: *mut WrenMedia,
+        ) -> *mut FeatherMedia;
+        pub fn feather_close(media: *mut FeatherMedia);
+        pub fn feather_stream(
+            media: *const FeatherMedia,
+            index: i32,
+            stream: *mut FeatherStream,
+        ) -> i32;
+        pub fn feather_sound_stream(media: *const FeatherMedia) -> i32;
+        pub fn feather_select_sound(media: *mut FeatherMedia, stream: i32) -> i32;
+        pub fn feather_read_subtitles(media: *mut FeatherMedia);
+        pub fn feather_read_ahead(media: *mut FeatherMedia, until: f64) -> i32;
+        pub fn feather_next_subtitle(
+            media: *mut FeatherMedia,
+            subtitle: *mut FeatherSubtitle,
+        ) -> i32;
+        pub fn feather_set_skip(media: *mut FeatherMedia, skip: i32);
+        pub fn feather_duration(media: *const FeatherMedia) -> f64;
+        pub fn feather_open_video(media: *mut FeatherMedia, d3d11_device: *mut c_void) -> i32;
+        pub fn feather_open_audio(
+            media: *mut FeatherMedia,
             rate: i32,
             channels: i32,
             channel_mask: u32,
         ) -> i32;
-        pub fn wren_next_picture(media: *mut WrenMedia, picture: *mut WrenPicture) -> i32;
-        pub fn wren_picture_free(frame: *mut c_void);
-        pub fn wren_next_sound(media: *mut WrenMedia, sound: *mut WrenSound) -> i32;
-        pub fn wren_tag(media: *const WrenMedia, name: *const c_char, text: *mut c_char, size: i32);
-        pub fn wren_cover(media: *mut WrenMedia, size: i32, pixels: *mut u8) -> i32;
-        pub fn wren_set_speed(media: *mut WrenMedia, speed: f64);
-        pub fn wren_seek(media: *mut WrenMedia, seconds: f64) -> i32;
-        pub fn wren_damage(media: *const WrenMedia) -> i32;
+        pub fn feather_next_picture(media: *mut FeatherMedia, picture: *mut FeatherPicture) -> i32;
+        pub fn feather_picture_free(frame: *mut c_void);
+        pub fn feather_next_sound(media: *mut FeatherMedia, sound: *mut FeatherSound) -> i32;
+        pub fn feather_tag(
+            media: *const FeatherMedia,
+            name: *const c_char,
+            text: *mut c_char,
+            size: i32,
+        );
+        pub fn feather_cover(media: *mut FeatherMedia, size: i32, pixels: *mut u8) -> i32;
+        pub fn feather_set_speed(media: *mut FeatherMedia, speed: f64);
+        pub fn feather_seek(media: *mut FeatherMedia, seconds: f64) -> i32;
+        pub fn feather_damage(media: *const FeatherMedia) -> i32;
     }
 }
 
@@ -299,7 +311,7 @@ extern "C" fn check(flags: *const c_void) -> i32 {
 }
 
 pub struct Media {
-    raw: NonNull<ffi::WrenMedia>,
+    raw: NonNull<ffi::FeatherMedia>,
     /// Codec, sample rate and bits of the sound, for `tags`.
     sound: (String, i32, i32),
     /// C holds a pointer to its flags.
@@ -312,13 +324,13 @@ impl Media {
             .to_str()
             .and_then(|path| CString::new(path).ok())
             .ok_or("The file name cannot be read")?;
-        // SAFETY: WrenInfo holds only numbers and a pointer, for which zero is a valid value.
-        let mut info: ffi::WrenInfo = unsafe { std::mem::zeroed() };
+        // SAFETY: FeatherInfo holds only numbers and a pointer, for which zero is a valid value.
+        let mut info: ffi::FeatherInfo = unsafe { std::mem::zeroed() };
         let mut error = [0 as c_char; 256];
         // SAFETY: `path` is NUL terminated, and `info` and `error` are writable for the given size.
         // The flags live as long as the Media, which keeps a clone of `stop`.
         let raw = unsafe {
-            ffi::wren_open(
+            ffi::feather_open(
                 path.as_ptr(),
                 check,
                 Arc::as_ptr(&stop.0).cast(),
@@ -328,11 +340,11 @@ impl Media {
             )
         };
         let Some(raw) = NonNull::new(raw) else {
-            // SAFETY: wren_open writes a NUL terminated text into `error` when it returns NULL.
+            // SAFETY: feather_open writes a NUL terminated text into `error` when it returns NULL.
             let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
             return Err(error.to_string_lossy().into_owned());
         };
-        // SAFETY: wren_open sets `codec` to a static NUL terminated string.
+        // SAFETY: feather_open sets `codec` to a static NUL terminated string.
         let codec = unsafe { std::ffi::CStr::from_ptr(info.codec) };
         let sound = (
             codec.to_string_lossy().into_owned(),
@@ -362,7 +374,7 @@ impl Media {
     pub fn open_video(&mut self, device: Option<&ID3D11Device>) -> Option<bool> {
         let device = device.map_or(std::ptr::null_mut(), |device| device.as_raw());
         // SAFETY: `raw` is open, and `device` is null or a live ID3D11Device that C adds a reference to.
-        let result = unsafe { ffi::wren_open_video(self.raw.as_ptr(), device) };
+        let result = unsafe { ffi::feather_open_video(self.raw.as_ptr(), device) };
 
         (result >= 0).then_some(result == 1)
     }
@@ -371,7 +383,7 @@ impl Media {
     pub fn open_audio(&mut self, format: SoundFormat) -> bool {
         // SAFETY: `raw` is open.
         let result = unsafe {
-            ffi::wren_open_audio(
+            ffi::feather_open_audio(
                 self.raw.as_ptr(),
                 format.rate as i32,
                 i32::from(format.channels),
@@ -386,7 +398,7 @@ impl Media {
         let mut text = [0_u8; 512];
         // SAFETY: `raw` is open, `name` is NUL terminated, and `text` is writable for its size.
         unsafe {
-            ffi::wren_tag(
+            ffi::feather_tag(
                 self.raw.as_ptr(),
                 name.as_ptr(),
                 text.as_mut_ptr().cast(),
@@ -414,10 +426,10 @@ impl Media {
         let mut tracks = Vec::new();
 
         for index in 0.. {
-            // SAFETY: WrenStream holds numbers, text and a pointer, for which zero is valid.
-            let mut stream: ffi::WrenStream = unsafe { std::mem::zeroed() };
+            // SAFETY: FeatherStream holds numbers, text and a pointer, for which zero is valid.
+            let mut stream: ffi::FeatherStream = unsafe { std::mem::zeroed() };
             // SAFETY: `raw` is open and `stream` is writable.
-            if unsafe { ffi::wren_stream(self.raw.as_ptr(), index, &mut stream) } == 0 {
+            if unsafe { ffi::feather_stream(self.raw.as_ptr(), index, &mut stream) } == 0 {
                 break;
             }
 
@@ -425,7 +437,7 @@ impl Media {
                 continue;
             }
 
-            // SAFETY: wren_stream sets `codec` to a static NUL terminated string.
+            // SAFETY: feather_stream sets `codec` to a static NUL terminated string.
             let codec = unsafe { std::ffi::CStr::from_ptr(stream.codec) }
                 .to_string_lossy()
                 .into_owned();
@@ -451,7 +463,7 @@ impl Media {
     /// The stream that the sound comes from.
     pub fn sound_stream(&self) -> Option<i32> {
         // SAFETY: `raw` is open.
-        let stream = unsafe { ffi::wren_sound_stream(self.raw.as_ptr()) };
+        let stream = unsafe { ffi::feather_sound_stream(self.raw.as_ptr()) };
 
         (stream >= 0).then_some(stream)
     }
@@ -460,24 +472,24 @@ impl Media {
     /// Returns false when that stream cannot be decoded, and then nothing changes.
     pub fn select_sound(&mut self, stream: i32) -> bool {
         // SAFETY: `raw` is open.
-        unsafe { ffi::wren_select_sound(self.raw.as_ptr(), stream) == 1 }
+        unsafe { ffi::feather_select_sound(self.raw.as_ptr(), stream) == 1 }
     }
 
     /// Keeps the text subtitles of all tracks as the file is read, for `next_subtitle`.
     pub fn read_subtitles(&mut self) {
         // SAFETY: `raw` is open.
-        unsafe { ffi::wren_read_subtitles(self.raw.as_ptr()) };
+        unsafe { ffi::feather_read_subtitles(self.raw.as_ptr()) };
     }
 
     /// Reads the file up to `until` seconds ahead of its packets, a few packets in a call. Returns
     /// true when there is more to read.
     pub fn read_ahead(&mut self, until: f64) -> bool {
         // SAFETY: `raw` is open.
-        unsafe { ffi::wren_read_ahead(self.raw.as_ptr(), until) == 1 }
+        unsafe { ffi::feather_read_ahead(self.raw.as_ptr(), until) == 1 }
     }
 
     pub fn next_subtitle(&mut self) -> Option<Subtitle<'_>> {
-        let mut subtitle = ffi::WrenSubtitle {
+        let mut subtitle = ffi::FeatherSubtitle {
             stream: 0,
             data: std::ptr::null(),
             size: 0,
@@ -485,7 +497,7 @@ impl Media {
             duration: 0.0,
         };
         // SAFETY: `raw` is open and `subtitle` is writable.
-        if unsafe { ffi::wren_next_subtitle(self.raw.as_ptr(), &mut subtitle) } == 0 {
+        if unsafe { ffi::feather_next_subtitle(self.raw.as_ptr(), &mut subtitle) } == 0 {
             return None;
         }
 
@@ -509,13 +521,13 @@ impl Media {
     /// How much the picture decoder leaves out from now on. A seek takes it back to nothing.
     pub fn set_skip(&mut self, skip: Skip) {
         // SAFETY: `raw` is open.
-        unsafe { ffi::wren_set_skip(self.raw.as_ptr(), skip as i32) };
+        unsafe { ffi::feather_set_skip(self.raw.as_ptr(), skip as i32) };
     }
 
     /// The length, which a jump of the timestamps changes.
     pub fn duration(&self) -> Option<f64> {
         // SAFETY: `raw` is open.
-        let duration = unsafe { ffi::wren_duration(self.raw.as_ptr()) };
+        let duration = unsafe { ffi::feather_duration(self.raw.as_ptr()) };
 
         (duration > 0.0).then_some(duration)
     }
@@ -525,7 +537,8 @@ impl Media {
     pub fn cover(&mut self, size: u32) -> Option<Vec<u8>> {
         let mut pixels = vec![0; size as usize * size as usize * 4];
         // SAFETY: `raw` is open, and `pixels` has the room for `size` squared pixels.
-        let drawn = unsafe { ffi::wren_cover(self.raw.as_ptr(), size as i32, pixels.as_mut_ptr()) };
+        let drawn =
+            unsafe { ffi::feather_cover(self.raw.as_ptr(), size as i32, pixels.as_mut_ptr()) };
 
         (drawn == 1).then_some(pixels)
     }
@@ -533,27 +546,27 @@ impl Media {
     /// Takes effect at the next seek.
     pub fn set_speed(&mut self, speed: f64) {
         // SAFETY: `raw` is open.
-        unsafe { ffi::wren_set_speed(self.raw.as_ptr(), speed) };
+        unsafe { ffi::feather_set_speed(self.raw.as_ptr(), speed) };
     }
 
     pub fn next_picture(&mut self) -> Next<Picture> {
-        // SAFETY: WrenPicture holds only numbers and pointers, for which zero is a valid value.
-        let mut picture: ffi::WrenPicture = unsafe { std::mem::zeroed() };
+        // SAFETY: FeatherPicture holds only numbers and pointers, for which zero is a valid value.
+        let mut picture: ffi::FeatherPicture = unsafe { std::mem::zeroed() };
         // SAFETY: `raw` is open and `picture` is writable.
-        let code = unsafe { ffi::wren_next_picture(self.raw.as_ptr(), &mut picture) };
+        let code = unsafe { ffi::feather_next_picture(self.raw.as_ptr(), &mut picture) };
 
         Next::from_code(code, || Picture { raw: picture })
     }
 
     /// The samples are interleaved in the format given to `open_audio`.
     pub fn next_sound(&mut self) -> Next<Sound<'_>> {
-        let mut sound = ffi::WrenSound {
+        let mut sound = ffi::FeatherSound {
             samples: std::ptr::null(),
             count: 0,
             time: 0.0,
         };
         // SAFETY: `raw` is open and `sound` is writable.
-        let code = unsafe { ffi::wren_next_sound(self.raw.as_ptr(), &mut sound) };
+        let code = unsafe { ffi::feather_next_sound(self.raw.as_ptr(), &mut sound) };
 
         Next::from_code(code, || Sound {
             time: sound.time,
@@ -566,7 +579,7 @@ impl Media {
 
     pub fn seek(&mut self, seconds: f64) -> Sought {
         // SAFETY: `raw` is open.
-        match unsafe { ffi::wren_seek(self.raw.as_ptr(), seconds) } {
+        match unsafe { ffi::feather_seek(self.raw.as_ptr(), seconds) } {
             0 => Sought::There,
             1 => Sought::AtStart,
             _ => Sought::Lost,
@@ -576,14 +589,14 @@ impl Media {
     /// The number of broken packets and pictures seen so far.
     pub fn damage(&self) -> u32 {
         // SAFETY: `raw` is open.
-        unsafe { ffi::wren_damage(self.raw.as_ptr()) as u32 }
+        unsafe { ffi::feather_damage(self.raw.as_ptr()) as u32 }
     }
 }
 
 impl Drop for Media {
     fn drop(&mut self) {
-        // SAFETY: `raw` came from wren_open and is closed once, here.
-        unsafe { ffi::wren_close(self.raw.as_ptr()) };
+        // SAFETY: `raw` came from feather_open and is closed once, here.
+        unsafe { ffi::feather_close(self.raw.as_ptr()) };
     }
 }
 
@@ -609,7 +622,7 @@ pub enum Pixels<'a> {
 }
 
 pub struct Picture {
-    raw: ffi::WrenPicture,
+    raw: ffi::FeatherPicture,
 }
 
 impl Picture {
@@ -692,8 +705,8 @@ impl Picture {
 
 impl Drop for Picture {
     fn drop(&mut self) {
-        // SAFETY: `frame` came from wren_next_picture and is freed once, here.
-        unsafe { ffi::wren_picture_free(self.raw.frame) };
+        // SAFETY: `frame` came from feather_next_picture and is freed once, here.
+        unsafe { ffi::feather_picture_free(self.raw.frame) };
     }
 }
 

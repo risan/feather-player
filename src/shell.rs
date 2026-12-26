@@ -1,4 +1,4 @@
-//! What Wren asks of the Windows shell: the open dialog, dropped files, the right click menu and
+//! What Feather asks of the Windows shell: the open dialog, dropped files, the right click menu and
 //! showing a file in Explorer.
 
 use std::ffi::OsString;
@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
     DragFinish, DragQueryFileW, FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
     FOS_FORCEFILESYSTEM, FileOpenDialog, HDROP, IFileOpenDialog, SHOpenFolderAndSelectItems,
-    SHParseDisplayName, SIGDN_FILESYSPATH,
+    SHParseDisplayName, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -134,6 +134,25 @@ pub fn show_in_explorer(path: &Path) {
     });
 }
 
+/// Opens a page in the user's browser.
+pub fn open_page(address: String) {
+    // Starting a browser can take a while.
+    std::thread::spawn(move || {
+        let _com = Com::apartment();
+        // SAFETY: the texts live through the call.
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(address),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    });
+}
+
 /// What the right click menu shows as it is now.
 pub struct MenuState {
     pub file: bool,
@@ -148,6 +167,11 @@ pub struct MenuState {
     pub speed: f64,
     /// The rows of the tracks menu.
     pub tracks: Vec<Row>,
+    /// The words of the update button, and whether it can be pressed.
+    pub update: Option<(String, bool)>,
+    /// No check for updates is under way.
+    pub can_check: bool,
+    pub daily: bool,
 }
 
 /// What the items of the menu do, by their number less one. None is "Show in Explorer".
@@ -169,12 +193,20 @@ fn commands() -> Vec<Option<Command>> {
 /// The number of the first track in the right click menu: it and the next ones are rows of
 /// `MenuState::tracks`.
 const TRACK: usize = 100;
+/// The numbers of the items about updates.
+const UPDATE: usize = 50;
+const CHECK: usize = 51;
+const DAILY: usize = 52;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Chosen {
     Command(Command),
     Track(Action),
     ShowInExplorer,
+    /// What the update button does.
+    Update,
+    CheckForUpdates,
+    CheckDaily,
 }
 
 fn append(menu: HMENU, id: usize, text: &str, enabled: bool, checked: bool) -> Result<()> {
@@ -284,7 +316,15 @@ fn fill(menu: HMENU, state: &MenuState) -> Result<()> {
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         append(menu, 5, "Files in this folder\tL", state.file, state.list)?;
         append(menu, 6, &format!("{full}\tF"), state.video, false)?;
-        append(menu, 7, "Show in Explorer", state.file, false)
+        append(menu, 7, "Show in Explorer", state.file, false)?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+
+        if let Some((words, usable)) = &state.update {
+            append(menu, UPDATE, words, *usable, false)?;
+        }
+
+        append(menu, CHECK, "Check for updates", state.can_check, false)?;
+        append(menu, DAILY, "Check for updates daily", true, state.daily)
     }
 }
 
@@ -320,9 +360,14 @@ pub fn context_menu(window: HWND, x: i32, y: i32, state: &MenuState) -> Option<C
         };
     }
 
-    Some(match commands().get(id.checked_sub(1)?)? {
-        Some(command) => Chosen::Command(*command),
-        None => Chosen::ShowInExplorer,
+    Some(match id {
+        UPDATE => Chosen::Update,
+        CHECK => Chosen::CheckForUpdates,
+        DAILY => Chosen::CheckDaily,
+        _ => match commands().get(id.checked_sub(1)?)? {
+            Some(command) => Chosen::Command(*command),
+            None => Chosen::ShowInExplorer,
+        },
     })
 }
 
@@ -383,6 +428,9 @@ mod tests {
             full_screen: false,
             speed: 1.0,
             tracks: Vec::new(),
+            update: None,
+            can_check: true,
+            daily: true,
         };
         // SAFETY: a plain query of this process.
         let menus = || unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) };

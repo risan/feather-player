@@ -5,8 +5,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::pipe::{AT_ONCE, Flow, Pipe};
-use wren::media::{Media, Next, Sought, SoundFormat, Stop};
-use wren::video::Gpu;
+use feather_player::media::{Media, Next, Sought, SoundFormat, Stop};
+use feather_player::video::Gpu;
 
 #[test]
 fn a_file_that_trickles_in_can_be_closed_while_it_is_probed() {

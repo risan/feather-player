@@ -1,4 +1,4 @@
-//! `wren --self-test`: plays a file, seeks, and writes how far apart sound and picture were. It
+//! `feather-player --self-test`: plays a file, seeks, and writes how far apart sound and picture were. It
 //! passes only when the run proves that: with both streams, a sound card, all of the asked playing
 //! time, and pictures that the display itself reported.
 

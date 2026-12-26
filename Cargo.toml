@@ -1,10 +1,16 @@
 [package]
-name = "wren"
+name = "feather-player"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# For scripts/update.ps1 alone: updates come from its own server and key, both set at build time. It must
+# never be on in a program that somebody gets.
+test-update = []
+
 [dependencies]
+minisign-verify = "0.3.2"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -17,7 +23,9 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
@@ -38,10 +46,11 @@ windows-numerics = "0.101"
 
 # Only the tests make pipes.
 [dev-dependencies]
-windows = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_ProcessStatus"] }
+windows = { version = "0.101", features = ["Win32_System_IO", "Win32_System_Pipes", "Win32_System_ProcessStatus"] }
 
 [build-dependencies]
 cc = "1.16"
+winresource = "0.1"
 
 [profile.release]
 lto = true
