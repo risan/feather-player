@@ -1,0 +1,79 @@
+# How the controls behave
+`design.html` shows the look: sizes, colours and glyphs come from there (CSS px = DIP). This file is part
+of the contract for slice 2. Slice 3 adds what is marked (3); until then it is not drawn, because a
+button that does nothing is worse than no button.
+
+## Frame
+- Wren draws its own title bar and keeps the Windows behaviour: resize edges, shadow, rounded corners,
+  snap layouts on the maximize button, system menu (Alt Space, right click), double click to maximize.
+- The bar shows the file name. The taskbar shows `name - Wren`.
+- The first music file of a fresh window makes the window small (576 x 220 DIP), the first video makes it
+  fit the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Wren
+  leaves the size alone. The smallest size is 360 x 200 DIP.
+
+## Showing and hiding (video)
+- Moving the mouse shows title bar, controls and cursor. They fade out after 2 s without movement.
+- They stay while paused, while the mouse is over them, while dragging, while a menu is open, and while
+  the keyboard focus is on a control. Leaving the window hides them at once when it plays.
+- A keyboard command does not bring all controls back. A small label in the top left says what happened
+  for 1 s: `Volume 70 %`, `Muted`, `+5 s  16:09`, `1.25x`, `Paused`. No label when the controls are visible
+  and already show it.
+- Fades take 150 ms, and none when Windows has animations off. No timer runs when nothing changes.
+- Music and the empty window always show everything.
+
+## Controls, from left to right
+| Control | Mouse | Tooltip |
+| --- | --- | --- |
+| Seek bar | 24 DIP high target. Click jumps, drag follows with a jump at most every 100 ms and an exact one on release. Hover shows the time under the mouse and a lighter part. The knob shows on hover, drag and focus | |
+| Play / pause | filled glyph, shows what the click will do | `Play  Space` |
+| Previous, next | dimmed at the end of the folder | `Next file  N` |
+| Volume | click mutes, the glyph shows muted / low / high; bar drags; wheel anywhere is 5 % | `Mute  M` |
+| Time | click changes between length and time left | |
+| Speed | menu: 0.5, 0.75, 1, 1.25, 1.5, 2 | `Speed  [ ]` |
+| Tracks (3) | one menu with Sound and Subtitles; hidden when there is no choice | |
+| Files | opens the list | `Files in this folder  L` |
+| Full screen | not for music | `Full screen  F` |
+
+- Targets are 34 x 32 DIP or larger. Hover, pressed and focus look different. Tooltips after 500 ms.
+- In a narrow window these go first, in this order: volume bar, speed, previous and next, length.
+- On a file without a length the seek bar is dimmed and does nothing.
+- The previous button goes to the start when more than 3 s have played, and to the file before otherwise.
+
+## Picture
+- Click: play or pause, at once. Double click: full screen, and the first click is undone.
+- Dragging the picture moves the window. Right click opens a menu at the mouse with every command and its
+  key: Open, Play, Previous, Next, Speed, Files, Full screen, Show in Explorer.
+
+## Keys
+Space or K play, Left / Right 5 s, Ctrl Left / Right 60 s, Home start, Up / Down volume, M mute, F or
+F11 or Alt Enter full screen, Esc closes a menu, then the list, then full screen, N or Page Down next, P or
+Page Up previous, `[` `]` speed, Backspace normal speed, `,` `.` one picture back or on while paused (back may
+be left out when it needs more than a seek), L list, Ctrl O open, media keys of the keyboard. Tab and Shift
+Tab move the focus with a visible ring; Space or Enter presses it; arrows move in menus, the list and
+the bars. Without focus the arrows mean seek and volume.
+
+## Files in the folder
+- The files of the same folder that Wren can open, sorted like Explorer (`StrCmpLogicalW`). Only names:
+  lengths would mean opening every file. Read on a thread, because a network folder can be slow.
+- The list takes 250 DIP beside the picture. In full screen, or below 700 DIP, it lies over it.
+- Click plays, wheel scrolls, the playing file is marked and scrolled into view. A long name ends in `…`
+  and shows whole in a tooltip.
+- At the end, music goes on with the next music file. A video stops on its last picture and the play
+  button starts it again. The last file stops.
+- A file that is gone or broken shows its message, and next and previous still work.
+- Several dropped files play in Explorer order and are the list. A dropped folder opens its files.
+
+## Music
+- Cover, title, artist and album, format line. Without tags: the file name; without a cover: a plain
+  tile with a note glyph. The cover is scaled once to its drawn size and the big one is freed.
+
+## Empty window
+- Open file, `Ctrl O`, `or drop it here`. Recent files (3).
+
+## Limits
+- AC3 and AC4 stay true with all of this: 20 MB empty and with music, also with a cover, 200 ms to start.
+- Changing speed keeps the pitch. What it needs is loaded only when the speed is not 1.
+- Playing without visible controls costs no more than before. The controls never delay a picture: AC2
+  holds while they fade and while the list scrolls.
+- All text and glyphs come from fonts of Windows. Segoe Fluent Icons is missing on Windows 10: use Segoe
+  MDL2 Assets there, with outlines where it has no filled glyph.

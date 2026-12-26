@@ -32,7 +32,7 @@ it by trimming the working set: the pages come back and playback can stutter.
 ## Decisions
 - Rust, with a C layer in `native/` for FFmpeg: this PC has no libclang for bindings, and a small C API
   keeps FFmpeg's structs out of Rust. (agent)
-- FFmpeg 9.1, LGPL, as DLLs next to the program. Trim our own build in slice 4. (agent)
+- FFmpeg 9.1, LGPL, as DLLs next to the program. Trim our own build in slice 5. (agent)
 - Drawing with the D3D11 video processor and Direct2D on one device. No UI toolkit: it costs more
   memory than the whole goal. (agent)
 - WASAPI shared mode. The sound clock leads and the picture follows. (agent)
@@ -40,8 +40,13 @@ it by trimming the working set: the pages come back and playback can stutter.
 - Out of scope: streaming sites, library, casting, plugins, DVD and Blu-ray menus, HDR output (HDR is
   tone mapped by the driver), styled ASS.
 
+- The look and the behaviour of the controls: `design.html` and `controls.md`. (the user left both to the
+  agent)
+
 ## Slices
 1. wren, `feat/playback`: open, decode, sound, picture, clock, seek, keyboard (after: none)
 2. wren, `feat/controls`: the designed controls, full screen, playlist of the folder (after: 1)
 3. wren, `feat/tracks`: subtitles, track choice, settings, resume (after: 2)
-4. wren, `feat/release`: small FFmpeg build, icon, file types, updates, measured release (after: 1)
+4. wren, `feat/access`: names and states of the controls for screen readers (UI Automation), Windows
+   high contrast and text size (after: 3)
+5. wren, `feat/release`: small FFmpeg build, icon, file types, updates, measured release (after: 1)

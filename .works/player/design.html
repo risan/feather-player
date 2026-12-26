@@ -1,5 +1,5 @@
-<!doctype html><meta charset="utf-8"><style>
-<!-- The controls of slice 2. Needs ui.ttf, icons.ttf (Windows: SegUIVar.ttf, SegoeIcons.ttf), still.jpg and cover.jpg next to it. Not approved yet. -->
+<!doctype html><meta charset="utf-8"><!-- How the controls look. controls.md says how they behave. Needs ui.ttf, icons.ttf (Windows: SegUIVar.ttf, SegoeIcons.ttf), still.jpg and cover.jpg next to it. -->
+<style>
 @font-face{font-family:UI;src:url(ui.ttf);font-weight:300 700}
 @font-face{font-family:IC;src:url(icons.ttf)}
 :root{--bg:#121110;--panel:#1a1917;--text:#f0ede8;--dim:#a19b92;--line:#ffffff14;--accent:#e9a44c}
@@ -13,25 +13,25 @@ body{font:13px/1.35 UI;color:var(--text);background:#2b2a28;padding:28px;width:1
 .cap i{width:44px;text-align:center;font-size:10px}
 i{font:normal 16px/1 IC;display:inline-block}
 .over{position:absolute;left:0;right:0;z-index:2}
-.top{top:0;height:64px!important;align-items:flex-start!important;line-height:32px;color:#fff!important;background:linear-gradient(#000c,#0009 50%,#0000)}.top i{line-height:32px}
+.top{top:0;height:84px!important;align-items:flex-start!important;line-height:32px;color:#fff!important;background:linear-gradient(#000d,#000a 45%,#0004 78%,#0000)}.top i{line-height:32px}
 .bot{bottom:0;background:linear-gradient(#0000,#000c 55%);padding-top:46px}
 .pic{height:100%;background-size:cover;background-position:center 60%}
 .seek{height:16px;margin:0 14px;position:relative}
-.seek:before{content:"";position:absolute;left:0;right:0;top:6px;height:4px;border-radius:2px;background:#ffffff38}
+.seek:before{content:"";position:absolute;left:0;right:0;top:6px;height:4px;border-radius:2px;background:#ffffff66}
 .seek u{position:absolute;left:0;top:6px;height:4px;border-radius:2px;background:var(--accent)}
-.seek s{position:absolute;top:2px;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:#fff}
+.seek b{position:absolute;top:6px;height:4px;background:#ffffff70}.seek s{position:absolute;top:2px;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:#fff}
 .seek em{position:absolute;top:-26px;transform:translateX(-50%);font-style:normal;font-size:12px;background:#000c;padding:2px 7px;border-radius:4px}
 .row{height:42px;display:flex;align-items:center;padding:0 8px 4px;gap:2px}
 .b{width:34px;height:32px;display:grid;place-items:center;border-radius:5px;color:#fff}
 .b.on{background:#ffffff1f}.b.p i{font-size:19px}
-.vol{width:76px;height:4px;border-radius:2px;background:#ffffff38;margin:0 10px 0 4px}.vol:before{content:"";display:block;width:70%;height:100%;border-radius:2px;background:#fff}
+.vol{width:76px;height:4px;border-radius:2px;background:#ffffff66;margin:0 10px 0 4px}.vol:before{content:"";display:block;width:70%;height:100%;border-radius:2px;background:#fff}
 .time{font-variant-numeric:tabular-nums;margin-left:4px}.time span{color:#ffffffa0}
 .sp{flex:1}.t{padding:0 9px;height:32px;line-height:32px;border-radius:5px;color:#fff;font-size:13px}
 .sub{position:absolute;left:0;right:0;bottom:86px;text-align:center;font-size:25px;font-weight:600;color:#fff;text-shadow:0 0 3px #000,0 1px 4px #000,0 0 2px #000}
 .menu{position:absolute;right:92px;bottom:70px;width:206px;background:#1f1d1bf5;border-radius:7px;box-shadow:0 0 0 1px #ffffff1c,0 8px 24px #000a;padding:5px;z-index:3}
 .menu h6{font:600 11px UI;color:var(--dim);padding:6px 9px 3px}
 .menu p{display:flex;padding:0 9px;height:26px;line-height:26px;border-radius:4px}.menu p span{flex:1}.menu p i{font-size:12px;line-height:26px;color:var(--accent)}
-.menu p.h{background:#ffffff14}
+.menu hr{border:0;border-top:1px solid #ffffff1c;margin:5px 4px}.tip{position:absolute;right:8px;bottom:74px;background:#1f1d1bf5;box-shadow:0 0 0 1px #ffffff1c;border-radius:4px;padding:3px 8px;font-size:12px}.tip span{color:var(--dim);margin-left:6px}.menu p.h{background:#ffffff14}
 .list{width:250px;background:var(--panel);border-left:1px solid var(--line);flex:none;font-size:12.5px}
 .list h6{font:600 12px UI;padding:9px 12px 6px;color:var(--dim)}
 .list p{display:flex;gap:8px;padding:0 12px;height:27px;line-height:27px}.list p span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -45,21 +45,21 @@ i{font:normal 16px/1 IC;display:inline-block}
 <div class="win" style="height:563px"><div class="pic" style="background-image:url(still.jpg)"></div>
 <div class="over top cap"><span class="n">Ujung Genteng 2026.mkv</span><i>&#xE921;</i><i>&#xE922;</i><i>&#xE8BB;</i></div>
 <div class="sub">We need more coffee.</div>
-<div class="menu"><h6>Subtitles</h6><p><span>Off</span></p><p class="h"><span>English</span><i>&#xE73E;</i></p><p><span>Indonesian</span></p><p><span>Open a file…</span></p></div>
-<div class="over bot"><div class="seek"><u style="width:38%"></u><s style="left:38%"></s><em style="left:38%">16:04</em></div>
-<div class="row"><span class="b p"><i>&#xE769;</i></span><span class="b"><i>&#xE892;</i></span><span class="b"><i>&#xE893;</i></span><span class="b"><i>&#xE767;</i></span><div class="vol"></div><span class="time">16:04 <span>/ 42:18</span></span><span class="sp"></span><span class="t">1×</span><span class="b"><i>&#xE8D6;</i></span><span class="b on"><i>&#xE7F0;</i></span><span class="b"><i>&#xE8FD;</i></span><span class="b"><i>&#xE740;</i></span></div></div></div></div>
+<div class="menu"><h6>Sound</h6><p><span>English 5.1</span><i>&#xE73E;</i></p><p><span>Commentary</span></p><hr><h6>Subtitles</h6><p><span>Off</span></p><p class="h"><span>English</span><i>&#xE73E;</i></p><p><span>Indonesian</span></p><p><span>Open a file…</span></p></div>
+<div class="over bot"><div class="seek"><u style="width:38%"></u><s style="left:38%"></s><b style="left:38%;width:20%"></b><em style="left:58%">24:28</em></div>
+<div class="row"><span class="b p"><i>&#xF8AE;</i></span><span class="b"><i>&#xF8AC;</i></span><span class="b"><i>&#xF8AD;</i></span><span class="b"><i>&#xE767;</i></span><div class="vol"></div><span class="time">16:04 <span>/ 42:18</span></span><span class="sp"></span><span class="t">1×</span><span class="b on"><i>&#xE7F0;</i></span><span class="b"><i>&#xE8FD;</i></span><span class="b"><i>&#xE740;</i></span></div></div></div></div>
 <div><p class="note"><b>2. Music.</b> A small window, with the cover from the file.</p>
-<div class="win"><div class="cap"><span class="n">Rainy Terrace - Wren</span><i>&#xE921;</i><i>&#xE922;</i><i>&#xE8BB;</i></div>
+<div class="win"><div class="cap"><span class="n">Rainy Terrace.flac</span><i>&#xE921;</i><i>&#xE922;</i><i>&#xE8BB;</i></div>
 <div style="display:flex;gap:16px;padding:8px 16px 16px;align-items:center"><div style="width:104px;height:104px;border-radius:6px;background:url(cover.jpg) center/cover;flex:none"></div><div style="min-width:0"><div style="font-size:21px;font-weight:600">Rainy Terrace</div><div style="color:var(--dim);margin-top:2px">The Paper Lanterns · Small Hours</div><div style="color:var(--dim);margin-top:12px;font-size:12px">FLAC · 44.1 kHz · 16-bit</div></div></div>
 <div class="seek"><u style="width:61%"></u><s style="left:61%"></s></div>
-<div class="row"><span class="b p"><i>&#xE768;</i></span><span class="b"><i>&#xE892;</i></span><span class="b"><i>&#xE893;</i></span><span class="b"><i>&#xE767;</i></span><div class="vol"></div><span class="time">02:31 <span>/ 04:07</span></span><span class="sp"></span><span class="t">1×</span><span class="b"><i>&#xE8FD;</i></span></div></div>
+<div class="row"><span class="b p"><i>&#xF5B0;</i></span><span class="b"><i>&#xF8AC;</i></span><span class="b"><i>&#xF8AD;</i></span><span class="b"><i>&#xE767;</i></span><div class="vol"></div><span class="time">02:31 <span>/ 04:07</span></span><span class="sp"></span><span class="t">1×</span><span class="b"><i>&#xE8FD;</i></span></div></div>
 <p class="note" style="margin-top:26px"><b>3. Empty.</b> Drop a file, open one, or continue where you stopped.</p>
 <div class="win"><div class="cap"><span class="n">Wren</span><i>&#xE921;</i><i>&#xE922;</i><i>&#xE8BB;</i></div>
 <div style="padding:10px 14px 14px"><div style="display:flex;align-items:center;gap:10px;padding:0 10px 10px"><span style="background:var(--accent);color:#1b1206;font-weight:600;border-radius:5px;padding:6px 14px">Open file</span><span class="key">Ctrl O</span><span style="color:var(--dim)">or drop it here</span></div>
 <div class="rec"><p class="h"><span>Ujung Genteng 2026.mkv</span><em>16:04 of 42:18</em></p><p><span>Rainy Terrace.flac</span><em>04:07</em></p><p><span>Train to Bandung.mp4</span><em>1:02:10 of 1:48:33</em></p><p><span>Lecture 07.webm</span><em>51:20</em></p></div></div></div></div>
 <div><p class="note"><b>4. Files in this folder.</b> The list opens beside the picture and never covers it.</p>
-<div class="win" style="height:470px"><div class="cap"><span class="n">Ujung Genteng 2026.mkv - Wren</span><i>&#xE921;</i><i>&#xE922;</i><i>&#xE8BB;</i></div>
+<div class="win" style="height:470px"><div class="cap"><span class="n">Ujung Genteng 2026.mkv</span><i>&#xE921;</i><i>&#xE922;</i><i>&#xE8BB;</i></div>
 <div style="display:flex;flex:1;min-height:0"><div style="flex:1;position:relative;background:#000;display:flex;align-items:center"><div class="pic" style="background-image:url(still.jpg);height:auto;aspect-ratio:16/9;width:100%"></div>
-<div class="over bot"><div class="seek"><u style="width:38%"></u><s style="left:38%"></s></div><div class="row"><span class="b p"><i>&#xE769;</i></span><span class="b"><i>&#xE892;</i></span><span class="b"><i>&#xE893;</i></span><span class="b"><i>&#xE767;</i></span><div class="vol"></div><span class="time">16:04 <span>/ 42:18</span></span><span class="sp"></span><span class="t">1×</span><span class="b"><i>&#xE8D6;</i></span><span class="b"><i>&#xE7F0;</i></span><span class="b on"><i>&#xE8FD;</i></span><span class="b"><i>&#xE740;</i></span></div></div></div>
-<div class="list"><h6>Trips · 7 files</h6><p><span>Bromo sunrise.mp4</span><em>08:12</em></p><p><span>Garut by bike.mkv</span><em>21:47</em></p><p><span>Pangandaran.mp4</span><em>12:30</em></p><p><span>Train to Bandung.mp4</span><em>1:48:33</em></p><p class="a"><span>Ujung Genteng 2026.mkv</span><em>42:18</em></p><p><span>Ujung Genteng drone.mp4</span><em>05:51</em></p><p><span>Yogya night walk.webm</span><em>33:09</em></p></div></div></div></div>
+<div class="over bot"><span class="tip">Files in this folder<span>L</span></span><div class="seek"><u style="width:38%"></u><s style="left:38%"></s></div><div class="row"><span class="b p"><i>&#xF8AE;</i></span><span class="b"><i>&#xF8AC;</i></span><span class="b"><i>&#xF8AD;</i></span><span class="b"><i>&#xE767;</i></span><div class="vol"></div><span class="time">16:04 <span>/ 42:18</span></span><span class="sp"></span><span class="t">1×</span><span class="b"><i>&#xE7F0;</i></span><span class="b on"><i>&#xE8FD;</i></span><span class="b"><i>&#xE740;</i></span></div></div></div>
+<div class="list"><h6>Trips · 7 files</h6><p><span>Bromo sunrise.mp4</span></p><p><span>Garut by bike.mkv</span></p><p><span>Pangandaran.mp4</span></p><p><span>Train to Bandung.mp4</span></p><p class="a"><span>Ujung Genteng 2026.mkv</span></p><p><span>Ujung Genteng drone.mp4</span></p><p><span>Yogya night walk.webm</span></p></div></div></div></div>
 </div>
