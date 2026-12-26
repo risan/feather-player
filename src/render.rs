@@ -651,7 +651,19 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
         }
 
         if dirty || words_now != drawn {
-            screen.present(current.as_ref(), &words_now, dpi)?;
+            if let Err(error) = screen.present(current.as_ref(), &words_now, dpi) {
+                // SAFETY: the device is live. It only reports whether the driver dropped it.
+                unsafe { target.gpu.device.GetDeviceRemovedReason()? };
+
+                // The device is fine, so it is this picture that it cannot draw. Sound goes on.
+                let Some(playing) = playing.as_ref().filter(|_| current.take().is_some()) else {
+                    return Err(error);
+                };
+                playing.shared.state().message = Some("The picture cannot be shown".into());
+                new_picture = None;
+                continue;
+            }
+
             drawn = words_now;
 
             if let Some(picture) = new_picture {
