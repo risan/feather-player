@@ -1,4 +1,4 @@
-# Signs the release build and writes its checksum, ready to attach to a release. Needs rsign
+# Signs the release build and collects the files of a release in target/release-files. Needs rsign
 # (cargo install rsign2 --locked). The secret key stays outside of the repository.
 param(
     [Parameter(Mandatory)] [string] $Key,
@@ -33,6 +33,21 @@ if ($LASTEXITCODE -ne 0) {
     throw 'This key does not match the public key in src/update.rs.'
 }
 
+# The license of FFmpeg asks for its source code beside every copy of the program.
+$port = Get-Content "$root/third_party/ports/ffmpeg/portfile.cmake" -Raw
+$commit = [regex]::Match($port, 'REF ([0-9a-f]{40})').Groups[1].Value
+$expected = [regex]::Match($port, 'SHA512 ([0-9a-f]{128})').Groups[1].Value
+$files = Join-Path $root 'target/release-files'
+New-Item -ItemType Directory -Force $files | Out-Null
+$source = Join-Path $files 'ffmpeg-source.tar.gz'
+
+if (-not (Test-Path $source) -or (Get-FileHash $source -Algorithm SHA512).Hash -ne $expected) {
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest "https://github.com/FFmpeg/FFmpeg/archive/$commit.tar.gz" -OutFile $source -UseBasicParsing
+    if ((Get-FileHash $source -Algorithm SHA512).Hash -ne $expected) { throw 'The FFmpeg source is not the one that was built.' }
+}
+
+Copy-Item $path, $signature, (Join-Path $root 'THIRD-PARTY.txt') $files -Force
 $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
-Set-Content (Join-Path (Split-Path $path) 'SHA256SUMS.txt') "$hash  feather-player.exe`n" -NoNewline
-"Signed $version, SHA-256 $hash"
+Set-Content (Join-Path $files 'SHA256SUMS.txt') "$hash  feather-player.exe`n" -NoNewline
+"Signed $version, SHA-256 $hash. The files of the release are in $files"
