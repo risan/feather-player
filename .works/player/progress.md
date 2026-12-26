@@ -50,3 +50,5 @@
   window by hand while it plays.
 - A decoder on the processor that is slower than real time does not skip pictures to catch up.
 - The path for a picture that the card cannot draw has never run.
+- A file whose timestamps jump far ahead for sound and picture together (joined TS recordings) plays
+  silence for the length of the jump. Not seen, read from the code. Fix it in slice 3 at the latest.
