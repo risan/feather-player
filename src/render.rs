@@ -660,7 +660,6 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                     return Err(error);
                 };
                 playing.shared.state().message = Some("The picture cannot be shown".into());
-                new_picture = None;
                 continue;
             }
 
