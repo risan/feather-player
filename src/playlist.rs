@@ -63,6 +63,14 @@ pub fn same_name(a: &Path, b: &Path) -> bool {
     a == b || name(a).to_lowercase() == name(b).to_lowercase()
 }
 
+/// Whether two full paths are one file for Windows, which does not tell cases apart. Nothing is
+/// asked of the disk.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let lower = |path: &Path| path.as_os_str().to_string_lossy().to_lowercase();
+
+    a == b || lower(a) == lower(b)
+}
+
 /// What a folder holds: the files that can be opened, in order. Slow for a folder on a network.
 pub fn read_folder(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder)?

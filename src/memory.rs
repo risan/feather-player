@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::playlist::same_path;
+
 /// The newest files that are remembered.
 pub const FILES: usize = 50;
 const NAME: &str = "memory.txt";
@@ -241,7 +243,7 @@ impl Memory {
     }
 
     pub fn entry(&self, path: &Path) -> Option<&Entry> {
-        self.files.iter().find(|entry| entry.path == path)
+        self.files.iter().find(|entry| same_path(&entry.path, path))
     }
 
     pub fn apply(&mut self, change: &Change) {
@@ -253,12 +255,13 @@ impl Memory {
             Change::Place(place) => self.place = Some(*place),
             Change::File(entry) => {
                 if field(&entry.path).is_some() {
-                    self.files.retain(|other| other.path != entry.path);
+                    self.files
+                        .retain(|other| !same_path(&other.path, &entry.path));
                     self.files.insert(0, entry.clone());
                     self.files.truncate(FILES);
                 }
             }
-            Change::Remove(path) => self.files.retain(|entry| entry.path != *path),
+            Change::Remove(path) => self.files.retain(|entry| !same_path(&entry.path, path)),
             Change::Clear => self.files.clear(),
         }
     }
@@ -277,14 +280,17 @@ pub fn folder(chosen: Option<OsString>, local: Option<OsString>) -> Option<PathB
     }
 }
 
-fn read(folder: &Path) -> Memory {
+/// A file that is not there, or whose text is damaged, means a fresh start. Any other error says
+/// nothing about what the file holds, so it must not be written over.
+fn read(folder: &Path) -> io::Result<Memory> {
     let mut bytes = Vec::new();
     let read =
         File::open(folder.join(NAME)).and_then(|file| file.take(LIMIT).read_to_end(&mut bytes));
 
     match read {
-        Ok(_) => Memory::parse(&String::from_utf8_lossy(&bytes)),
-        Err(_) => Memory::default(),
+        Ok(_) => Ok(Memory::parse(&String::from_utf8_lossy(&bytes))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Memory::default()),
+        Err(error) => Err(error),
     }
 }
 
@@ -311,7 +317,7 @@ fn lock(folder: &Path) -> io::Result<File> {
 fn write(folder: &Path, changes: &[Change]) -> io::Result<()> {
     fs::create_dir_all(folder)?;
     let _lock = lock(folder)?;
-    let mut memory = read(folder);
+    let mut memory = read(folder)?;
 
     for change in changes {
         memory.apply(change);
@@ -347,6 +353,11 @@ fn run(folder: &Path, changes: &Receiver<Change>) {
             waiting.clear();
         }
     }
+
+    // One more try for what could not be written, now that the window closes.
+    if !waiting.is_empty() {
+        write(folder, &waiting).ok();
+    }
 }
 
 /// The thread that writes the file. Dropping it writes what is left.
@@ -358,7 +369,8 @@ pub struct Store {
 impl Store {
     /// Reads what is remembered in `folder`, and starts to write there.
     pub fn open(folder: PathBuf) -> (Store, Memory) {
-        let memory = read(&folder);
+        // Without it this run starts fresh, and each write reads the file again.
+        let memory = read(&folder).unwrap_or_default();
         let (send, receive) = channel();
         let thread = std::thread::spawn(move || run(&folder, &receive));
         let store = Store {
@@ -559,7 +571,7 @@ mod tests {
         drop(first);
         drop(second);
 
-        let memory = read(&folder.0);
+        let memory = read(&folder.0).unwrap();
         assert_eq!(memory.files.len(), 20);
         assert_eq!(memory.volume, 0.5);
         assert!(!folder.0.join("memory.new").exists());
@@ -576,6 +588,43 @@ mod tests {
         store.change(Change::File(entry(r"C:\a.mkv")));
         drop(store);
 
-        assert_eq!(read(&folder.0).files, [entry(r"C:\a.mkv")]);
+        assert_eq!(read(&folder.0).unwrap().files, [entry(r"C:\a.mkv")]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_and_tried_again() {
+        let folder = Folder::new("busy");
+        write(&folder.0, &[Change::File(entry(r"C:\another window.mkv"))]).unwrap();
+        // Nobody else may read it, and it can still be replaced, which must not happen.
+        let delete_only = 4;
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(delete_only)
+            .open(folder.0.join(NAME))
+            .unwrap();
+        let change = [Change::File(entry(r"C:\mine.mkv"))];
+
+        assert!(read(&folder.0).is_err());
+        assert!(write(&folder.0, &change).is_err());
+        drop(held);
+        write(&folder.0, &change).unwrap();
+
+        assert_eq!(
+            read(&folder.0).unwrap().files,
+            [entry(r"C:\mine.mkv"), entry(r"C:\another window.mkv")]
+        );
+    }
+
+    #[test]
+    fn a_path_in_other_cases_is_the_same_file() {
+        let mut memory = Memory::default();
+        memory.apply(&Change::File(entry(r"C:\Films\Ärger.MKV")));
+        memory.apply(&Change::File(entry(r"c:\films\other.mkv")));
+        memory.apply(&Change::File(entry(r"c:\films\ärger.mkv")));
+
+        assert_eq!(memory.files.len(), 2);
+        assert!(memory.entry(Path::new(r"C:\FILMS\ÄRGER.mkv")).is_some());
+        memory.apply(&Change::Remove(r"C:\FILMS\ÄRGER.mkv".into()));
+        assert_eq!(memory.files, [entry(r"c:\films\other.mkv")]);
     }
 }
