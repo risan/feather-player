@@ -113,6 +113,8 @@ public sealed class Wren : IDisposable {
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint cb, time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput input);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
     [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] keys);
@@ -311,6 +313,13 @@ public sealed class Wren : IDisposable {
         }
     }
 
+    // Seconds since somebody used the real mouse or keyboard, which posted messages do not count as.
+    public static double SinceInput() {
+        var input = new LastInput { cb = 8 };
+        GetLastInputInfo(ref input);
+        return unchecked((uint)Environment.TickCount - input.time) / 1000.0;
+    }
+
     public bool HasExited() { return WaitForSingleObject(info.process, 0) == 0; }
 
     public int ExitCode(int milliseconds) {
@@ -344,7 +353,10 @@ function Check([string] $name, [bool] $passed, [string] $found = '') {
     }
     else {
         $script:failures += $name
-        Write-Host "  FAIL  $name $found"
+        # The real mouse over a menu, or a click elsewhere, disturbs some checks.
+        $used = [Wren]::SinceInput()
+        $who = if ($used -lt 10) { " (somebody used the PC $([math]::Round($used, 1)) s ago)" }
+        Write-Host "  FAIL  $name $found$who"
     }
 }
 
@@ -522,6 +534,8 @@ function Close-Wren {
 function Show-Controls { Move-Mouse 5 100; Move-Mouse 6 100; $null = Wait-For { (Alpha) -eq 100 } }
 function Hide-Controls { $null = $w.Send(0x02A3, 0, 0); $null = Wait-For { (Alpha) -eq 0 } 6 }
 function Right-Click([int] $x, [int] $y) {
+    # The window can have grown under the real pointer, which would take the highlight of the menu.
+    Step-Aside $w
     $w.Post(0x0204, 2, (At $x $y))
     $w.Post(0x0205, 0, (At $x $y))
     Check 'a right click opens a menu' (Wait-For { $w.Find('#32768') -ne [IntPtr]::Zero })
