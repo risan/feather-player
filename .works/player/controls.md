@@ -81,6 +81,23 @@ the bars. Without focus the arrows mean seek and volume.
 - Open file, `Ctrl O`, `or drop it here`, in the middle of the window until there are recent files to
   stand below them. Recent files (3).
 
+## Updates
+- Nothing shows while there is no newer version, and no dialog ever opens. A film whose controls are away
+  is not disturbed: the button waits in the title bar until that shows.
+- The button has the accent colour and stands left of the caption buttons. The file name is cut to make
+  room. It says `Update to 0.2.0`, then `Updating 42 %` (dimmed), then `Restart to update`. Tab reaches it
+  last.
+- A restart opens the same file at the same place, also a short one, playing or paused as before, with
+  the same speed. Full screen, the open list and the files that were dropped together are not kept.
+  Without a restart, the next start is the new version.
+- A failure is said in the top left while the controls show, and the button says `Try update again`. In a
+  folder that cannot be written it says `Download 0.2.0` and opens the download page in the browser.
+- The right click menu ends with what the button does, `Check for updates`, and `Check for updates daily`
+  with a check mark, which is remembered. A check from the menu answers in the top left: `Feather Player
+  0.1.0 is up to date` or `Could not reach GitHub`.
+- The daily check comes 5 s after the start, at most once a day over all windows, also after one that
+  failed.
+
 ## Limits
 - AC3 and AC4 stay true with all of this: 20 MB empty and with music, also with a cover, 200 ms to start.
 - Changing speed keeps the pitch. What it needs is loaded only when the speed is not 1.

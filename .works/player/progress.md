@@ -9,6 +9,8 @@
   keeps music off the graphics driver. One external review covered both: 19 of its 23 findings are
   fixed and 4 rejected. Slice 4 is not started.
 
+- Slice 3 of `../release/brief.md` (`feat/update`) is built: updates. Not reviewed by another model yet.
+
 ## Build and check (Windows toolchain, from PowerShell)
 - A fresh clone: `scripts\get-ffmpeg.ps1`, then `cargo build --release`.
 - Test files: `./scripts/make-media.sh` in WSL (about 3 minutes, `media/` is git-ignored).
@@ -21,6 +23,13 @@
 - `scripts\drive.ps1` needs a release build and takes about 10 minutes. It posts messages to Feather's own
   window and asks it for its state with the window message `FeatherPlayer.Query`. Keep the mouse away from the
   window. `-Shots <folder>` writes pictures of the window.
+- `scripts\update.ps1` drives an update from one build to the next in about 4 minutes, with its own server
+  and key. Its two builds have the cargo feature `test-update`, which takes the address, the key and the
+  version from `FEATHER_TEST_*` at build time. Both drive scripts share `scripts\window.ps1`.
+- No test or script may reach GitHub. With `FEATHER_DATA` set there is no daily check, but `Check for
+  updates` in the menu does ask GitHub, so never choose it in a script that drives a normal build.
+- `scripts\sign.ps1 -Key <file>` signs `target\release\feather-player.exe` for a release. It refuses a
+  build with another key or version than the source, or one that needs the Visual C++ runtime.
 - Feather remembers in `%LOCALAPPDATA%\Feather Player\memory.txt`. `FEATHER_DATA` (a full path) names another folder;
   set to anything else, nothing is remembered. `drive.ps1` and `measure.ps1` set it to a folder under
   `target`, and the self test remembers nothing. Set it too when you try a build by hand.
@@ -64,6 +73,14 @@
 - The sync test fails now and then while other programs use the graphics card or the processor:
   `Present` then blocks for up to 280 ms. Run it on a quiet machine.
 
+- `WinHttpQueryHeaders` gives the status only as a number of 32 bits, not of 64 (error 12154).
+- A program that was renamed while it runs still finds itself under its old name, which is the new program
+  after an update. So the process that a window starts for updates can be newer than the window. Its
+  arguments and lines (`Answer` in `src/update.rs`), and those of `--resume` (`src/window/update.rs`), are
+  shared by two versions: do not change what they mean.
+- Installed copies trust only `PUBLIC_KEY` in `src/update.rs`. Changing it, the names of the release files,
+  the tag `v1.2.3` or the signed comment `feather-player 1.2.3` cuts them off from updates.
+
 ## Shape
 - `native/media.c`: demux, packet queues, decode, seek, resample, speed, tags, cover. One thread owns it.
 - `src/player.rs`: the shared state and the decode thread. `src/audio.rs`: the time keeping thread
@@ -77,12 +94,18 @@
 - `src/subtitle.rs`: the parser of SRT, ASS, WebVTT and mov_text (our own, no FFmpeg subtitle
   decoder). `src/tracks.rs`: names of tracks and which one is on. `src/memory.rs`: what is remembered,
   and the thread that writes it. Subtitle files are read on threads of their own.
+- `src/update.rs`: finds, checks and installs a release, in a process of its own (`feather-player --update
+  check` or `install`) that says what happens on its output and ends when the player does. It also has
+  the player's side of that, and `update.txt`, which holds the time of the last check. `src/http.rs`:
+  WinHTTP. `src/window/update.rs`: the button, the menu items and the restart.
 
 ## Measured on 2026-12-26 (RTX 5070 Ti, 143 Hz, 125 % scaling, private working set)
 - Start to a visible window: 22 to 27 ms median, 27 to 37 ms worst.
 - Memory, with 50 remembered files: empty 4.4 MB, MP3 7.9, FLAC 7.3, MP3 with a 3500 px cover 7.9, music
   named MP4 10.6, a folder of 10,000 names 9.8, music after a video 10.5, 1080p 49.7, 4K 89.5, 1080p on
   the processor 72.8. Before `feat/memory`: empty 15.2, MP3 18.6, music after a video 29.5.
+- A check for updates leaves 0.1 to 0.4 MB in an empty window, and the update itself 0.3 MB more. The
+  updater made the program 0.2 MB larger.
 - Self-test, 25 s with 20 seeks, largest difference: 1080p 6 to 37 ms, 4K 21 to 29 ms.
 - With a decoder that takes 45 ms more for each picture of 33 ms (`--slow 45`), the picture is at most
   190 to 330 ms late. It gets there where the file has few pictures that nothing else needs.
