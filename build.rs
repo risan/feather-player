@@ -13,8 +13,15 @@ fn main() {
         "FFmpeg is missing. Run scripts/get-ffmpeg.ps1 first."
     );
 
-    println!("cargo:rerun-if-changed=native/media.c");
-    println!("cargo:rerun-if-changed=native/media.h");
+    // Cargo looks into directories, so these cover the headers, definitions and DLLs of FFmpeg.
+    for input in ["native", "include", "lib", "bin"] {
+        let path = match input {
+            "native" => root.join(input),
+            _ => ffmpeg.join(input),
+        };
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+
     cc::Build::new()
         .file("native/media.c")
         // FFmpeg's headers have warnings of their own.
@@ -51,10 +58,9 @@ fn main() {
 
         for directory in [profile, out.as_path()] {
             let target = directory.join(&name);
-            let size = |path: &Path| fs::metadata(path).map(|data| data.len()).ok();
 
             // A running player locks its DLLs, so only copy one that changed.
-            if size(&target) != size(&source) {
+            if fs::read(&target).ok() != fs::read(&source).ok() {
                 fs::copy(&source, &target).unwrap();
             }
         }

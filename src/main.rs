@@ -43,7 +43,8 @@ fn options(arguments: &[String]) -> Option<Options> {
 fn attach_console() {
     // SAFETY: both calls only read or set the standard handles of this process.
     unsafe {
-        if GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|handle| handle.is_invalid()) {
+        // Fails when there is no handle, which is the case that needs the console.
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_err() {
             AttachConsole(ATTACH_PARENT_PROCESS).ok();
         }
     }
