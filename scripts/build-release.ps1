@@ -11,6 +11,8 @@ try {
     # Does nothing when the libraries are those of this version.
     & "$PSScriptRoot\build-ffmpeg.ps1"
 
+    # Cargo reports its progress as errors, which end a script when its output goes to a file.
+    $ErrorActionPreference = 'Continue'
     cargo build --release --locked --config $flags
 
     if ($LASTEXITCODE -ne 0) {
