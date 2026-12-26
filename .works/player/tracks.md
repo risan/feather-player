@@ -64,5 +64,5 @@ Part of the contract for slice 3, together with the items marked (3) in `control
 - A decoder that is slower than real time skips pictures to stay with the sound.
 
 ## Limits
-- AC2, AC3 and AC4 as before. AC3 with a full list of 50 files. Music memory has about 1 MB to spare.
-- Accepted: music after a video keeps 28 to 29 MB until Wren closes. It is memory of the graphics driver.
+- AC2, AC3 and AC4 as before. AC3 with a full list of 50 files.
+- Accepted: music right after a video is over the limit for about 10 s, until the driver lets go.

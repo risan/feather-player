@@ -4,8 +4,7 @@
 - Slice 1 (`feat/playback`) is built. The 20 findings of its external review and the late pictures
   after a seek are fixed.
 - Slice 2 (`feat/controls`) is built: everything in `controls.md` that is not marked (3). The 33
-  findings of its external review are fixed, except that music after a video does not fit the memory
-  limit (see Left open).
+  findings of its external review are fixed.
 - Slice 3 (`feat/tracks`) is built: `tracks.md` and the items marked (3). Its external review has not
   run. Slice 4 is not started.
 
@@ -34,7 +33,13 @@
   crashes (seen with `av_asprintf`).
 - AV1 needs FFmpeg's own `av1` decoder for D3D11VA. The default one for AV1 is libdav1d, on the processor.
 - Whether the card takes a file is only known after one decoded picture, so `wren_open_video` probes.
-- Music memory is 17 to 18 MB of the 20 MB goal. A new library or thread on that path can break AC3.
+- The graphics driver takes 10 MB as soon as a device is made for it. So `Gpu::new(false)` draws music
+  and the empty window with WARP, Windows' own renderer on the processor (0.4 to 0.8 % of one core).
+  The name of the file picks the device. A wrong name is put right once the file is open: `give_card`
+  opens it again with the card, `drop_card` only changes the renderer.
+- WARP refuses to be made with `VIDEO_SUPPORT`. Asked for it, Wren did not start on a PC without a card.
+- A window takes a new swap chain only once the old one is really released: clear and flush the context.
+- After a video the driver gives its memory back within about 10 s, not at once. `measure.ps1` waits.
 - An `io_open` callback on the outer demuxer does not reach the concat demuxer, which opens its own
   contexts. They inherit the format and protocol lists (`open_input` in `native/media.c`).
 - Only the containers in `FORMATS` (`native/media.c`) can be opened. A new file type goes there.
@@ -92,10 +97,8 @@
   190 to 330 ms late. It gets there where the file has few pictures that nothing else needs.
 
 ## Left open
-- Music after a video stays at 28 to 29 MB, over the 20 MB of AC3. Music alone is 19. What the video
-  drew with is released, and a new graphics device only gets it to 26 MB. The rest stays in the process
-  (driver and FFmpeg libraries, freed memory that Windows keeps resident).
-- A folder of 10,000 names leaves 0.3 MB to the limit.
+- Music right after a video is at about 25 MB for the first seconds, until the driver lets go.
+- Memory with a video is the driver's own: fewer surfaces, a smaller probe and a trim gave nothing.
 - After a jump back of the timestamps the length is not known. A seek past a join reads on from
   before it. A joined TS file also says "Parts of this file are damaged".
 - One thread reads folders. A lost network folder delays every later listing, not the window.
@@ -107,4 +110,5 @@
 - Not tested on real hardware events: switching or removing the sound device, a PC with none, a
   reset of the graphics driver (only its message, posted by hand, WM_APP), HDR colours, moving the
   window by hand while it plays.
-- The path for a picture that the card cannot draw has never run.
+- A PC without a graphics card was only simulated: music plays, a video plays its sound and says that
+  the picture cannot be shown.
