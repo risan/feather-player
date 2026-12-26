@@ -34,6 +34,8 @@ button that does nothing is worse than no button.
 | Files | opens the list | `Files in this folder  L` |
 | Full screen | not for music | `Full screen  F` |
 
+- A menu never lies under the title bar: in a low window the speeds stand in two columns.
+- After a file failed to open, play and speed are dimmed and Tab passes over them.
 - Targets are 34 x 32 DIP or larger. Hover, pressed and focus look different. Tooltips after 500 ms.
 - In a narrow window these go first, in this order: volume bar, speed, previous and next, length.
 - On a file without a length the seek bar is dimmed and does nothing.
@@ -61,8 +63,14 @@ the bars. Without focus the arrows mean seek and volume.
 - Click plays, wheel scrolls, the playing file is marked and scrolled into view. A long name ends in `…`
   and shows whole in a tooltip.
 - At the end, music goes on with the next music file. A video stops on its last picture and the play
-  button starts it again. The last file stops.
-- A file that is gone or broken shows its message, and next and previous still work.
+  button starts it again. The last file stops. Changing the speed there keeps the picture.
+- Only a normal end goes on: a file that was cut off, or whose sound failed, stays with its message. A
+  file with a few damaged parts still goes on.
+- The step at the end goes by the name of the file, so that nothing has to be opened to find it. An MKV
+  or MP4 with only sound plays when it is chosen, and this step skips it.
+- A file that is gone or broken shows its message, and next and previous still work. The message says
+  in plain words what is wrong: damaged, not found, not allowed or a kind that Wren does not play.
+- A folder without files that Wren plays, or one that cannot be read, is said in the top left for 4 s.
 - Several dropped files play in Explorer order and are the list. A dropped folder opens its files.
 
 ## Music
@@ -70,7 +78,8 @@ the bars. Without focus the arrows mean seek and volume.
   tile with a note glyph. The cover is scaled once to its drawn size and the big one is freed.
 
 ## Empty window
-- Open file, `Ctrl O`, `or drop it here`. Recent files (3).
+- Open file, `Ctrl O`, `or drop it here`, in the middle of the window until there are recent files to
+  stand below them. Recent files (3).
 
 ## Limits
 - AC3 and AC4 stay true with all of this: 20 MB empty and with music, also with a cover, 200 ms to start.
