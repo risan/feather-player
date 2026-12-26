@@ -181,6 +181,7 @@ function Measure-Playing([string] $file, [string] $video, [string] $decoder) {
 '  empty window      ' + (Measure-Empty)
 '  music, MP3        ' + (Measure-Playing 'music.mp3' 'false' 'processor')
 '  music, FLAC       ' + (Measure-Playing 'music.flac' 'false' 'processor')
+'  music, big cover  ' + (Measure-Playing 'music_big_cover.mp3' 'false' 'processor')
 '  1080p H.264       ' + (Measure-Playing 'sync_1080p.mkv' 'true' 'graphics-card')
 '  4K HEVC 10-bit    ' + (Measure-Playing 'sync_4k10.mkv' 'true' 'graphics-card')
 '  1080p, processor  ' + (Measure-Playing 'h264_10bit.mkv' 'true' 'processor')

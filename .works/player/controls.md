@@ -7,8 +7,8 @@ button that does nothing is worse than no button.
 - Wren draws its own title bar and keeps the Windows behaviour: resize edges, shadow, rounded corners,
   snap layouts on the maximize button, system menu (Alt Space, right click), double click to maximize.
 - The bar shows the file name. The taskbar shows `name - Wren`.
-- The first music file of a fresh window makes the window small (576 x 220 DIP), the first video makes it
-  fit the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Wren
+- A fresh window is small (576 x 220 DIP), which a first music file keeps. A first video makes it fit
+  the picture, at most 80 % of the work area. After the user sizes it, or a second file opens, Wren
   leaves the size alone. The smallest size is 360 x 200 DIP.
 
 ## Showing and hiding (video)
@@ -16,7 +16,7 @@ button that does nothing is worse than no button.
 - They stay while paused, while the mouse is over them, while dragging, while a menu is open, and while
   the keyboard focus is on a control. Leaving the window hides them at once when it plays.
 - A keyboard command does not bring all controls back. A small label in the top left says what happened
-  for 1 s: `Volume 70 %`, `Muted`, `+5 s  16:09`, `1.25x`, `Paused`. No label when the controls are visible
+  for 1 s: `Volume 70 %`, `Muted`, `+5 s  16:09`, `1.25x`, `Paused`, `Playing`. No label when the controls are visible
   and already show it.
 - Fades take 150 ms, and none when Windows has animations off. No timer runs when nothing changes.
 - Music and the empty window always show everything.
@@ -26,7 +26,7 @@ button that does nothing is worse than no button.
 | --- | --- | --- |
 | Seek bar | 24 DIP high target. Click jumps, drag follows with a jump at most every 100 ms and an exact one on release. Hover shows the time under the mouse and a lighter part. The knob shows on hover, drag and focus | |
 | Play / pause | filled glyph, shows what the click will do | `Play  Space` |
-| Previous, next | dimmed at the end of the folder | `Next file  N` |
+| Previous, next | dimmed when there is nothing to go to: previous in the first 3 s of the first file, next on the last | `Next file  N` |
 | Volume | click mutes, the glyph shows muted / low / high; bar drags; wheel anywhere is 5 % | `Mute  M` |
 | Time | click changes between length and time left | |
 | Speed | menu: 0.5, 0.75, 1, 1.25, 1.5, 2 | `Speed  [ ]` |
@@ -56,6 +56,8 @@ the bars. Without focus the arrows mean seek and volume.
 - The files of the same folder that Wren can open, sorted like Explorer (`StrCmpLogicalW`). Only names:
   lengths would mean opening every file. Read on a thread, because a network folder can be slow.
 - The list takes 250 DIP beside the picture. In full screen, or below 700 DIP, it lies over it.
+- A music window has no picture to stand beside, and is too low to lie over. It grows 220 DIP for a
+  list below the controls, and shrinks back when the list closes.
 - Click plays, wheel scrolls, the playing file is marked and scrolled into view. A long name ends in `…`
   and shows whole in a tooltip.
 - At the end, music goes on with the next music file. A video stops on its last picture and the play
