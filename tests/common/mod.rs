@@ -1,3 +1,8 @@
+// Each test program uses its own part of this.
+#![allow(dead_code)]
+
+pub mod pipe;
+
 use std::path::PathBuf;
 
 pub fn media(name: &str) -> PathBuf {

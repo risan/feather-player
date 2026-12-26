@@ -5,14 +5,13 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::audio;
-use crate::media::{Info, Media, Next, Picture, SoundFormat};
-use crate::sys::{self, Event, SECOND};
+use crate::media::{Info, Media, Next, Picture, Sought, SoundFormat, Stop};
+use crate::sys::{self, Com, Event, SECOND};
 
 /// Decoded pictures that wait for their time.
 const PICTURES: usize = 3;
@@ -22,8 +21,15 @@ const SOUND_SECONDS: f64 = 0.5;
 const PREROLL_SECONDS: f64 = 0.2;
 /// A difference of timestamps below this is jitter and not a gap or an overlap.
 const SOUND_TOLERANCE: f64 = 0.02;
-/// A longer gap is a broken timestamp, not silence to wait through.
-const LONGEST_GAP: f64 = 10.0;
+/// How far a seek target may be before the start of the picture that is meant.
+const TIME_TOLERANCE: f64 = 0.001;
+/// How long closing a file waits for its threads. One that is stuck in a read is left behind.
+const JOIN_LIMIT: Duration = Duration::from_millis(400);
+
+const DAMAGED: &str = "Parts of this file are damaged";
+const SOUND_FAILED: &str = "The sound cannot be played";
+const PICTURE_FAILED: &str = "The picture cannot be played";
+const CANNOT_JUMP: &str = "This file cannot jump to another position";
 
 /// The position in the file at a moment, and whether it moves.
 #[derive(Clone, Copy, Debug)]
@@ -51,18 +57,26 @@ impl Clock {
     }
 }
 
-/// Sound between the decoder and the sound card. Its samples are one unbroken stretch of the file,
-/// so the time of each one follows from the time of the first.
+/// A stretch of the sound ring. Silence takes no memory, however long it is.
+enum Piece {
+    Silence(u64),
+    Samples(VecDeque<f32>),
+}
+
+/// Sound between the decoder and the sound card. It is one unbroken stretch of the file, so the time
+/// of each frame follows from the time of the first.
 pub struct SoundRing {
-    samples: VecDeque<f32>,
+    pieces: VecDeque<Piece>,
+    frames: u64,
     pub front_time: f64,
     pub format: SoundFormat,
 }
 
 impl SoundRing {
-    fn new(format: SoundFormat) -> Self {
+    pub fn new(format: SoundFormat) -> Self {
         SoundRing {
-            samples: VecDeque::new(),
+            pieces: VecDeque::new(),
+            frames: 0,
             front_time: 0.0,
             format,
         }
@@ -73,46 +87,117 @@ impl SoundRing {
     }
 
     pub fn reset(&mut self, time: f64) {
-        self.samples.clear();
+        self.pieces.clear();
+        self.frames = 0;
         self.front_time = time;
     }
 
-    pub fn frames(&self) -> usize {
-        self.samples.len() / self.channels()
+    pub fn frames(&self) -> u64 {
+        self.frames
     }
 
     pub fn seconds(&self) -> f64 {
-        self.frames() as f64 / f64::from(self.format.rate)
+        self.frames as f64 / f64::from(self.format.rate)
     }
 
     /// Adds sound that starts at `time`: fills a gap with silence and drops an overlap.
-    fn push(&mut self, time: f64, samples: &[f32]) {
+    pub fn push(&mut self, time: f64, samples: &[f32]) {
         let gap = time - (self.front_time + self.seconds());
         let mut skip = 0;
 
-        if gap > SOUND_TOLERANCE && gap <= LONGEST_GAP {
-            let silence = (gap * f64::from(self.format.rate)).round() as usize * self.channels();
-            self.samples.extend(std::iter::repeat_n(0.0, silence));
+        if gap > SOUND_TOLERANCE {
+            let silence = (gap * f64::from(self.format.rate)).round() as u64;
+            self.pieces.push_back(Piece::Silence(silence));
+            self.frames += silence;
         } else if gap < -SOUND_TOLERANCE {
             let early = (-gap * f64::from(self.format.rate)).round() as usize * self.channels();
             skip = early.min(samples.len());
         }
 
-        self.samples.extend(&samples[skip..]);
+        let samples = &samples[skip..];
+        self.frames += (samples.len() / self.channels()) as u64;
+
+        match self.pieces.back_mut() {
+            Some(Piece::Samples(last)) => last.extend(samples),
+            _ => self
+                .pieces
+                .push_back(Piece::Samples(samples.iter().copied().collect())),
+        }
     }
 
     /// Fills the start of `out` and returns the number of frames.
     pub fn pop(&mut self, out: &mut [f32]) -> usize {
-        let count = out.len().min(self.samples.len());
+        let channels = self.channels();
+        let room = out.len() / channels;
+        let mut done = 0;
 
-        for (target, sample) in out.iter_mut().zip(self.samples.drain(..count)) {
-            *target = sample;
+        while done < room {
+            let target = &mut out[done * channels..room * channels];
+            let (taken, used_up) = match self.pieces.front_mut() {
+                Some(Piece::Silence(left)) => {
+                    let taken = ((room - done) as u64).min(*left);
+                    *left -= taken;
+                    target[..taken as usize * channels].fill(0.0);
+
+                    (taken as usize, *left == 0)
+                }
+                Some(Piece::Samples(samples)) => {
+                    let count = target.len().min(samples.len());
+
+                    for (target, sample) in target.iter_mut().zip(samples.drain(..count)) {
+                        *target = sample;
+                    }
+
+                    (count / channels, samples.is_empty())
+                }
+                None => break,
+            };
+            done += taken;
+
+            // The last piece stays, so that its memory is used again.
+            if used_up && self.pieces.len() > 1 {
+                self.pieces.pop_front();
+            } else if taken == 0 {
+                break;
+            }
         }
 
-        let frames = count / self.channels();
-        self.front_time += frames as f64 / f64::from(self.format.rate);
+        self.frames -= done as u64;
+        self.front_time += done as f64 / f64::from(self.format.rate);
 
-        frames
+        done
+    }
+}
+
+/// Chooses the pictures to show after a seek: the one that covers the target, and what follows it.
+struct Preroll<T> {
+    target: f64,
+    /// The latest picture that starts at or before the target.
+    before: Option<T>,
+}
+
+impl<T> Preroll<T> {
+    fn new(target: f64) -> Self {
+        Preroll {
+            target,
+            before: None,
+        }
+    }
+
+    /// Takes the next decoded picture, which starts at `time`.
+    fn add(&mut self, time: f64, picture: T, ready: &mut VecDeque<T>) {
+        if time <= self.target + TIME_TOLERANCE {
+            self.before = Some(picture);
+            return;
+        }
+
+        ready.extend(self.before.take());
+        ready.push_back(picture);
+    }
+
+    /// No later picture comes for now: the file ended, or its sound has to be read first.
+    fn flush(&mut self, ready: &mut VecDeque<T>) {
+        ready.extend(self.before.take());
     }
 }
 
@@ -121,6 +206,9 @@ impl SoundRing {
 pub struct Shown {
     pub at: i64,
     pub picture: f64,
+    pub duration: f64,
+    /// For the first picture after a seek or after opening: the target of that seek.
+    pub first: Option<f64>,
     pub sound: f64,
     /// Whether `at` is the display's own report, not the time of the present call.
     pub from_display: bool,
@@ -131,6 +219,11 @@ pub struct State {
     /// Counts seeks. What was decoded for an older number is thrown away.
     pub serial: u64,
     pub seek: Option<f64>,
+    /// Where the latest seek goes.
+    pub target: f64,
+    /// Where playback really was last: the place to go back to when a seek fails.
+    resume: f64,
+    stop: Stop,
     pub paused: bool,
     pub volume: f32,
     pub muted: bool,
@@ -144,6 +237,8 @@ pub struct State {
     pub audio_done: bool,
     video_blocked: bool,
     pub audio_blocked: bool,
+    /// The first picture after the latest seek, or after opening, is on the screen.
+    pub picture_visible: bool,
     /// Enough is decoded to start the clock.
     pub ready: bool,
     pub ended: bool,
@@ -151,6 +246,12 @@ pub struct State {
     pub end_time: f64,
     /// What is wrong with the file, to show to the user.
     pub message: Option<String>,
+    /// The message that reached the screen.
+    pub presented: Option<String>,
+    /// A stream stopped for good while the file played.
+    pub stream_failed: bool,
+    /// Sound of the file went nowhere, for want of a sound card.
+    pub silent: bool,
     /// Nothing can be played.
     pub failed: bool,
     /// Pictures that reached the screen. Kept only for the self test.
@@ -160,6 +261,58 @@ pub struct State {
 }
 
 impl State {
+    fn new(settings: Settings, stop: Stop) -> State {
+        State {
+            quit: false,
+            serial: 0,
+            seek: None,
+            target: 0.0,
+            resume: 0.0,
+            stop,
+            paused: false,
+            volume: settings.volume,
+            muted: settings.muted,
+            info: None,
+            hardware: false,
+            pictures: VecDeque::new(),
+            // Replaced by the device's format when the file is open.
+            sound: SoundRing::new(SoundFormat {
+                rate: 48000,
+                channels: 2,
+                channel_mask: 0,
+            }),
+            clock: Clock::stopped(0.0),
+            video_done: false,
+            audio_done: false,
+            video_blocked: false,
+            audio_blocked: false,
+            picture_visible: false,
+            ready: false,
+            ended: false,
+            end_time: 0.0,
+            message: None,
+            presented: None,
+            stream_failed: false,
+            silent: false,
+            failed: false,
+            shown: settings.record.then(Vec::new),
+            dropped: 0,
+            underruns: 0,
+        }
+    }
+
+    /// A state that records what is shown, without a file or threads.
+    #[cfg(test)]
+    pub fn for_tests() -> State {
+        let settings = Settings {
+            volume: 1.0,
+            muted: true,
+            record: true,
+        };
+
+        State::new(settings, Stop::default())
+    }
+
     /// Position to show to the user.
     pub fn position(&self) -> f64 {
         let position = self.clock.at(sys::now()).max(0.0);
@@ -170,15 +323,27 @@ impl State {
         }
     }
 
-    fn seek_to(&mut self, target: f64) {
+    pub fn seek_to(&mut self, target: f64) {
         let target = match self.info.and_then(|info| info.duration) {
             Some(duration) => target.min(duration - 0.1),
             None => target,
         }
         .max(0.0);
 
-        self.serial += 1;
+        // Before playback has started again, the clock only shows where an earlier seek wanted to go.
+        if self.ready {
+            self.resume = self.clock.at(sys::now()).max(0.0);
+        }
+
+        self.restart_at(target);
         self.seek = Some(target);
+        self.stop.set_seek_pending(true);
+    }
+
+    /// Throws away what is decoded, to go on at `target`.
+    fn restart_at(&mut self, target: f64) {
+        self.serial += 1;
+        self.target = target;
         self.pictures.clear();
         self.sound.reset(target);
         self.clock = Clock::stopped(target);
@@ -186,16 +351,30 @@ impl State {
         self.audio_done = false;
         self.video_blocked = false;
         self.audio_blocked = false;
+        self.picture_visible = false;
         self.ready = false;
         self.ended = false;
+    }
+
+    /// The file could not go where it was asked to, and is read from its start again. Playback
+    /// stays where it was, and what comes before that place is skipped. Returns that place.
+    fn seek_failed(&mut self) -> f64 {
+        let back = self.resume;
+        self.restart_at(back);
+        self.message = Some(CANNOT_JUMP.into());
+
+        back
     }
 
     fn update_ready(&mut self) {
         let Some(info) = self.info else {
             return;
         };
-        let video =
-            !info.has_video || !self.pictures.is_empty() || self.video_done || self.video_blocked;
+        // The pictures right after the start must not wait for the decoder.
+        let video = !info.has_video
+            || self.pictures.len() >= PICTURES
+            || self.video_done
+            || self.video_blocked;
         let audio = !info.has_audio
             || self.sound.seconds() >= PREROLL_SECONDS
             || self.audio_done
@@ -241,6 +420,7 @@ pub struct Settings {
 pub struct Session {
     pub shared: Arc<Shared>,
     pub path: PathBuf,
+    stop: Stop,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -251,37 +431,9 @@ impl Session {
         render_wake: Arc<Event>,
         settings: Settings,
     ) -> windows::core::Result<Session> {
+        let stop = Stop::default();
         let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                quit: false,
-                serial: 0,
-                seek: None,
-                paused: false,
-                volume: settings.volume,
-                muted: settings.muted,
-                info: None,
-                hardware: false,
-                pictures: VecDeque::new(),
-                // Replaced by the device's format when the file is open.
-                sound: SoundRing::new(SoundFormat {
-                    rate: 48000,
-                    channels: 2,
-                    channel_mask: 0,
-                }),
-                clock: Clock::stopped(0.0),
-                video_done: false,
-                audio_done: false,
-                video_blocked: false,
-                audio_blocked: false,
-                ready: false,
-                ended: false,
-                end_time: 0.0,
-                message: None,
-                failed: false,
-                shown: settings.record.then(Vec::new),
-                dropped: 0,
-                underruns: 0,
-            }),
+            state: Mutex::new(State::new(settings, stop.clone())),
             decode_wake: Event::new()?,
             audio_wake: Event::new()?,
             render_wake,
@@ -290,9 +442,10 @@ impl Session {
         let decoder = shared.clone();
         let device = Device(device.clone());
         let file = path.to_path_buf();
+        let decoder_stop = stop.clone();
         let decode = std::thread::spawn(move || {
             let device = device;
-            decode_file(&decoder, &file, &device.0);
+            decode_file(&decoder, &file, &device.0, &decoder_stop);
         });
         let player = shared.clone();
         let play = std::thread::spawn(move || audio::run(&player));
@@ -300,6 +453,7 @@ impl Session {
         Ok(Session {
             shared,
             path: path.to_path_buf(),
+            stop,
             threads: vec![decode, play],
         })
     }
@@ -347,12 +501,22 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop.quit();
         self.shared.state().quit = true;
         self.shared.wake_all();
+        let limit = Instant::now() + JOIN_LIMIT;
 
         for thread in self.threads.drain(..) {
-            // A thread that panicked has nothing left to stop.
-            thread.join().ok();
+            while !thread.is_finished() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            // A read that hangs, such as from a lost network share, cannot be cut short. Its thread
+            // ends by itself when the read returns, and must not hold the window until then.
+            if thread.is_finished() {
+                // A thread that panicked has nothing left to stop.
+                thread.join().ok();
+            }
         }
 
         // The renderer may still hold this state, but not the surfaces of the decoder.
@@ -406,15 +570,15 @@ struct Opened {
 }
 
 /// Opens the file and the decoders that it needs. A stream that cannot be decoded is left out.
-fn open(path: &Path, device: &ID3D11Device) -> Result<Opened, String> {
-    let (mut media, mut info) = Media::open(path)?;
+fn open(path: &Path, device: &ID3D11Device, stop: &Stop) -> Result<Opened, String> {
+    let (mut media, mut info) = Media::open(path, stop)?;
     let format = audio::default_format();
     let mut hardware = false;
     let mut message = None;
 
     if info.has_audio && !media.open_audio(format) {
         info.has_audio = false;
-        message = Some("The sound cannot be played");
+        message = Some(SOUND_FAILED);
     }
 
     if info.has_video {
@@ -422,7 +586,7 @@ fn open(path: &Path, device: &ID3D11Device) -> Result<Opened, String> {
             Some(on_the_card) => hardware = on_the_card,
             None => {
                 info.has_video = false;
-                message = Some("The picture cannot be played");
+                message = Some(PICTURE_FAILED);
             }
         }
     }
@@ -440,10 +604,9 @@ fn open(path: &Path, device: &ID3D11Device) -> Result<Opened, String> {
     })
 }
 
-fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device) {
-    // The sound format is asked through COM. A second initialization of a new thread cannot fail.
-    // SAFETY: called once on this thread, before any COM object is used.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok() };
+fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device, stop: &Stop) {
+    // The sound format is asked through COM. Declared first, so that it is left last.
+    let _com = Com::new();
 
     let Opened {
         mut media,
@@ -451,7 +614,7 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device) {
         format,
         hardware,
         message,
-    } = match open(path, device) {
+    } = match open(path, device, stop) {
         Ok(opened) => opened,
         Err(message) => return fail(shared, message),
     };
@@ -467,10 +630,7 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device) {
     }
 
     shared.wake_all();
-
-    // Pictures before this time are decoded after a seek only to reach the target.
-    let mut skip_before = 0.0;
-    let mut skipped: Option<Picture> = None;
+    let mut preroll = Preroll::new(0.0);
 
     loop {
         let (serial, seek, next) = {
@@ -480,22 +640,44 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device) {
                 return;
             }
 
-            (state.serial, state.seek.take(), wanted(&state, info))
+            let seek = state.seek.take();
+
+            if seek.is_some() {
+                stop.set_seek_pending(false);
+            }
+
+            (state.serial, seek, wanted(&state, info))
         };
 
         if let Some(target) = seek {
-            media.seek(target);
-            skip_before = target - info.frame_duration / 2.0;
-            skipped = None;
+            let sought = media.seek(target);
+            preroll = Preroll::new(target);
+
+            if sought != Sought::There {
+                let mut state = shared.state();
+
+                // A newer seek is tried instead.
+                if state.serial == serial && !state.quit {
+                    if sought == Sought::Lost {
+                        drop(state);
+                        return fail(shared, "The file cannot be read".into());
+                    }
+
+                    preroll = Preroll::new(state.seek_failed());
+                    drop(state);
+                    shared.wake_all();
+                }
+            }
+
             continue;
         }
 
         match next {
             Wanted::Sound => {
-                let result = media.next_sound(format.channels);
+                let result = media.next_sound();
                 let mut state = shared.state();
 
-                if state.serial != serial {
+                if state.serial != serial || state.quit {
                     continue;
                 }
 
@@ -507,36 +689,54 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device) {
                         state.sound.push(sound.time, sound.samples);
                         state.video_blocked = false;
                     }
-                    Next::End => state.audio_done = true,
+                    Next::End => {
+                        state.audio_done = true;
+                        state.video_blocked = false;
+                    }
+                    Next::Failed => {
+                        state.audio_done = true;
+                        state.video_blocked = false;
+                        state.stream_failed = true;
+                        state.message = Some(SOUND_FAILED.into());
+                    }
                     Next::Blocked => state.audio_blocked = true,
+                    Next::Interrupted => continue,
                 }
             }
             Wanted::Picture => {
                 let result = media.next_picture();
-                let mut state = shared.state();
+                let mut guard = shared.state();
+                let state = &mut *guard;
 
-                if state.serial != serial {
+                if state.serial != serial || state.quit {
                     continue;
                 }
 
                 match result {
                     Next::Data(picture) => {
-                        state.end_time = state.end_time.max(picture.time() + info.frame_duration);
+                        let end = picture.time() + picture.duration();
+                        state.end_time = state.end_time.max(end);
                         state.audio_blocked = false;
-
-                        if picture.time() < skip_before {
-                            skipped = Some(picture);
-                        } else {
-                            skipped = None;
-                            state.pictures.push_back(picture);
-                        }
+                        preroll.add(picture.time(), picture, &mut state.pictures);
                     }
                     Next::End => {
                         state.video_done = true;
+                        state.audio_blocked = false;
                         // A seek past the last picture still shows it.
-                        state.pictures.extend(skipped.take());
+                        preroll.flush(&mut state.pictures);
                     }
-                    Next::Blocked => state.video_blocked = true,
+                    Next::Failed => {
+                        state.video_done = true;
+                        state.audio_blocked = false;
+                        state.stream_failed = true;
+                        state.message = Some(PICTURE_FAILED.into());
+                        preroll.flush(&mut state.pictures);
+                    }
+                    Next::Blocked => {
+                        state.video_blocked = true;
+                        preroll.flush(&mut state.pictures);
+                    }
+                    Next::Interrupted => continue,
                 }
             }
             Wanted::Nothing => {
@@ -548,7 +748,7 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device) {
         let mut state = shared.state();
 
         if media.damage() > 0 && state.message.is_none() {
-            state.message = Some("Parts of this file are damaged".into());
+            state.message = Some(DAMAGED.into());
         }
 
         state.update_ready();
@@ -558,9 +758,17 @@ fn decode_file(shared: &Shared, path: &Path, device: &ID3D11Device) {
     }
 }
 
+// The integration tests use all of it.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/common/pipe.rs"]
+mod pipe;
+
 #[cfg(test)]
 mod tests {
+    use super::pipe::{AT_ONCE, Flow, Pipe};
     use super::*;
+    use crate::video::Gpu;
 
     fn ring(rate: u32, channels: u16) -> SoundRing {
         SoundRing::new(SoundFormat {
@@ -568,6 +776,14 @@ mod tests {
             channels,
             channel_mask: 0,
         })
+    }
+
+    fn take(ring: &mut SoundRing, frames: usize) -> Vec<f32> {
+        let mut out = vec![9.0; frames * ring.channels()];
+        let taken = ring.pop(&mut out);
+        out.truncate(taken * ring.channels());
+
+        out
     }
 
     #[test]
@@ -587,11 +803,34 @@ mod tests {
         ring.push(1.5, &[1.0; 20]);
 
         assert_eq!(ring.frames(), 60);
-        let mut out = [9.0; 102];
-        assert_eq!(ring.pop(&mut out), 51);
-        assert_eq!(out[99], 0.0);
-        assert_eq!(out[100], 1.0);
+        let out = take(&mut ring, 51);
+        assert_eq!((out[99], out[100]), (0.0, 1.0));
         assert!((ring.front_time - 1.51).abs() < 1e-9);
+    }
+
+    /// Sound that starts twelve seconds after the picture, and then a gap of a day.
+    #[test]
+    fn sound_after_a_long_gap_keeps_its_place() {
+        let mut ring = ring(100, 1);
+        ring.push(12.0, &[1.0; 10]);
+
+        assert_eq!(take(&mut ring, 1200), vec![0.0; 1200]);
+        assert!((ring.front_time - 12.0).abs() < 1e-9);
+        assert_eq!(take(&mut ring, 100), vec![1.0; 10]);
+
+        ring.push(86_400.0, &[1.0; 10]);
+        assert_eq!(ring.frames(), 8_638_800);
+    }
+
+    /// After a seek into a gap, only what is left of the gap is silent.
+    #[test]
+    fn a_seek_into_a_gap_waits_for_the_rest_of_it() {
+        let mut ring = ring(100, 1);
+        ring.reset(11.5);
+        ring.push(12.0, &[1.0; 10]);
+
+        assert_eq!(take(&mut ring, 50), vec![0.0; 50]);
+        assert_eq!(take(&mut ring, 50), vec![1.0; 10]);
     }
 
     #[test]
@@ -613,5 +852,167 @@ mod tests {
         ring.push(0.199, &[1.0; 100]);
 
         assert_eq!(ring.frames(), 300);
+    }
+
+    /// The pictures that are ready after `times` were decoded.
+    fn chosen(target: f64, times: &[f64]) -> Vec<f64> {
+        let mut preroll = Preroll::new(target);
+        let mut ready = VecDeque::new();
+
+        for &time in times {
+            preroll.add(time, time, &mut ready);
+        }
+
+        ready.into()
+    }
+
+    #[test]
+    fn a_seek_shows_the_picture_that_covers_the_target() {
+        assert_eq!(chosen(1.0, &[0.9, 0.95, 1.05]), [0.95, 1.05]);
+        // A variable frame rate: one picture is held for seconds.
+        assert_eq!(chosen(4.0, &[0.0, 0.04, 9.0]), [0.04, 9.0]);
+        assert_eq!(chosen(1.0, &[0.967, 1.0, 1.033]), [1.0, 1.033]);
+        // A file whose picture starts after its sound.
+        assert_eq!(chosen(0.0, &[2.0]), [2.0]);
+    }
+
+    #[test]
+    fn the_covering_picture_is_shown_when_no_later_one_comes() {
+        let mut preroll = Preroll::new(5.0);
+        let mut ready = VecDeque::new();
+        preroll.add(1.0, 1.0, &mut ready);
+        assert!(ready.is_empty());
+
+        preroll.flush(&mut ready);
+        assert_eq!(ready, [1.0]);
+    }
+
+    #[test]
+    fn a_failed_seek_stays_where_playback_was() {
+        let mut state = State::for_tests();
+        state.ready = true;
+        state.clock = Clock::stopped(7.0);
+
+        state.seek_to(30.0);
+        // A second seek before playback has started again does not move the place to go back to.
+        state.seek_to(40.0);
+        assert_eq!(state.clock.time, 40.0);
+
+        state.seek = None;
+        assert_eq!(state.seek_failed(), 7.0);
+        assert_eq!(
+            (state.clock.time, state.target, state.sound.front_time),
+            (7.0, 7.0, 7.0)
+        );
+        assert!(state.seek.is_none(), "it must not be tried again");
+        assert_eq!(state.message.as_deref(), Some(CANNOT_JUMP));
+    }
+
+    #[test]
+    fn the_clock_waits_for_a_full_queue_of_pictures() {
+        let gpu = Gpu::new().expect("a D3D11 device");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/h264_1080p.mkv");
+        let (mut media, info) = Media::open(&path, &Stop::default()).unwrap();
+        media.open_video(Some(&gpu.device)).expect("a decoder");
+        let mut state = State::for_tests();
+        state.info = Some(Info {
+            has_audio: false,
+            ..info
+        });
+
+        for number in 1..=PICTURES {
+            let Next::Data(picture) = media.next_picture() else {
+                panic!("no picture");
+            };
+            state.pictures.push_back(picture);
+            state.update_ready();
+            assert_eq!(state.ready, number == PICTURES, "with {number}");
+        }
+    }
+
+    fn start(path: &Path) -> (Session, Gpu) {
+        let gpu = Gpu::new().expect("a D3D11 device");
+        let settings = Settings {
+            volume: 0.0,
+            muted: true,
+            record: false,
+        };
+        let session =
+            Session::start(path, &gpu.device, Arc::new(Event::new().unwrap()), settings).unwrap();
+
+        (session, gpu)
+    }
+
+    /// Closes on another thread, so that a close that hangs fails the test and does not hang it.
+    fn close_in_time(session: Session) {
+        let (done, closed) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            drop(session);
+            done.send(started.elapsed())
+        });
+
+        let took = closed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("closing hangs");
+        assert!(took < Duration::from_millis(500), "{took:?}");
+    }
+
+    fn wait_until(session: &Session, what: fn(&State) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(10);
+
+        while !what(&session.shared.state()) {
+            assert!(Instant::now() < limit, "it never happens");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// No renderer runs here, so no picture ever reaches a screen, and only the limit on the wait
+    /// starts the sound.
+    #[test]
+    fn the_sound_waits_for_the_first_picture_to_be_on_screen() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/sync_1080p.mkv");
+        let (session, _gpu) = start(&path);
+        wait_until(&session, |state| state.ready);
+        let ready = Instant::now();
+        wait_until(&session, |state| state.clock.running);
+
+        assert!(ready.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_read_that_hangs() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/sync_1080p.mkv");
+        let data = std::fs::read(path).unwrap();
+        let flow = Flow {
+            hang: true,
+            ..AT_ONCE
+        };
+        let pipe = Pipe::serve(data[..2000].to_vec(), flow, ".mkv");
+        let (session, _gpu) = start(&pipe.path);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            session.shared.state().info.is_none(),
+            "not stuck in opening"
+        );
+
+        close_in_time(session);
+    }
+
+    #[test]
+    fn closing_and_replacing_during_seeks_in_a_damaged_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/broken_holes.mkv");
+
+        for round in 0..4 {
+            let (session, _gpu) = start(&path);
+
+            for seek in 0..round * 20 {
+                session.seek_to(f64::from(seek % 17));
+                std::thread::sleep(Duration::from_millis(3));
+            }
+
+            close_in_time(session);
+        }
     }
 }

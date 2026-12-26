@@ -1,8 +1,10 @@
 //! Small wrappers of Windows objects that more than one thread needs.
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
@@ -28,6 +30,28 @@ pub fn now() -> i64 {
     unsafe { QueryPerformanceCounter(&mut ticks).ok() };
 
     from_counter(ticks)
+}
+
+/// COM on the calling thread, for as long as this lives. Declare it before what uses COM, so that it
+/// is dropped after. It cannot move to another thread.
+pub struct Com(PhantomData<*const ()>);
+
+impl Com {
+    /// None when the thread cannot have it. COM calls on the thread then fail.
+    pub fn new() -> Option<Com> {
+        // SAFETY: every success, also of a second call, is matched by CoUninitialize in Drop, on the
+        // same thread because Com is not Send.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .is_ok()
+            .then(|| Com(PhantomData))
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: matches the successful CoInitializeEx of `new`.
+        unsafe { CoUninitialize() };
+    }
 }
 
 /// An event that resets itself when one wait sees it.
@@ -108,5 +132,32 @@ impl Drop for Timer {
     fn drop(&mut self) {
         // SAFETY: the handle is owned here and closed once.
         unsafe { CloseHandle(self.0).ok() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    use super::*;
+
+    #[test]
+    fn com_is_left_when_the_guard_goes() {
+        std::thread::spawn(|| {
+            let outer = Com::new().expect("COM");
+            drop(Com::new().expect("a second time"));
+            drop(outer);
+
+            // Windows only lets a thread choose another kind of COM after it has left the first.
+            // SAFETY: matched by CoUninitialize below.
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                    .ok()
+                    .expect("the thread is free again");
+                CoUninitialize();
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

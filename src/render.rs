@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, Result, w};
 
 use crate::media::Picture;
-use crate::player::{Shared, Shown, State};
+use crate::player::{Clock, Shared, Shown, State};
 use crate::sys::{self, Event, SECOND, Timer};
 use crate::video::{Blitter, Gpu};
 
@@ -453,6 +453,38 @@ struct Sent {
     count: u32,
     at: i64,
     picture: f64,
+    duration: f64,
+    /// For the first picture after a seek or after opening: the target.
+    first: Option<f64>,
+}
+
+/// A presented picture with the moment that it reached the screen.
+struct Reached {
+    sent: Sent,
+    at: i64,
+    /// Whether `at` is the display's own report, not an estimate.
+    from_display: bool,
+}
+
+/// Writes down where the sound was when each picture reached the screen. A picture that was shown
+/// before the sound started to move waits until it does.
+fn record(state: &mut State, reached: &mut Vec<Reached>, clock: Option<Clock>) {
+    let Some(clock) = clock else {
+        return;
+    };
+
+    if let Some(record) = &mut state.shown {
+        record.extend(reached.iter().map(|reached| Shown {
+            at: reached.at,
+            picture: reached.sent.picture,
+            duration: reached.sent.duration,
+            first: reached.sent.first,
+            sound: clock.at(reached.at),
+            from_display: reached.from_display,
+        }));
+    }
+
+    reached.clear();
 }
 
 /// Finds when pictures really reached the screen, which is later than the present call.
@@ -473,7 +505,7 @@ impl Display {
 
     /// Returns what reached the screen since the last call. A display that does not report is given
     /// up on after a second, and the present call plus the usual delay stands in.
-    fn shown(&mut self, chain: &IDXGISwapChain1) -> Vec<(i64, f64, bool)> {
+    fn shown(&mut self, chain: &IDXGISwapChain1) -> Vec<Reached> {
         let mut shown = Vec::new();
         let mut statistics = DXGI_FRAME_STATISTICS::default();
 
@@ -503,23 +535,42 @@ impl Display {
                 let displayed = at - (f64::from(earlier) * self.period) as i64;
                 let delay = ((displayed - sent.at) as f64 / SECOND).clamp(0.0, 0.05);
                 self.delay += (delay - self.delay) / 8.0;
-                shown.push((displayed, sent.picture, true));
+                shown.push(Reached {
+                    sent,
+                    at: displayed,
+                    from_display: true,
+                });
             }
         }
 
         let now = sys::now();
         let delay = (self.delay * SECOND) as i64;
-        self.sent.retain(|sent| {
-            let waiting = now - sent.at < SECOND as i64;
 
-            if !waiting {
-                shown.push((sent.at + delay, sent.picture, false));
-            }
-
-            waiting
-        });
+        while let Some(index) = self
+            .sent
+            .iter()
+            .position(|sent| now - sent.at >= SECOND as i64)
+        {
+            let sent = self.sent.remove(index);
+            shown.push(Reached {
+                at: sent.at + delay,
+                sent,
+                from_display: false,
+            });
+        }
 
         shown
+    }
+}
+
+/// What is known of a picture before it is presented.
+fn sent((picture, first): (&Picture, Option<f64>)) -> Sent {
+    Sent {
+        count: 0,
+        at: 0,
+        picture: picture.time(),
+        duration: picture.duration(),
+        first,
     }
 }
 
@@ -539,6 +590,9 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
     let mut serial = 0;
     // The first picture after a seek is shown at once, also while paused.
     let mut waiting_for_first = true;
+    // The latest running clock of this position, and the pictures that wait for one.
+    let mut ran: Option<Clock> = None;
+    let mut reached: Vec<Reached> = Vec::new();
     let mut drawn = Words::default();
     let mut awake = EXECUTION_STATE(0);
 
@@ -555,6 +609,8 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 waiting_for_first = true;
                 serial = 0;
                 display.sent.clear();
+                ran = None;
+                reached.clear();
                 dirty = true;
             }
 
@@ -575,33 +631,40 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
         let mut keep_awake = EXECUTION_STATE(0);
 
         if let Some(playing) = &playing {
-            let shown = display.shown(&screen.chain);
+            reached.extend(display.shown(&screen.chain));
             let mut state = playing.shared.state();
 
             if state.serial != serial {
+                // What was shown before the seek belongs to the clock of before.
+                record(&mut state, &mut reached, ran.take());
                 serial = state.serial;
                 waiting_for_first = true;
+                reached.clear();
                 display.sent.clear();
+            }
+
+            // The sound waits for this.
+            if reached.iter().any(|reached| reached.sent.first.is_some()) {
+                state.picture_visible = true;
+                playing.shared.audio_wake.set();
             }
 
             let clock = state.clock;
 
-            if clock.running
-                && let Some(record) = &mut state.shown
-            {
-                record.extend(shown.into_iter().map(|(at, picture, from_display)| Shown {
-                    at,
-                    picture,
-                    sound: clock.at(at),
-                    from_display,
-                }));
+            if clock.running {
+                ran = Some(clock);
             }
 
+            record(&mut state, &mut reached, ran);
             let now = clock.at(sys::now());
             let due = now + display.lead();
 
             if waiting_for_first && !state.pictures.is_empty() {
                 current = state.pictures.pop_front();
+                new_picture = current
+                    .as_ref()
+                    .map(|first| (first, Some(state.target)))
+                    .map(sent);
                 waiting_for_first = false;
                 dirty = true;
             } else if clock.running {
@@ -616,7 +679,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                     .is_some_and(|next| next.time() <= due)
                 {
                     current = state.pictures.pop_front();
-                    new_picture = current.as_ref().map(Picture::time);
+                    new_picture = current.as_ref().map(|next| (next, None)).map(sent);
                     dirty = true;
                 }
             }
@@ -665,11 +728,15 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
 
             drawn = words_now;
 
-            if let Some(picture) = new_picture {
-                let at = sys::now();
+            if let Some(mut picture) = new_picture {
+                picture.at = sys::now();
                 // SAFETY: the swap chain is live.
-                let count = unsafe { screen.chain.GetLastPresentCount()? };
-                display.sent.push(Sent { count, at, picture });
+                picture.count = unsafe { screen.chain.GetLastPresentCount()? };
+                display.sent.push(picture);
+            }
+
+            if let Some(playing) = playing.as_ref().filter(|_| !drawn.message.is_empty()) {
+                playing.shared.state().presented = Some(drawn.message.clone());
             }
         }
 
@@ -677,4 +744,40 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first picture after a seek is shown before the sound moves. It must still be written down.
+    #[test]
+    fn a_picture_waits_for_a_running_clock_to_be_written_down() {
+        let mut state = State::for_tests();
+        let mut reached = vec![Reached {
+            sent: Sent {
+                count: 1,
+                at: 0,
+                picture: 9.97,
+                duration: 0.033,
+                first: Some(10.0),
+            },
+            at: 20_000_000,
+            from_display: true,
+        }];
+
+        record(&mut state, &mut reached, None);
+        assert_eq!((reached.len(), state.shown.as_ref().unwrap().len()), (1, 0));
+
+        let clock = Clock {
+            time: 10.5,
+            at: 25_000_000,
+            running: true,
+        };
+        record(&mut state, &mut reached, Some(clock));
+
+        let shown = state.shown.unwrap();
+        assert!(reached.is_empty());
+        assert_eq!((shown[0].first, shown[0].sound), (Some(10.0), 10.0));
+    }
 }

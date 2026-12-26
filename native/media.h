@@ -13,12 +13,35 @@ enum {
     WREN_END = 1,
     // The queue of the other stream is full: that stream must be read first.
     WREN_BLOCKED = 2,
+    // The stream cannot be decoded any further. Its packets are dropped from now on.
+    WREN_FAILED = 3,
+    // The caller's check asked to stop. Nothing is lost.
+    WREN_INTERRUPTED = 4,
+};
+
+// What a WrenCheck answers. It is asked while the calls below work.
+enum {
+    // The file is being closed: stop everything.
+    WREN_QUIT = 1,
+    // A seek is waiting: stop decoding for the old position.
+    WREN_SEEK = 2,
+};
+
+typedef int32_t (*WrenCheck)(const void *opaque);
+
+// What wren_seek did.
+enum {
+    WREN_MOVED = 0,
+    // The file cannot go there. It is open again at its start.
+    WREN_AT_START = 1,
+    // Nothing more can be read.
+    WREN_LOST = -1,
 };
 
 typedef struct {
     // Seconds, or negative when the file does not say.
     double duration;
-    // Seconds that one picture lasts.
+    // Seconds that one picture lasts, as far as the file says in advance.
     double frame_duration;
     int32_t has_video;
     int32_t has_audio;
@@ -50,18 +73,24 @@ typedef struct {
     int32_t transfer;
     int32_t top_left_chroma;
     double time;
+    // Seconds that this picture lasts.
+    double duration;
 } WrenPicture;
 
 typedef struct {
     // Interleaved, valid until the next call.
     const float *samples;
-    int32_t frames;
+    // The number of floats: frames times channels.
+    int32_t count;
     double time;
 } WrenSound;
 
-WrenMedia *wren_open(const char *path, WrenInfo *info, char *error, int32_t error_size);
+// Opens the one file at `path`. Nothing in that file can make another one be opened.
+WrenMedia *wren_open(const char *path, WrenCheck check, const void *opaque, WrenInfo *info, char *error,
+                     int32_t error_size);
 void wren_close(WrenMedia *media);
 
+// Each of the two opens its decoder once. A second call fails.
 // Returns 1 when the graphics card decodes, 0 when the processor does, and a negative number on failure.
 // `d3d11_device` is an ID3D11Device; it must be safe to use from more than one thread.
 int32_t wren_open_video(WrenMedia *media, void *d3d11_device);

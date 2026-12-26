@@ -10,19 +10,20 @@ use windows::Win32::Media::Audio::{
     IAudioClock, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eConsole, eRender,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::core::{GUID, Result};
 
 use crate::media::SoundFormat;
 use crate::player::{Clock, Shared, State};
-use crate::sys::{self, Event, SECOND};
+use crate::sys::{self, Com, Event, SECOND};
 
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 /// How much sound the sound card holds, in 100 ns units.
 const DEVICE_BUFFER: i64 = 1_000_000;
+/// How long sound waits for the first picture to reach the screen. A window that cannot be seen
+/// may never say that it did.
+const PICTURE_WAIT: Duration = Duration::from_millis(200);
 /// How often to look for another default device.
 const DEVICE_CHECK: Duration = Duration::from_millis(500);
 
@@ -83,9 +84,10 @@ pub fn default_format() -> SoundFormat {
 }
 
 struct Card {
-    client: IAudioClient,
+    // Dropped in this order: the services before their client, and the event after it.
     render: IAudioRenderClient,
     clock: IAudioClock,
+    client: IAudioClient,
     ready: Event,
     frequency: u64,
     frames: u32,
@@ -171,11 +173,11 @@ enum Output {
 }
 
 impl Output {
-    fn open(card: bool, sound: SoundFormat) -> Output {
-        if card && let Ok(card) = Card::open(sound) {
-            return Output::Card(card);
-        }
+    fn card(sound: SoundFormat) -> Option<Output> {
+        Card::open(sound).ok().map(Output::Card)
+    }
 
+    fn silent(sound: SoundFormat) -> Output {
         Output::Silent {
             rate: sound.rate,
             channels: usize::from(sound.channels),
@@ -475,12 +477,34 @@ impl Feed {
                     running: moving,
                 };
             }
-        } else if moment - self.moved > 1_000_000 {
+        } else if self.moved != 0 && moment - self.moved > 1_000_000 {
             state.clock = Clock::stopped(state.clock.at(self.moved));
         }
 
         Ok(())
     }
+}
+
+/// Moves to the default device when that one changes, or when the output breaks. A working output
+/// stays until the new one is open. Returns true when the output was replaced.
+fn follow_device(
+    feed: &mut Feed,
+    broken: bool,
+    default: Option<&str>,
+    open: impl FnOnce() -> Option<Output>,
+    silent: impl FnOnce() -> Output,
+) -> bool {
+    if !broken && feed.output.name() == default {
+        return false;
+    }
+
+    match default.and_then(|_| open()) {
+        Some(output) => *feed = Feed::new(output),
+        None if broken => *feed = Feed::new(silent()),
+        None => return false,
+    }
+
+    true
 }
 
 fn check_end(state: &mut State) {
@@ -504,7 +528,11 @@ fn check_end(state: &mut State) {
 
     if let Some(duration) = info.duration {
         if end < duration - (duration * 0.02).max(1.0) {
-            state.message = Some("The file ends early. It may be cut or damaged".into());
+            // A stream that stopped for good has its own message, which says more. When nothing
+            // at all was decoded, the file itself is the better explanation.
+            if !state.stream_failed || state.end_time <= 0.0 {
+                state.message = Some("The file ends early. It may be cut or damaged".into());
+            }
         } else {
             end = duration;
         }
@@ -514,9 +542,8 @@ fn check_end(state: &mut State) {
 }
 
 pub fn run(shared: &Shared) {
-    // SAFETY: called once on this thread, before any COM object is used. A new thread cannot have
-    // another apartment already.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok() };
+    // Declared first, so that it is left after everything that uses COM is released.
+    let _com = Com::new();
 
     let (info, format) = loop {
         {
@@ -533,17 +560,21 @@ pub fn run(shared: &Shared) {
 
         shared.audio_wake.wait(Duration::from_millis(100));
     };
-    let mut feed = Feed::new(Output::open(info.has_audio, format));
+    let card = info.has_audio.then(|| Output::card(format)).flatten();
+    let mut feed = Feed::new(card.unwrap_or_else(|| Output::silent(format)));
     let mut serial = 0;
     let mut checked = Instant::now();
+    let mut held_since: Option<Instant> = None;
 
     loop {
         feed.output.wait(feed.running, &shared.audio_wake);
         let mut broken = false;
+        let mut default = None;
+        let check = info.has_audio && checked.elapsed() >= DEVICE_CHECK;
 
-        if info.has_audio && checked.elapsed() >= DEVICE_CHECK {
+        if check {
             checked = Instant::now();
-            broken = feed.output.name() != device_name().as_deref();
+            default = device_name();
         }
 
         let mut state = shared.state();
@@ -557,9 +588,18 @@ pub fn run(shared: &Shared) {
             broken |= feed.reset().is_err();
         }
 
-        let play = state.ready && !state.paused && !state.ended;
+        // Sound that starts before its picture is seen would leave the picture behind.
+        if state.ready && info.has_video && !state.picture_visible {
+            held_since.get_or_insert_with(Instant::now);
+        } else {
+            held_since = None;
+        }
+
+        let held = held_since.is_some_and(|since| since.elapsed() < PICTURE_WAIT);
+        let play = state.ready && !held && !state.paused && !state.ended;
         let was_running = state.clock.running;
         broken |= feed.step(&mut state, play, info.has_audio).is_err();
+        state.silent |= play && info.has_audio && matches!(feed.output, Output::Silent { .. });
         check_end(&mut state);
         let changed = was_running != state.clock.running;
         drop(state);
@@ -572,11 +612,98 @@ pub fn run(shared: &Shared) {
             shared.decode_wake.set();
         }
 
-        // The device went away or another one became the default. What it still held is lost.
-        if broken {
-            feed = Feed::new(Output::open(info.has_audio, format));
+        // A broken output is replaced at once, without waiting for the next check.
+        if broken && !check {
+            default = device_name();
+        }
+
+        let replaced = (check || broken)
+            && follow_device(
+                &mut feed,
+                broken,
+                default.as_deref(),
+                || Output::card(format),
+                || Output::silent(format),
+            );
+
+        if !replaced {
+            continue;
+        }
+
+        let mut state = shared.state();
+
+        // The old output took sound with it that was never heard. Go back to where it got to.
+        if state.ready && !state.ended {
+            let position = state.clock.at(sys::now());
+            state.seek_to(position);
+            drop(state);
+            shared.decode_wake.set();
+            shared.render_wake.set();
         }
     }
 
     feed.reset().ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMAT: SoundFormat = SoundFormat {
+        rate: 48000,
+        channels: 2,
+        channel_mask: 0,
+    };
+
+    /// An output that has played 40 of 100 frames. It stands for a working sound card.
+    fn playing() -> Feed {
+        let mut feed = Feed::new(Output::silent(FORMAT));
+        feed.timeline.add(100, 1.0, true);
+        feed.position = 40;
+
+        feed
+    }
+
+    #[test]
+    fn a_device_that_will_not_open_leaves_the_output_alone() {
+        let mut feed = playing();
+        let mut tries = 0;
+
+        for _ in 0..5 {
+            let replaced = follow_device(
+                &mut feed,
+                false,
+                Some("speakers"),
+                || {
+                    tries += 1;
+                    None
+                },
+                || panic!("the output still works"),
+            );
+            assert!(!replaced);
+        }
+
+        assert_eq!((tries, feed.position, feed.timeline.written), (5, 40, 100));
+    }
+
+    #[test]
+    fn a_broken_output_is_replaced_until_a_device_opens() {
+        let mut feed = playing();
+        let silent = || Output::silent(FORMAT);
+
+        assert!(follow_device(&mut feed, true, None, || None, silent));
+        assert_eq!((feed.position, feed.timeline.written), (0, 0));
+
+        // Unplugged: no device to try, and the silent output goes on.
+        let open = || panic!("there is no device");
+        assert!(!follow_device(&mut feed, false, None, open, silent));
+
+        assert!(follow_device(
+            &mut feed,
+            false,
+            Some("speakers"),
+            || Some(Output::silent(FORMAT)),
+            silent,
+        ));
+    }
 }

@@ -1,12 +1,14 @@
 #!/bin/bash
 # Makes every test file in media/. Run it in WSL or on Linux with ffmpeg and python3.
-# A file that exists is kept.
+# A file that exists is kept. A file gets its name only when it is complete, so an interrupted run
+# can be started again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p media
 cd media
 
-FFMPEG=(ffmpeg -hide_banner -loglevel error -nostdin -threads 4)
+# -y overwrites what an interrupted run left of a `part-` file.
+FFMPEG=(ffmpeg -hide_banner -loglevel error -nostdin -y -threads 4)
 STEREO=(-f lavfi -i "sine=frequency=440:beep_factor=4:sample_rate=48000" -ac 2)
 
 make() {
@@ -64,8 +66,9 @@ import random
 def write(name, data):
     if not os.path.exists(name):
         print("making", name)
-        with open(name, "wb") as out:
+        with open("part-" + name, "wb") as out:
             out.write(data)
+        os.replace("part-" + name, name)
 
 def read(name):
     with open(name, "rb") as source:
@@ -94,6 +97,59 @@ PY
 # An MP4 keeps its index at the end unless told otherwise, so cutting it leaves nothing to read.
 make whole.mp4 -i sync_1080p.mkv -t 30 -c copy
 make whole_faststart.mp4 -i sync_1080p.mkv -t 30 -c copy -movflags +faststart
-[[ -s broken_cut.mp4 ]] || head -c $(($(stat -c %s whole.mp4) / 2)) whole.mp4 > broken_cut.mp4
-[[ -s broken_cut_faststart.mp4 ]] ||
-    head -c $(($(stat -c %s whole_faststart.mp4) / 2)) whole_faststart.mp4 > broken_cut_faststart.mp4
+# cut <name> <source>: the first half of a file.
+cut() {
+    if [[ ! -s $1 ]]; then
+        head -c $(($(stat -c %s "$2") / 2)) "$2" > "part-$1"
+        mv "part-$1" "$1"
+    fi
+}
+
+cut broken_cut.mp4 whole.mp4
+cut broken_cut_faststart.mp4 whole_faststart.mp4
+
+# Playlists that name another file, which must never be opened.
+SMALL=(-f lavfi -i "$(picture 320x180 25)")
+TONE=(-f lavfi -i "sine=frequency=440:sample_rate=48000")
+make second.ts "${SMALL[@]}" "${TONE[@]}" -t 2 -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac
+make second.mp4 "${SMALL[@]}" -t 2 -c:v libx264 -preset veryfast -pix_fmt yuv420p \
+    -movflags frag_keyframe+empty_moov+default_base_moof
+
+text() {
+    [[ -s $1 ]] || printf '%s\n' "${@:2}" > "$1"
+}
+
+text names_hls.m3u8 '#EXTM3U' '#EXT-X-TARGETDURATION:2' '#EXTINF:2.0,' second.ts '#EXT-X-ENDLIST'
+text names_dash.mpd '<?xml version="1.0"?>' \
+    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S"' \
+    '  profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">' \
+    '<Period><AdaptationSet mimeType="video/mp4">' \
+    '<Representation id="v" bandwidth="100000" width="320" height="180" codecs="avc1.64000d">' \
+    '<BaseURL>second.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>'
+# A concat script that calls itself a video.
+text names_concat.mkv 'ffconcat version 1.0' 'file second.ts'
+
+# The picture changes from 8 to 10 bits half way, which the graphics card cannot follow.
+MID=(-f lavfi -i "$(picture 640x360 30)" -t 3 -c:v libx264 -preset veryfast)
+make format_8.ts "${MID[@]}" -pix_fmt yuv420p
+make format_10.ts "${MID[@]}" -pix_fmt yuv420p10le -output_ts_offset 3
+[[ -s format_change.ts ]] || { cat format_8.ts format_10.ts > part-format_change.ts && mv part-format_change.ts format_change.ts; }
+
+# The same for sound: 48 kHz, then 44.1 kHz.
+make rate_48.ac3 "${TONE[@]}" -t 2 -ac 2 -ar 48000 -c:a ac3
+make rate_44.ac3 "${TONE[@]}" -t 2 -ac 2 -ar 44100 -c:a ac3
+[[ -s rate_change.ac3 ]] || { cat rate_48.ac3 rate_44.ac3 > part-rate_change.ac3 && mv part-rate_change.ac3 rate_change.ac3; }
+
+# Sound that is nothing but noise after 1 s, far more of it than the player queues.
+NOISE="aevalsrc=random(0)|random(1)|random(2)|random(3)|random(4)|random(5)|random(6)|random(7):sample_rate=192000"
+make sound_dies.mkv "${SMALL[@]}" -f lavfi -i "$NOISE" -t 8 -c:v libx264 -preset veryfast -pix_fmt yuv420p \
+    -c:a flac -sample_fmt s16 -frame_size 256 -bsf:a "noise=amount='gt(pts*tb,1)'"
+# A broken first picture, and a picture stream with nothing but noise.
+# The packets are damaged in a second pass: in the first one, they are dropped instead.
+make whole_small.mkv "${SMALL[@]}" "${TONE[@]}" -t 3 -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 25 -c:a aac
+make broken_first.mkv -i whole_small.mkv -c copy -bsf:v "noise=amount='eq(n,0)'"
+make broken_picture.mkv -i whole_small.mkv -c copy -bsf:v "noise=amount=1"
+
+# Many tiny packets of sound: 14000 of them in little more than 1 MB.
+make many_packets.mkv -f lavfi -i "$(picture 160x90 1)" "${TONE[@]}" -t 300 -c:v libx264 -preset veryfast \
+    -pix_fmt yuv420p -c:a aac -b:a 32k

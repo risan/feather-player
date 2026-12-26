@@ -1,9 +1,11 @@
 //! Safe wrapper of `native/media.c`.
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::core::Interface;
@@ -46,18 +48,24 @@ mod ffi {
         pub transfer: i32,
         pub top_left_chroma: i32,
         pub time: f64,
+        pub duration: f64,
     }
 
     #[repr(C)]
     pub struct WrenSound {
         pub samples: *const f32,
-        pub frames: i32,
+        pub count: i32,
         pub time: f64,
     }
+
+    pub const QUIT: i32 = 1;
+    pub const SEEK: i32 = 2;
 
     unsafe extern "C" {
         pub fn wren_open(
             path: *const c_char,
+            check: extern "C" fn(*const c_void) -> i32,
+            opaque: *const c_void,
             info: *mut WrenInfo,
             error: *mut c_char,
             error_size: i32,
@@ -100,24 +108,80 @@ pub enum Next<T> {
     End,
     /// The queue of the other stream is full: read that stream first.
     Blocked,
+    /// The stream cannot be decoded any further.
+    Failed,
+    /// Stopped by `Stop`. Nothing is lost.
+    Interrupted,
 }
 
 impl<T> Next<T> {
     fn from_code(code: i32, data: impl FnOnce() -> T) -> Self {
         match code {
             0 => Next::Data(data()),
+            1 => Next::End,
             2 => Next::Blocked,
-            _ => Next::End,
+            4 => Next::Interrupted,
+            _ => Next::Failed,
         }
     }
 }
 
+/// Where the file is after a seek.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sought {
+    There,
+    /// The file cannot go to that place. It is read from its start again.
+    AtStart,
+    /// Nothing more can be read.
+    Lost,
+}
+
+#[derive(Default)]
+struct Flags {
+    quit: AtomicBool,
+    seek: AtomicBool,
+}
+
+/// Stops the work on a file from another thread.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<Flags>);
+
+impl Stop {
+    /// Ends everything, also a read of the file that is under way.
+    pub fn quit(&self) {
+        self.0.quit.store(true, Ordering::Release);
+    }
+
+    /// While set, decoding for the old position returns `Next::Interrupted`.
+    pub fn set_seek_pending(&self, pending: bool) {
+        self.0.seek.store(pending, Ordering::Release);
+    }
+}
+
+extern "C" fn check(flags: *const c_void) -> i32 {
+    // SAFETY: `flags` is the pointer to the Flags that the Media which calls this keeps alive.
+    let flags = unsafe { &*flags.cast::<Flags>() };
+    let mut reasons = 0;
+
+    if flags.quit.load(Ordering::Acquire) {
+        reasons |= ffi::QUIT;
+    }
+
+    if flags.seek.load(Ordering::Acquire) {
+        reasons |= ffi::SEEK;
+    }
+
+    reasons
+}
+
 pub struct Media {
     raw: NonNull<ffi::WrenMedia>,
+    /// C holds a pointer to its flags.
+    _stop: Stop,
 }
 
 impl Media {
-    pub fn open(path: &Path) -> Result<(Media, Info), String> {
+    pub fn open(path: &Path, stop: &Stop) -> Result<(Media, Info), String> {
         let path = path
             .to_str()
             .and_then(|path| CString::new(path).ok())
@@ -125,9 +189,12 @@ impl Media {
         let mut info = ffi::WrenInfo::default();
         let mut error = [0 as c_char; 256];
         // SAFETY: `path` is NUL terminated, and `info` and `error` are writable for the given size.
+        // The flags live as long as the Media, which keeps a clone of `stop`.
         let raw = unsafe {
             ffi::wren_open(
                 path.as_ptr(),
+                check,
+                Arc::as_ptr(&stop.0).cast(),
                 &mut info,
                 error.as_mut_ptr(),
                 error.len() as i32,
@@ -145,10 +212,16 @@ impl Media {
             has_audio: info.has_audio != 0,
         };
 
-        Ok((Media { raw }, info))
+        let media = Media {
+            raw,
+            _stop: stop.clone(),
+        };
+
+        Ok((media, info))
     }
 
     /// Returns whether the graphics card decodes, or None when nothing can decode the picture.
+    /// Call it once: later calls return None.
     /// `device` must have multithread protection on.
     pub fn open_video(&mut self, device: Option<&ID3D11Device>) -> Option<bool> {
         let device = device.map_or(std::ptr::null_mut(), |device| device.as_raw());
@@ -158,7 +231,7 @@ impl Media {
         (result >= 0).then_some(result == 1)
     }
 
-    /// Returns false when nothing can decode the sound.
+    /// Returns false when nothing can decode the sound. Call it once: later calls return false.
     pub fn open_audio(&mut self, format: SoundFormat) -> bool {
         // SAFETY: `raw` is open.
         let result = unsafe {
@@ -183,10 +256,10 @@ impl Media {
     }
 
     /// The samples are interleaved in the format given to `open_audio`.
-    pub fn next_sound(&mut self, channels: u16) -> Next<Sound<'_>> {
+    pub fn next_sound(&mut self) -> Next<Sound<'_>> {
         let mut sound = ffi::WrenSound {
             samples: std::ptr::null(),
-            frames: 0,
+            count: 0,
             time: 0.0,
         };
         // SAFETY: `raw` is open and `sound` is writable.
@@ -194,22 +267,20 @@ impl Media {
 
         Next::from_code(code, || Sound {
             time: sound.time,
-            // SAFETY: on success `samples` holds `frames` * `channels` floats until the next call on
-            // this media, which the borrow of `self` forbids while the slice lives.
-            samples: unsafe {
-                std::slice::from_raw_parts(
-                    sound.samples,
-                    sound.frames as usize * usize::from(channels),
-                )
-            },
+            // SAFETY: on success `samples` holds `count` floats until the next call on this media,
+            // which the borrow of `self` forbids while the slice lives.
+            samples: unsafe { std::slice::from_raw_parts(sound.samples, sound.count as usize) },
             _media: PhantomData,
         })
     }
 
-    pub fn seek(&mut self, seconds: f64) {
-        // A file that cannot seek keeps playing from where it is.
+    pub fn seek(&mut self, seconds: f64) -> Sought {
         // SAFETY: `raw` is open.
-        unsafe { ffi::wren_seek(self.raw.as_ptr(), seconds) };
+        match unsafe { ffi::wren_seek(self.raw.as_ptr(), seconds) } {
+            0 => Sought::There,
+            1 => Sought::AtStart,
+            _ => Sought::Lost,
+        }
     }
 
     /// The number of broken packets and pictures seen so far.
@@ -254,6 +325,11 @@ pub struct Picture {
 impl Picture {
     pub fn time(&self) -> f64 {
         self.raw.time
+    }
+
+    /// Seconds that this picture lasts.
+    pub fn duration(&self) -> f64 {
+        self.raw.duration
     }
 
     /// The size of the texture that holds the picture.

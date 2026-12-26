@@ -3,12 +3,12 @@
 
 mod common;
 
-use wren::media::{Media, Next, Pixels, SoundFormat};
+use wren::media::{Media, Next, Pixels, Sought, SoundFormat, Stop};
 use wren::video::Gpu;
 
 fn decode(name: &str, on_the_card: bool, ten_bit: bool) {
     let gpu = Gpu::new().expect("a D3D11 device");
-    let (mut media, info) = Media::open(&common::media(name)).unwrap();
+    let (mut media, info) = Media::open(&common::media(name), &Stop::default()).unwrap();
     assert!(info.has_video, "{name} has no picture stream");
     assert_eq!(
         media.open_video(Some(&gpu.device)),
@@ -64,7 +64,7 @@ fn h264_10_bit_on_the_processor() {
 
 #[test]
 fn cover_art_is_not_video() {
-    let (_, info) = Media::open(&common::media("music.mp3")).unwrap();
+    let (_, info) = Media::open(&common::media("music.mp3"), &Stop::default()).unwrap();
     assert!(!info.has_video);
     assert!(info.has_audio);
 }
@@ -77,14 +77,14 @@ fn sound_keeps_its_place_in_time() {
         channels: 1,
         channel_mask: 0,
     };
-    let (mut media, _) = Media::open(&common::media("onset.mkv")).unwrap();
+    let (mut media, _) = Media::open(&common::media("onset.mkv"), &Stop::default()).unwrap();
     assert!(media.open_audio(format));
 
     for start in [0.0, 3.0] {
-        media.seek(start);
+        assert_eq!(media.seek(start), Sought::There);
 
         loop {
-            let Next::Data(sound) = media.next_sound(format.channels) else {
+            let Next::Data(sound) = media.next_sound() else {
                 panic!("the tone never starts");
             };
 
@@ -95,4 +95,186 @@ fn sound_keeps_its_place_in_time() {
             }
         }
     }
+}
+
+/// What playing a file to its end gives.
+#[derive(Default)]
+struct Played {
+    /// Time of each picture, and whether it is in memory.
+    pictures: Vec<(f64, bool)>,
+    sound_frames: usize,
+    picture_failed: bool,
+    sound_failed: bool,
+    damage: u32,
+}
+
+/// Reads both streams side by side, as the player does.
+fn play(name: &str, format: SoundFormat) -> Played {
+    let gpu = Gpu::new().expect("a D3D11 device");
+    let (mut media, info) = Media::open(&common::media(name), &Stop::default()).unwrap();
+    let mut played = Played::default();
+    let mut picture_done = !info.has_video || media.open_video(Some(&gpu.device)).is_none();
+    let mut sound_done = !info.has_audio || !media.open_audio(format);
+
+    // How far each stream was read. The one that is behind goes next, as in the player.
+    let (mut picture_at, mut sound_at) = (0.0, 0.0);
+
+    while !picture_done || !sound_done {
+        let before = (picture_done, sound_done);
+        let mut picture_turn = !picture_done && (sound_done || picture_at <= sound_at);
+        let mut moved = false;
+
+        // The other stream gets its turn when this one is blocked.
+        for _ in 0..2 {
+            if picture_turn && !picture_done {
+                match media.next_picture() {
+                    Next::Data(picture) => {
+                        let in_memory = matches!(picture.pixels(), Pixels::Memory { .. });
+                        played.pictures.push((picture.time(), in_memory));
+                        picture_at = picture.time();
+                        moved = true;
+                    }
+                    Next::End => picture_done = true,
+                    Next::Failed => (picture_done, played.picture_failed) = (true, true),
+                    Next::Blocked => {}
+                    Next::Interrupted => panic!("nothing stops it"),
+                }
+            } else if !picture_turn && !sound_done {
+                match media.next_sound() {
+                    Next::Data(sound) => {
+                        played.sound_frames += sound.samples.len() / usize::from(format.channels);
+                        sound_at = sound.time;
+                        moved = true;
+                    }
+                    Next::End => sound_done = true,
+                    Next::Failed => (sound_done, played.sound_failed) = (true, true),
+                    Next::Blocked => {}
+                    Next::Interrupted => panic!("nothing stops it"),
+                }
+            }
+
+            if moved {
+                break;
+            }
+
+            picture_turn = !picture_turn;
+        }
+
+        assert!(
+            moved || before != (picture_done, sound_done),
+            "{name}: a stream waits for ever"
+        );
+    }
+
+    played.damage = media.damage();
+
+    played
+}
+
+const MONO: SoundFormat = SoundFormat {
+    rate: 44100,
+    channels: 1,
+    channel_mask: 0,
+};
+const STEREO: SoundFormat = SoundFormat {
+    rate: 44100,
+    channels: 2,
+    channel_mask: 4 | 8,
+};
+
+/// Ten seconds of sound, converted from 48 kHz. Without the last samples of the converter it would
+/// be short.
+#[test]
+fn sound_is_complete_and_says_its_own_length() {
+    for format in [MONO, STEREO] {
+        let (mut media, _) = Media::open(&common::media("onset.mkv"), &Stop::default()).unwrap();
+        assert!(media.open_audio(format));
+        let mut samples = 0;
+
+        while let Next::Data(sound) = media.next_sound() {
+            samples += sound.samples.len();
+        }
+
+        let frames = samples / usize::from(format.channels);
+        assert!(frames.abs_diff(441_000) <= 2, "{frames} frames");
+        assert_eq!(samples % usize::from(format.channels), 0);
+    }
+}
+
+#[test]
+fn sound_is_complete_when_its_rate_changes() {
+    let native = |name, rate| play(name, SoundFormat { rate, ..MONO }).sound_frames;
+    let expected = native("rate_48.ac3", 48000) * 441 / 480 + native("rate_44.ac3", 44100);
+    let frames = play("rate_change.ac3", MONO).sound_frames;
+
+    assert!(frames.abs_diff(expected) <= 4, "{frames}, not {expected}");
+}
+
+#[test]
+fn each_decoder_opens_once() {
+    let gpu = Gpu::new().expect("a D3D11 device");
+    let (mut media, _) = Media::open(&common::media("sync_1080p.mkv"), &Stop::default()).unwrap();
+
+    assert!(media.open_audio(MONO));
+    assert!(!media.open_audio(STEREO));
+    assert_eq!(media.open_video(Some(&gpu.device)), Some(true));
+    assert_eq!(media.open_video(Some(&gpu.device)), None);
+    assert_eq!(media.open_video(None), None);
+    // The first ones still work.
+    assert!(matches!(media.next_picture(), Next::Data(_)));
+    assert!(matches!(media.next_sound(), Next::Data(_)));
+}
+
+#[test]
+fn a_format_that_the_card_refuses_half_way_goes_to_the_processor() {
+    let played = play("format_change.ts", MONO);
+    let count = played.pictures.len();
+
+    assert!(!played.picture_failed);
+    // 180, less the few that the card had not handed out at the change.
+    assert!(count >= 170, "{count} pictures");
+    assert!(!played.pictures[0].1, "starts on the card");
+    assert!(played.pictures[count - 1].1, "ends on the processor");
+    assert!(played.pictures[count - 1].0 > 5.5);
+}
+
+#[test]
+fn a_stream_that_dies_does_not_stop_the_other() {
+    let played = play("sound_dies.mkv", MONO);
+
+    assert!(played.sound_failed);
+    assert!(!played.picture_failed);
+    assert_eq!(played.pictures.len(), 200);
+}
+
+#[test]
+fn a_broken_first_picture_is_damage() {
+    assert!(play("broken_first.mkv", MONO).damage > 0);
+}
+
+#[test]
+fn a_picture_stream_that_gives_nothing_has_failed() {
+    let played = play("broken_picture.mkv", MONO);
+
+    assert!(played.picture_failed);
+    assert!(played.pictures.is_empty());
+    assert!(!played.sound_failed);
+    assert!(played.sound_frames > 100_000);
+}
+
+/// The sound packets are tiny, so their bytes stay far below the limit of the queue.
+#[test]
+fn the_number_of_queued_packets_has_a_limit() {
+    let (mut media, _) = Media::open(&common::media("many_packets.mkv"), &Stop::default()).unwrap();
+    assert_eq!(media.open_video(None), Some(false));
+
+    for _ in 0..300 {
+        match media.next_picture() {
+            Next::Data(_) => {}
+            Next::Blocked => return,
+            _ => break,
+        }
+    }
+
+    panic!("the sound that nobody reads was queued without limit");
 }
