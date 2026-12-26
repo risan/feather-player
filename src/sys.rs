@@ -4,7 +4,9 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
@@ -39,9 +41,18 @@ pub struct Com(PhantomData<*const ()>);
 impl Com {
     /// None when the thread cannot have it. COM calls on the thread then fail.
     pub fn new() -> Option<Com> {
+        Com::of(COINIT_MULTITHREADED)
+    }
+
+    /// The kind that the shell's dialogs need.
+    pub fn apartment() -> Option<Com> {
+        Com::of(COINIT_APARTMENTTHREADED)
+    }
+
+    fn of(kind: COINIT) -> Option<Com> {
         // SAFETY: every success, also of a second call, is matched by CoUninitialize in Drop, on the
         // same thread because Com is not Send.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        unsafe { CoInitializeEx(None, kind) }
             .is_ok()
             .then(|| Com(PhantomData))
     }
@@ -137,8 +148,6 @@ impl Drop for Timer {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
-
     use super::*;
 
     #[test]

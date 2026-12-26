@@ -1,0 +1,232 @@
+//! What keys mean, and the order in which Tab moves through the controls.
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+};
+
+use crate::layout::{Layout, Part};
+
+pub const SEEK_STEP: f64 = 5.0;
+pub const LONG_SEEK_STEP: f64 = 60.0;
+pub const VOLUME_STEP: f32 = 0.05;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    TogglePlay,
+    Seek(f64),
+    Start,
+    Volume(f32),
+    Mute,
+    FullScreen,
+    /// Closes the menu, then the list, then full screen.
+    Escape,
+    Next,
+    Previous,
+    /// One speed slower or faster.
+    Faster(i32),
+    Speed(f64),
+    /// One picture on, or back, while paused.
+    Step(bool),
+    List,
+    Open,
+    /// Moves the focus to the next control, or back.
+    Focus(bool),
+    /// Uses the control that has the focus.
+    Press,
+    /// Moves in the menu or the list.
+    Move(i32),
+}
+
+/// What has the focus, as far as the arrows care.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Arrows {
+    #[default]
+    Playback,
+    Volume,
+    Menu,
+    List,
+}
+
+fn arrow(key: VIRTUAL_KEY, control: bool, arrows: Arrows) -> Command {
+    let forward = key == VK_RIGHT || key == VK_UP;
+    let sign = if forward { 1.0 } else { -1.0 };
+
+    match (arrows, key) {
+        (Arrows::Menu | Arrows::List, VK_UP) => Command::Move(-1),
+        (Arrows::Menu | Arrows::List, VK_DOWN) => Command::Move(1),
+        (Arrows::Volume, _) | (_, VK_UP | VK_DOWN) => Command::Volume(VOLUME_STEP * sign as f32),
+        _ if control => Command::Seek(LONG_SEEK_STEP * sign),
+        _ => Command::Seek(SEEK_STEP * sign),
+    }
+}
+
+/// What a key does. `repeated` is true while it is held down.
+pub fn command(
+    key: VIRTUAL_KEY,
+    control: bool,
+    shift: bool,
+    repeated: bool,
+    focused: bool,
+    arrows: Arrows,
+) -> Option<Command> {
+    match key {
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => return Some(arrow(key, control, arrows)),
+        VK_TAB => return Some(Command::Focus(shift)),
+        _ => {}
+    }
+
+    // Everything else acts once for each press.
+    if repeated {
+        return None;
+    }
+
+    let letter = |letter: u8| VIRTUAL_KEY(u16::from(letter));
+
+    Some(match key {
+        VK_SPACE | VK_RETURN if focused => Command::Press,
+        VK_SPACE => Command::TogglePlay,
+        VK_HOME => Command::Start,
+        VK_ESCAPE => Command::Escape,
+        VK_F11 => Command::FullScreen,
+        VK_NEXT => Command::Next,
+        VK_PRIOR => Command::Previous,
+        VK_BACK => Command::Speed(1.0),
+        key if key == letter(b'O') && control => Command::Open,
+        _ if control => return None,
+        key if key == letter(b'K') => Command::TogglePlay,
+        key if key == letter(b'M') => Command::Mute,
+        key if key == letter(b'F') => Command::FullScreen,
+        key if key == letter(b'N') => Command::Next,
+        key if key == letter(b'P') => Command::Previous,
+        key if key == letter(b'L') => Command::List,
+        _ => return None,
+    })
+}
+
+/// Keys that are known by what they type, which differs between keyboards.
+pub fn character(character: char) -> Option<Command> {
+    match character {
+        '[' => Some(Command::Faster(-1)),
+        ']' => Some(Command::Faster(1)),
+        ',' => Some(Command::Step(false)),
+        '.' => Some(Command::Step(true)),
+        _ => None,
+    }
+}
+
+const ORDER: [Part; 12] = [
+    Part::Open,
+    Part::Seek,
+    Part::Play,
+    Part::Previous,
+    Part::Next,
+    Part::Mute,
+    Part::Volume,
+    Part::Time,
+    Part::Speed,
+    Part::Files,
+    Part::FullScreen,
+    Part::List,
+];
+
+/// The control that Tab goes to from `focus`.
+pub fn next_focus(layout: &Layout, focus: Option<Part>, back: bool) -> Option<Part> {
+    let there: Vec<Part> = ORDER
+        .into_iter()
+        .filter(|part| layout.part(*part).is_some())
+        .collect();
+    let count = there.len();
+
+    if count == 0 {
+        return None;
+    }
+
+    let at = focus.and_then(|focus| there.iter().position(|part| *part == focus));
+    let next = match at {
+        Some(at) if back => (at + count - 1) % count,
+        Some(at) => (at + 1) % count,
+        None if back => count - 1,
+        None => 0,
+    };
+
+    Some(there[next])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{Kind, Shape, layout};
+
+    fn key(key: VIRTUAL_KEY, control: bool, arrows: Arrows) -> Option<Command> {
+        command(
+            key,
+            control,
+            false,
+            false,
+            arrows != Arrows::Playback,
+            arrows,
+        )
+    }
+
+    #[test]
+    fn arrows_seek_and_turn_the_volume_until_something_else_has_them() {
+        use Arrows::*;
+
+        assert_eq!(key(VK_LEFT, false, Playback), Some(Command::Seek(-5.0)));
+        assert_eq!(key(VK_RIGHT, true, Playback), Some(Command::Seek(60.0)));
+        assert_eq!(key(VK_UP, false, Playback), Some(Command::Volume(0.05)));
+        assert_eq!(key(VK_LEFT, false, Volume), Some(Command::Volume(-0.05)));
+        assert_eq!(key(VK_DOWN, false, Menu), Some(Command::Move(1)));
+        assert_eq!(key(VK_UP, false, List), Some(Command::Move(-1)));
+        assert_eq!(key(VK_RIGHT, false, List), Some(Command::Seek(5.0)));
+    }
+
+    #[test]
+    fn a_held_key_repeats_only_what_moves() {
+        let held = |key| command(key, false, false, true, false, Arrows::Playback);
+
+        assert_eq!(held(VK_SPACE), None);
+        assert_eq!(held(VK_RIGHT), Some(Command::Seek(5.0)));
+        assert_eq!(held(VK_TAB), Some(Command::Focus(false)));
+    }
+
+    #[test]
+    fn space_presses_what_has_the_focus() {
+        assert_eq!(
+            key(VK_SPACE, false, Arrows::Playback),
+            Some(Command::TogglePlay)
+        );
+        assert_eq!(key(VK_SPACE, false, Arrows::Volume), Some(Command::Press));
+        assert_eq!(
+            key(VIRTUAL_KEY(u16::from(b'O')), true, Arrows::Playback),
+            Some(Command::Open)
+        );
+        assert_eq!(
+            key(VIRTUAL_KEY(u16::from(b'M')), true, Arrows::Playback),
+            None
+        );
+    }
+
+    #[test]
+    fn tab_goes_round_the_controls_that_are_there() {
+        let layout = layout(&Shape {
+            width: 310.0,
+            height: 220.0,
+            kind: Kind::Music,
+            ..Shape::default()
+        });
+
+        assert_eq!(next_focus(&layout, None, false), Some(Part::Seek));
+        // This window is too narrow for the volume bar.
+        assert_eq!(
+            next_focus(&layout, Some(Part::Mute), false),
+            Some(Part::Time)
+        );
+        assert_eq!(
+            next_focus(&layout, Some(Part::Seek), true),
+            Some(Part::Files)
+        );
+        assert_eq!(next_focus(&Layout::default(), None, false), None);
+    }
+}

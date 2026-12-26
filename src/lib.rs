@@ -1,8 +1,13 @@
 mod audio;
+mod frame;
+mod input;
+mod layout;
 pub mod media;
 mod player;
+mod playlist;
 mod render;
 pub mod selftest;
+mod shell;
 mod sys;
 pub mod video;
 pub mod window;
