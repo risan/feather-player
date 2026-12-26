@@ -62,7 +62,8 @@ foreach ($name in $own.Keys) {
 
 try {
     foreach ($name in $own.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $own[$name])
+        # Nothing as a value removes it.
+        Set-Item "Env:$name" $own[$name]
     }
 
     & "$vcpkg\vcpkg.exe" install ffmpeg --triplet $triplet --host-triplet $triplet --binarysource=clear `
@@ -70,7 +71,7 @@ try {
 }
 finally {
     foreach ($name in $own.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $before[$name])
+        Set-Item "Env:$name" $before[$name]
     }
 }
 
