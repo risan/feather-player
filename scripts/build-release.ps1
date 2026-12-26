@@ -8,6 +8,9 @@ $flags = "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$cargo\r
 Push-Location (Split-Path $PSScriptRoot)
 
 try {
+    # Does nothing when the libraries are those of this version.
+    & "$PSScriptRoot\build-ffmpeg.ps1"
+
     cargo build --release --locked --config $flags
 
     if ($LASTEXITCODE -ne 0) {

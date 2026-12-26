@@ -198,12 +198,13 @@ impl App {
     /// needed any more, and then again and again.
     pub(super) fn settled(&self) {
         self.set_timer(SETTLE_TIMER, LOOK_AGAIN);
-        let folder = self.folder.clone();
+        // What the user has just chosen here may not be written yet.
+        let folder = self.folder.clone().filter(|_| self.memory.borrow().updates);
 
         self.wait_for(Task::Daily, |tell| {
             update::remove_old();
 
-            // Another window may have turned the daily check off.
+            // Another window may have turned the daily check off as well.
             if let Some(folder) = folder
                 && memory::read(&folder).is_ok_and(|memory| memory.updates)
             {

@@ -87,6 +87,7 @@ public static class Releases {
 
 $port = 48731
 [Releases]::Serve($port)
+function Processes { @(Get-Process | Where-Object { $_.Path -eq $feather }) }
 try {
     New-Item -ItemType Directory -Force $work | Out-Null
     $key = Join-Path $work 'test.key'
@@ -109,7 +110,7 @@ try {
             ForEach-Object { "$_" } | Out-File "$work\build.txt"
         foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
         if ($LASTEXITCODE -ne 0) { throw "the build failed, see $work\build.txt" }
-        Copy-Item "$root\target\update-build\release\feather-player.exe" "$work\$version.exe" -Force
+        Copy-Item "$root\target\update-build\release\feather-player.exe" "$work\$version.exe" -Force -ErrorAction Stop
     }
 
     Write-Host 'Building 0.1.0 and 0.2.0'
@@ -139,7 +140,6 @@ try {
         [Releases]::Slowness = 0
         [Releases]::Broken = $false
     }
-    function Processes { @(Get-Process | Where-Object { $_.Path -eq $feather }) }
     # The window of the player that the player of this process number has started.
     function Next-Window([int] $before) {
         $script:next = $null
@@ -285,10 +285,15 @@ try {
         }
         Check 'and what was known stays' ((Get-Content $record) -eq '1 0.9.0') (Get-Content $record)
         [Releases]::Signature = $signature
+        Remove-Item $record
+        $before = [Releases]::Asked().Count
         Choose-Last 1
+        # The choice is written a little later.
+        Pass-An-Hour
+        Start-Sleep -Seconds 2
+        Check 'turning the daily check off counts at once' ([Releases]::Asked().Count -eq $before -and -not (Test-Path $record))
         Check 'the daily check can be turned off' (Wait-For { (Get-Content "$data\memory.txt" -ErrorAction SilentlyContinue) -contains "updates`t0" })
         Close-Feather
-        Remove-Item $record
         $before = [Releases]::Asked().Count
         $w = Start-Feather '' -Keep
         Start-Sleep -Seconds 8
