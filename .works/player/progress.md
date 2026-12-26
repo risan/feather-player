@@ -109,11 +109,11 @@
   the processor 72.8. Before `feat/memory`: empty 15.2, MP3 18.6, music after a video 29.5.
 - A check for updates leaves 0.1 to 0.4 MB in an empty window, and the update itself 0.3 MB more. The
   updater made the program 0.2 MB larger.
-- With FFmpeg linked in statically (one file of 18.1 MB): empty 4.4 MB, MP3 6.4, FLAC 5.9, big cover 6.5,
-  music named MP4 9.4, 10,000 names 8.4, music after a video 8.7, 1080p 45 to 49, 4K 88 to 112, 1080p on
-  the processor 71.6. Start 28 to 30 ms median, 38 ms worst, on a busy PC. Decoding on the processor is
-  as fast as with the DLLs, and 80 sample files in as many formats decode to the same pictures and sound.
-- 4K jumps by 12 MB from run to run, with the DLLs too (77 to 102): the graphics driver keeps up to three
+- With FFmpeg linked in statically (one file of 18.1 MB): empty 4.4 MB, MP3 6.4, FLAC 5.9, big cover 6.4,
+  music named MP4 8.7, 10,000 names 8.5, music after a video 8.8, 1080p 45.9, 4K 85.7, 1080p on the
+  processor 69.2. Start 24 ms median, 32 ms worst. Decoding on the processor is as fast as with the
+  DLLs, and 80 sample files in as many formats decode to the same pictures and sound.
+- 4K jumps by 12 MB from run to run, from 86 to 112, with the DLLs too (77 to 102): the graphics driver keeps up to three
   upload blocks of that size and frees them when it likes.
 - Self-test, 25 s with 20 seeks, largest difference: 1080p 6 to 37 ms, 4K 21 to 29 ms.
 - With a decoder that takes 45 ms more for each picture of 33 ms (`--slow 45`), the picture is at most

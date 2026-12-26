@@ -6,7 +6,7 @@
 
 <p align="center">
   A light video and music player for Windows.<br>
-  Plays music in about 8 MB of memory.
+  Plays music in about 6 MB of memory.
 </p>
 
 <p align="center">
@@ -66,7 +66,7 @@ It does not play streams from the web, or the menus of a DVD or Blu-ray. It does
 
 - **Updates** are looked for once a day by asking GitHub, and nothing else is sent. When there is one, a button appears in the title bar. Feather Player installs it only when you click, and only if it is signed with the key of Feather Player. Turn the check off in the right click menu.
 - **What it remembers** (volume, window, and the last 50 files with their place) is one text file in `%LOCALAPPDATA%\Feather Player`. Nothing leaves your PC.
-- **Memory**, measured on one PC with a GeForce RTX 5070 Ti as the private working set: 4 MB while it waits, 7 to 8 MB for music, about 50 MB for 1080p video and 90 MB for 4K. Most of the memory for video belongs to the graphics driver.
+- **Memory**, measured on one PC with a GeForce RTX 5070 Ti as the private working set: 4 MB while it waits, about 6 MB for music, about 50 MB for 1080p video and 90 MB for 4K, which changes from run to run (up to 112). Most of the memory for video belongs to the graphics driver.
 
 ## Build from source
 
