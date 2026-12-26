@@ -4,66 +4,37 @@
 use std::path::{Path, PathBuf};
 
 use crate::memory::Choice;
-use crate::subtitle::Cues;
+use crate::playlist::same_path;
+use crate::subtitle::{self, Cues, Text};
 
-/// ISO 639-1, then the three letter codes, then the name. Files use either kind.
-const LANGUAGES: [(&str, &[&str], &str); 40] = [
-    ("ar", &["ara"], "Arabic"),
-    ("bg", &["bul"], "Bulgarian"),
-    ("bn", &["ben"], "Bengali"),
-    ("ca", &["cat"], "Catalan"),
-    ("cs", &["ces", "cze"], "Czech"),
-    ("da", &["dan"], "Danish"),
-    ("de", &["deu", "ger"], "German"),
-    ("el", &["ell", "gre"], "Greek"),
-    ("en", &["eng"], "English"),
-    ("es", &["spa"], "Spanish"),
-    ("et", &["est"], "Estonian"),
-    ("fa", &["fas", "per"], "Persian"),
-    ("fi", &["fin"], "Finnish"),
-    ("fr", &["fra", "fre"], "French"),
-    ("he", &["heb"], "Hebrew"),
-    ("hi", &["hin"], "Hindi"),
-    ("hr", &["hrv"], "Croatian"),
-    ("hu", &["hun"], "Hungarian"),
-    ("id", &["ind"], "Indonesian"),
-    ("is", &["isl", "ice"], "Icelandic"),
-    ("it", &["ita"], "Italian"),
-    ("ja", &["jpn"], "Japanese"),
-    ("ko", &["kor"], "Korean"),
-    ("lt", &["lit"], "Lithuanian"),
-    ("lv", &["lav"], "Latvian"),
-    ("ms", &["msa", "may"], "Malay"),
-    ("nl", &["nld", "dut"], "Dutch"),
-    ("no", &["nor", "nob"], "Norwegian"),
-    ("pl", &["pol"], "Polish"),
-    ("pt", &["por"], "Portuguese"),
-    ("ro", &["ron", "rum"], "Romanian"),
-    ("ru", &["rus"], "Russian"),
-    ("sk", &["slk", "slo"], "Slovak"),
-    ("sl", &["slv"], "Slovenian"),
-    ("sr", &["srp"], "Serbian"),
-    ("sv", &["swe"], "Swedish"),
-    ("th", &["tha"], "Thai"),
-    ("tr", &["tur"], "Turkish"),
-    ("uk", &["ukr"], "Ukrainian"),
-    ("vi", &["vie"], "Vietnamese"),
-];
-const CHINESE: (&str, &[&str], &str) = ("zh", &["zho", "chi"], "Chinese");
+/// The languages of ISO 639, a line for each: the two letter code or "-", the three letter codes,
+/// and the English name. Files use either kind.
+const LANGUAGES: &str = include_str!("languages.txt");
 const EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
+/// What the cues of all streams of a file can keep together.
+const STREAM_BYTES: usize = 12 * 1024 * 1024;
 
 /// The English name of a language code such as "en", "eng" or "en-US", or of a name.
 pub fn language(code: &str) -> Option<&'static str> {
     let code = code.to_ascii_lowercase();
-    let short = code.split(['-', '_']).next().unwrap_or_default();
+    let mut parts = code.split(['-', '_']);
+    let short = parts.next().unwrap_or_default();
+    // What may follow a code: a script such as "Hant" and a region such as "BR" or "419".
+    let tagged = parts.all(|part| match part.len() {
+        2 | 4 => part.bytes().all(|byte| byte.is_ascii_alphabetic()),
+        3 => part.bytes().all(|byte| byte.is_ascii_digit()),
+        _ => false,
+    });
 
-    LANGUAGES
-        .iter()
-        .chain([&CHINESE])
-        .find(|(two, three, name)| {
-            short == *two || three.contains(&short) || code.eq_ignore_ascii_case(name)
-        })
-        .map(|(_, _, name)| *name)
+    LANGUAGES.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ' ');
+        let (two, three, name) = (fields.next()?, fields.next()?, fields.next()?);
+        let by_code = tagged && (short == two || three.split(',').any(|one| one == short));
+        // Only the common languages go by their names: some of the others are common words.
+        let by_name = two != "-" && code.eq_ignore_ascii_case(name);
+
+        (by_code || by_name).then_some(name)
+    })
 }
 
 /// What a file says about one of its tracks.
@@ -159,12 +130,22 @@ pub fn names(tracks: &[Described]) -> Vec<String> {
 }
 
 /// Where a subtitle track comes from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Source {
     /// A stream of the file, by its number.
     Stream(i32),
     /// A file beside the video, or one that was opened.
     File(PathBuf),
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Source) -> bool {
+        match (self, other) {
+            (Source::Stream(one), Source::Stream(other)) => one == other,
+            (Source::File(one), Source::File(other)) => same_path(one, other),
+            _ => false,
+        }
+    }
 }
 
 /// What the start of a file needs to know about one of its subtitle tracks.
@@ -218,27 +199,68 @@ pub struct Sound {
 #[derive(Default)]
 pub struct Sounds {
     pub list: Vec<Sound>,
-    /// The one that is heard, or soon will be.
-    pub on: usize,
-    /// What the user chose for this file, now or before.
+    /// The one that was asked for, which the menu marks. None when none can be played.
+    pub on: Option<usize>,
+    /// The one that is decoded.
+    pub playing: Option<usize>,
+    /// What the user chose for this file and could hear, now or before.
     pub chosen: Option<i32>,
 }
 
 impl Sounds {
+    /// The tracks of a file whose decoder plays the stream `playing`.
+    pub fn new(list: Vec<Sound>, playing: Option<i32>, chosen: Option<i32>) -> Sounds {
+        let on = list.iter().position(|sound| Some(sound.stream) == playing);
+
+        Sounds {
+            list,
+            on,
+            playing: on,
+            chosen,
+        }
+    }
+
+    /// The user's choice, which is remembered once it plays. Returns whether another track is
+    /// asked for now.
     pub fn choose(&mut self, index: usize) -> bool {
         let Some(sound) = self.list.get(index) else {
             return false;
         };
 
-        self.chosen = Some(sound.stream);
-        let changed = self.on != index;
-        self.on = index;
+        if self.playing == Some(index) {
+            self.chosen = Some(sound.stream);
+        }
+
+        let changed = self.on != Some(index);
+        self.on = Some(index);
 
         changed
     }
 
+    /// The stream that is asked for.
     pub fn stream(&self) -> Option<i32> {
-        self.list.get(self.on).map(|sound| sound.stream)
+        self.list.get(self.on?).map(|sound| sound.stream)
+    }
+
+    /// The decoder was asked for `stream`, and plays `playing` now. Returns false when it could
+    /// not take that stream.
+    pub fn switched(&mut self, stream: i32, playing: Option<i32>) -> bool {
+        self.playing = self
+            .list
+            .iter()
+            .position(|sound| Some(sound.stream) == playing);
+
+        if playing == Some(stream) {
+            self.chosen = Some(stream);
+            return true;
+        }
+
+        // A later wish is still to be tried.
+        if self.stream() == Some(stream) {
+            self.on = self.playing;
+        }
+
+        false
     }
 }
 
@@ -256,12 +278,16 @@ pub struct Subtitle {
 pub struct Subtitles {
     pub list: Vec<Subtitle>,
     pub on: Option<usize>,
-    /// What the user chose for this file, now or before.
+    /// What the user chose for this file and could see, now or before.
     pub chosen: Option<Choice>,
     /// Seconds that they are shown later than the file says.
     pub offset: f64,
-    /// Counts the user's choices, to tell an old wish from the latest.
+    /// Counts the user's wishes, to tell an old one from the latest.
     pub asked: u64,
+    /// The wish that turned `on` on, or 0 for what the file opened with.
+    request: u64,
+    /// The last one that could be shown, which a choice that fails goes back to.
+    kept: Option<usize>,
 }
 
 impl Subtitles {
@@ -288,10 +314,12 @@ impl Subtitles {
     /// Turns on what a file opens with, unless the user chose since. `searched` says that the files
     /// beside the video are all there.
     pub fn start(&mut self, searched: bool) {
-        if self.asked > 0 {
-            return;
+        if self.asked == 0 {
+            self.pick(searched);
         }
+    }
 
+    fn pick(&mut self, searched: bool) {
         let offers: Vec<Offer> = self
             .list
             .iter()
@@ -302,24 +330,118 @@ impl Subtitles {
             })
             .collect();
         self.on = start(&offers, self.chosen.as_ref(), searched);
+
+        if self.to_read().is_none() {
+            self.confirm();
+        }
     }
 
     /// The user's choice of a track, or of none. A track that cannot be shown is no choice.
     pub fn choose(&mut self, index: Option<usize>) {
-        let choice = match index {
-            None => Choice::Off,
-            Some(index) => match self.list.get(index).filter(|subtitle| subtitle.supported) {
-                Some(subtitle) => match &subtitle.source {
-                    Source::Stream(stream) => Choice::Track(*stream),
-                    Source::File(path) => Choice::File(path.clone()),
-                },
-                None => return,
-            },
-        };
+        if index.is_some_and(|index| !self.list.get(index).is_some_and(|one| one.supported)) {
+            return;
+        }
 
-        self.on = index;
-        self.chosen = Some(choice);
         self.asked += 1;
+        self.request = self.asked;
+        self.on = index;
+
+        // A file is remembered once it is read.
+        if self.to_read().is_none() {
+            self.confirm();
+        }
+    }
+
+    /// What is on can be shown. A choice of the user is remembered now, and the files that are off
+    /// give up their cues, to be read again when they are chosen.
+    fn confirm(&mut self) {
+        self.kept = self.on;
+
+        if self.request > 0 {
+            self.chosen = Some(match self.on.map(|on| &self.list[on].source) {
+                None => Choice::Off,
+                Some(Source::Stream(stream)) => Choice::Track(*stream),
+                Some(Source::File(path)) => Choice::File(path.clone()),
+            });
+        }
+
+        for (index, subtitle) in self.list.iter_mut().enumerate() {
+            if Some(index) != self.on && matches!(subtitle.source, Source::File(_)) {
+                subtitle.cues = Cues::default();
+            }
+        }
+    }
+
+    /// The end of the read of a file that the wish `request` turned on. Returns what to tell the
+    /// user.
+    pub fn read(
+        &mut self,
+        index: usize,
+        request: u64,
+        cues: Result<Cues, &'static str>,
+    ) -> Option<&'static str> {
+        match cues {
+            Ok(cues) => {
+                // The cues of a track that is off would only take memory.
+                if self.on == Some(index) || self.kept == Some(index) {
+                    self.list[index].cues = cues;
+                }
+
+                if self.on == Some(index) {
+                    self.confirm();
+                }
+
+                None
+            }
+            Err(why) => {
+                // An old read that fails says nothing: the file was read since, or is wanted anew.
+                if request != self.request
+                    || self.on != Some(index)
+                    || !self.list[index].cues.is_empty()
+                {
+                    return None;
+                }
+
+                self.list[index].supported = false;
+
+                if request == 0 {
+                    // At the start, the next one in line.
+                    self.pick(true);
+                } else {
+                    self.on = self.kept;
+                }
+
+                Some(why)
+            }
+        }
+    }
+
+    /// A file that the user opened as their wish number `asked` was read. It is shown unless they
+    /// wished for something else since.
+    pub fn opened(&mut self, index: usize, asked: u64, cues: Cues) {
+        self.list[index].supported = true;
+
+        if asked == self.asked {
+            self.list[index].cues = cues;
+            self.on = Some(index);
+            self.request = asked;
+            self.confirm();
+        }
+    }
+
+    /// Takes a cue of a stream. `position` is the time of the cues that are wanted now.
+    pub fn hear(&mut self, stream: i32, start: f64, end: f64, text: Text, position: f64) {
+        let streams = self
+            .list
+            .iter()
+            .filter(|one| one.supported && matches!(one.source, Source::Stream(_)))
+            .count();
+        let bytes = subtitle::BYTES.min(STREAM_BYTES / streams.max(1));
+
+        if let Some(index) = self.find(&Source::Stream(stream)) {
+            let cues = &mut self.list[index].cues;
+            cues.add_streamed(start, end, text, position, bytes);
+        }
     }
 
     /// What comes after the track that is on: the next one that can be shown, and none after the
@@ -330,12 +452,12 @@ impl Subtitles {
         (from..self.list.len()).find(|index| self.list[*index].supported)
     }
 
-    /// The file that is on and not read yet.
-    pub fn to_read(&self) -> Option<PathBuf> {
+    /// The file that is on and not read yet, and the wish to hand to `read`.
+    pub fn to_read(&self) -> Option<(PathBuf, u64)> {
         let subtitle = self.list.get(self.on?)?;
 
         match &subtitle.source {
-            Source::File(path) if subtitle.cues.is_empty() => Some(path.clone()),
+            Source::File(path) if subtitle.cues.is_empty() => Some((path.clone(), self.request)),
             _ => None,
         }
     }
@@ -471,15 +593,193 @@ mod tests {
         assert_eq!(subtitles.chosen, Some(Choice::Track(2)));
     }
 
+    fn cues(words: &str) -> Cues {
+        subtitle::parse(&format!("00:00:01,000 --> 00:00:02,000\n{words}"))
+    }
+
+    fn file(subtitles: &mut Subtitles, name: &str) {
+        let described = track("", name, "srt", 0);
+        subtitles.add(Source::File(name.into()), described, true, false);
+    }
+
+    fn chosen(name: &str) -> Option<Choice> {
+        Some(Choice::File(name.into()))
+    }
+
+    #[test]
+    fn a_file_is_remembered_once_it_is_read_and_a_failure_goes_back() {
+        let mut subtitles = Subtitles::default();
+        file(&mut subtitles, "a.srt");
+        file(&mut subtitles, "b.srt");
+
+        subtitles.choose(Some(0));
+        assert_eq!((subtitles.on, &subtitles.chosen), (Some(0), &None));
+        assert_eq!(subtitles.read(0, 1, Ok(cues("a"))), None);
+        assert_eq!(subtitles.chosen, chosen("a.srt"));
+
+        subtitles.choose(Some(1));
+        assert_eq!(subtitles.read(1, 2, Err("why")), Some("why"));
+        assert_eq!(
+            (subtitles.on, &subtitles.chosen),
+            (Some(0), &chosen("a.srt"))
+        );
+        assert!(!subtitles.list[0].cues.is_empty());
+        assert!(!subtitles.list[1].supported);
+    }
+
+    #[test]
+    fn an_old_read_changes_nothing() {
+        let mut subtitles = Subtitles::default();
+        file(&mut subtitles, "a.srt");
+        file(&mut subtitles, "b.srt");
+
+        // The same file twice, and the read that was asked first fails last.
+        subtitles.choose(Some(0));
+        subtitles.choose(Some(0));
+        assert_eq!(subtitles.read(0, 1, Err("old")), None);
+        assert_eq!((subtitles.on, subtitles.list[0].supported), (Some(0), true));
+        assert_eq!(subtitles.read(0, 2, Ok(cues("a"))), None);
+        assert_eq!(subtitles.read(0, 1, Err("old")), None);
+        assert_eq!(subtitles.on, Some(0));
+
+        // Another one was chosen since: the first keeps quiet, and takes no memory.
+        subtitles.choose(Some(1));
+        subtitles.choose(None);
+        assert_eq!(subtitles.read(1, 3, Ok(cues("b"))), None);
+        assert!(subtitles.list[1].cues.is_empty());
+        assert_eq!(subtitles.chosen, Some(Choice::Off));
+    }
+
+    #[test]
+    fn at_the_start_the_next_one_is_taken_when_a_file_cannot_be_read() {
+        let mut subtitles = Subtitles {
+            chosen: chosen("gone.srt"),
+            ..Subtitles::default()
+        };
+        file(&mut subtitles, "film.srt");
+        file(&mut subtitles, "film.en.srt");
+        file(&mut subtitles, "gone.srt");
+        subtitles.start(true);
+
+        for (index, next) in [(2, Some(0)), (0, Some(1)), (1, None)] {
+            assert_eq!(subtitles.on, Some(index));
+            assert_eq!(subtitles.read(index, 0, Err("why")), Some("why"));
+            assert_eq!(subtitles.on, next);
+        }
+
+        // What the user chose before stays remembered.
+        assert_eq!(subtitles.chosen, chosen("gone.srt"));
+    }
+
+    #[test]
+    fn files_that_are_off_give_up_their_cues() {
+        let mut subtitles = Subtitles::default();
+
+        for number in 0..40 {
+            file(&mut subtitles, &format!("{number}.srt"));
+            let asked = number as u64;
+            subtitles.asked = asked;
+            subtitles.opened(number, asked, cues("some words"));
+        }
+
+        let kept = subtitles.list.iter().filter(|one| !one.cues.is_empty());
+        assert_eq!(kept.count(), 1);
+        subtitles.choose(Some(0));
+        assert_eq!(
+            subtitles.to_read().map(|wanted| wanted.0),
+            Some("0.srt".into())
+        );
+        assert_eq!(subtitles.find(&Source::File("7.SRT".into())), Some(7));
+    }
+
+    #[test]
+    fn the_streams_of_a_file_share_their_memory() {
+        let mut subtitles = Subtitles::default();
+
+        for stream in 0..64 {
+            let described = track("en", "", "subrip", 0);
+            subtitles.add(Source::Stream(stream), described, true, false);
+        }
+
+        let words = "x".repeat(1000);
+
+        for stream in 0..64 {
+            for second in 0..1000 {
+                let second = f64::from(second);
+                let text = Text {
+                    text: words.clone(),
+                    italic: Vec::new(),
+                };
+                subtitles.hear(stream, second, second + 1.0, text, second);
+            }
+        }
+
+        let all: usize = subtitles.list.iter().map(|one| one.cues.bytes()).sum();
+        assert!(all <= STREAM_BYTES, "{all}");
+        assert!(all > STREAM_BYTES / 2, "{all}");
+    }
+
+    #[test]
+    fn a_sound_track_is_remembered_once_it_plays() {
+        let sound = |stream| Sound {
+            stream,
+            name: String::new(),
+            format: String::new(),
+        };
+        let mut sounds = Sounds::new(vec![sound(1), sound(2), sound(3)], Some(1), None);
+
+        assert!(sounds.choose(1));
+        assert_eq!(sounds.chosen, None);
+        // It cannot be decoded.
+        assert!(!sounds.switched(2, Some(1)));
+        assert_eq!((sounds.on, sounds.chosen), (Some(0), None));
+
+        // The user chooses again while the decoder tries: only that wish is undone.
+        sounds.choose(1);
+        sounds.choose(2);
+        assert!(!sounds.switched(2, Some(1)));
+        assert_eq!((sounds.on, sounds.chosen), (Some(2), None));
+        assert!(sounds.switched(3, Some(3)));
+        assert_eq!((sounds.on, sounds.chosen), (Some(2), Some(3)));
+
+        // Without a track that can be played, none is on.
+        assert_eq!(Sounds::new(vec![sound(1)], None, Some(1)).on, None);
+    }
+
     #[test]
     fn a_language_is_known_by_its_codes_and_its_name() {
         for code in ["fr", "fre", "fra", "FRE", "fr-CA", "French", "french"] {
             assert_eq!(language(code), Some("French"), "{code}");
         }
 
-        assert_eq!(language("chi"), Some("Chinese"));
-        assert_eq!(language("und"), None);
-        assert_eq!(language(""), None);
+        for (code, name) in [
+            ("chi", "Chinese"),
+            ("ta", "Tamil"),
+            ("tam", "Tamil"),
+            ("fil", "Filipino"),
+            ("mac", "Macedonian"),
+            ("nb", "Norwegian"),
+            ("yue", "Cantonese"),
+            ("zh-Hant-TW", "Chinese"),
+            ("es-419", "Spanish"),
+            ("pt_BR", "Portuguese"),
+        ] {
+            assert_eq!(language(code), Some(name), "{code}");
+        }
+
+        for code in [
+            "und",
+            "",
+            "-",
+            "xx",
+            "en-anything",
+            "en-x",
+            "final",
+            "2",
+            "forced",
+        ] {
+            assert_eq!(language(code), None, "{code}");
+        }
     }
 
     #[test]
@@ -533,7 +833,11 @@ mod tests {
             Some("english".into())
         );
 
+        assert_eq!(beside(video, "My Film.2019.ta.srt"), Some("ta".into()));
+        assert_eq!(beside(video, "My Film.2019.fil.srt"), Some("fil".into()));
+
         for other in [
+            "My Film.2019.en-anything.srt",
             "My Film.srt",
             "My Film.2019 2.srt",
             "My Film.2019.final.srt",

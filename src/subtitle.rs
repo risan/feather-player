@@ -1,6 +1,7 @@
 //! Text subtitles: SRT, ASS/SSA and WebVTT, from a file or from the packets of one, and mov_text.
 //! All of it is untrusted. Only text and italics come out, and every length has a bound.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
@@ -19,9 +20,15 @@ const LINES: usize = 8;
 const LINE_CHARS: usize = 200;
 /// Of one line of a file.
 const LINE_BYTES: usize = 4000;
-/// Of one track. A file or stream with more keeps the latest.
+/// A tag of SRT or WebVTT is not longer than this, and an override block of ASS not longer than a
+/// line. What does not close by then is text, so that a line of nothing but openings is not searched
+/// to its end from each of them.
+const TAG_BYTES: usize = 200;
+/// Of one track. A file with more keeps its first cues.
 const CUES: usize = 20_000;
-const BYTES: usize = 4 * 1024 * 1024;
+pub const BYTES: usize = 4 * 1024 * 1024;
+/// Cues that start at the same moment. Each new one is compared with all of them.
+const SAME_START: usize = 32;
 /// Cues that are on the screen together.
 const STACK: usize = 4;
 
@@ -116,13 +123,20 @@ impl Builder {
     }
 }
 
+/// What `text` holds up to `close`, and what follows that, when it closes within `limit` bytes.
+fn enclosed(text: &str, close: char, limit: usize) -> Option<(&str, &str)> {
+    let end = prefix(text, limit).find(close)?;
+
+    Some((&text[..end], &text[end + 1..]))
+}
+
 /// A line of SRT or WebVTT: its tags go, and italics stay. `entities` are those of WebVTT.
 fn markup(builder: &mut Builder, line: &str, entities: bool) {
     let mut rest = line;
 
     while let Some(first) = rest.chars().next() {
         if first == '<'
-            && let Some((tag, after)) = rest[1..].split_once('>')
+            && let Some((tag, after)) = enclosed(&rest[1..], '>', TAG_BYTES)
         {
             let name = tag
                 .strip_prefix('/')
@@ -148,7 +162,7 @@ fn markup(builder: &mut Builder, line: &str, entities: bool) {
 
         // ASS overrides, which many SRT files carry.
         if rest.starts_with("{\\")
-            && let Some((_, after)) = rest.split_once('}')
+            && let Some((_, after)) = enclosed(rest, '}', TAG_BYTES)
         {
             rest = after;
             continue;
@@ -185,12 +199,17 @@ fn ass_text(text: &str) -> Option<Text> {
 
     while let Some(first) = rest.chars().next() {
         if first == '{'
-            && let Some((block, after)) = rest[1..].split_once('}')
+            && let Some((block, after)) = enclosed(&rest[1..], '}', LINE_BYTES)
         {
             for tag in block.split('\\') {
                 match tag.trim_end() {
                     "i1" => builder.italic(true),
                     "i0" | "i" => builder.italic(false),
+                    // Back to the style, of which Wren knows only that it is upright.
+                    tag if tag.starts_with('r') => {
+                        builder.italic(false);
+                        drawing = false;
+                    }
                     tag => {
                         if let Some(Ok(scale)) = tag.strip_prefix('p').map(str::parse::<u32>) {
                             drawing = scale > 0;
@@ -236,6 +255,15 @@ fn lines_text<'a>(lines: impl Iterator<Item = &'a str>, entities: bool) -> Optio
     builder.finish()
 }
 
+/// A file of an old Mac ends its lines with CR alone.
+fn line_breaks(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n").into()
+    } else {
+        text.into()
+    }
+}
+
 /// The text of one packet of a subtitle stream, by the name FFmpeg has for its codec.
 pub fn packet(codec: &str, data: &[u8]) -> Option<Text> {
     if codec == "mov_text" {
@@ -243,7 +271,7 @@ pub fn packet(codec: &str, data: &[u8]) -> Option<Text> {
     }
 
     let text = String::from_utf8_lossy(&data[..data.len().min(LINES * LINE_BYTES)]);
-    let text = text.trim_end_matches('\0');
+    let text = line_breaks(text.trim_end_matches('\0'));
 
     match codec {
         // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text.
@@ -289,14 +317,18 @@ fn mov_text(data: &[u8]) -> Option<Text> {
     }
 
     let mut builder = Builder::default();
+    // UTF-8, or UTF-16 when it starts with a mark.
+    let text = match text {
+        [0xfe, 0xff, ..] | [0xff, 0xfe, ..] | [0xef, 0xbb, 0xbf, ..] => decode(text, CP_ACP).into(),
+        text => String::from_utf8_lossy(text),
+    };
+    let mut characters = text.chars().take(LINES * LINE_CHARS).enumerate().peekable();
 
-    for (index, character) in String::from_utf8_lossy(text)
-        .chars()
-        .take(LINES * LINE_CHARS)
-        .enumerate()
-    {
+    while let Some((index, character)) = characters.next() {
+        // The styles count characters, so a CR that stands alone becomes the line break in place.
+        let alone = character == '\r' && characters.peek().is_none_or(|(_, next)| *next != '\n');
         builder.italic(italic.iter().any(|range| range.contains(&index)));
-        builder.push(character);
+        builder.push(if alone { '\n' } else { character });
     }
 
     builder.finish()
@@ -335,15 +367,20 @@ fn timing(line: &str) -> Option<(f64, f64)> {
     Some((time(start)?, time(end.split_whitespace().next()?)?))
 }
 
-/// A line of a file, without what is over its bound.
-fn bounded(line: &str) -> &str {
-    let mut end = line.len().min(LINE_BYTES);
+/// The start of a text, of at most `limit` bytes.
+fn prefix(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
 
-    while !line.is_char_boundary(end) {
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
 
-    &line[..end]
+    &text[..end]
+}
+
+/// A line of a file, without what is over its bound.
+fn bounded(line: &str) -> &str {
+    prefix(line, LINE_BYTES)
 }
 
 /// SRT and WebVTT: a line with the times, then the text up to an empty line.
@@ -429,6 +466,7 @@ fn ass(text: &str, cues: &mut Cues) {
 /// The cues of a subtitle file, whose kind shows in what it says.
 pub fn parse(text: &str) -> Cues {
     let mut cues = Cues::default();
+    let text = &*line_breaks(text);
 
     if text.starts_with("WEBVTT") {
         srt(text, true, &mut cues);
@@ -518,8 +556,38 @@ pub struct Cues {
 }
 
 impl Cues {
-    /// Takes a cue, unless it is there already, as after a seek back.
+    /// What a cue keeps in memory.
+    fn cost(text: &Text) -> usize {
+        size_of::<Cue>()
+            + size_of::<Text>()
+            // The counts of the `Arc`.
+            + 2 * size_of::<usize>()
+            + text.text.capacity()
+            + text.italic.capacity() * size_of::<Range<u32>>()
+    }
+
+    /// Takes a cue of a file, unless there is no room for it.
     pub fn add(&mut self, start: f64, end: f64, text: Text) {
+        if self.list.len() < CUES && self.bytes < BYTES {
+            self.insert(start, end, text);
+        }
+    }
+
+    /// Takes a cue of a stream. Past `bytes`, the cues furthest from `position` go, for they are
+    /// read again when playback goes back to them.
+    pub fn add_streamed(&mut self, start: f64, end: f64, text: Text, position: f64, bytes: usize) {
+        self.insert(start, end, text);
+
+        while (self.list.len() > CUES || self.bytes > bytes) && self.list.len() > 1 {
+            let last = self.list.len() - 1;
+            let first_is_further = position - self.list[0].start > self.list[last].start - position;
+            let gone = self.list.remove(if first_is_further { 0 } else { last });
+            self.bytes -= Self::cost(&gone.text);
+        }
+    }
+
+    /// Puts a cue in its place, unless it is there already, as after a seek back.
+    fn insert(&mut self, start: f64, end: f64, text: Text) {
         if !(start.is_finite() && end.is_finite() && end > start) {
             return;
         }
@@ -538,19 +606,24 @@ impl Cues {
             after += 1;
         }
 
-        if self.list.len() >= CUES || self.bytes >= BYTES {
-            *self = Cues::default();
-            after = 0;
+        if after - from >= SAME_START {
+            return;
         }
 
         self.longest = self.longest.max(end - start);
-        self.bytes += text.text.len() + size_of::<Cue>();
+        self.bytes += Self::cost(&text);
         let text = Arc::new(text);
         self.list.insert(after, Cue { start, end, text });
     }
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// The memory that the cues keep.
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// What is said at `time`, the one that started first at the top.
@@ -745,6 +818,145 @@ mod tests {
         let cues = parse(&many);
         assert!(cues.list().len() <= CUES);
         assert!(cues.at(3600.0).len() <= STACK);
+    }
+
+    fn words(text: &str) -> Text {
+        Text {
+            text: text.into(),
+            italic: Vec::new(),
+        }
+    }
+
+    /// Cue `n` is at second `n`.
+    fn numbered(count: usize, more: &str) -> String {
+        (0..count)
+            .map(|n| {
+                format!(
+                    "{}:{:02}:{:02},000 --> {}:{:02}:{:02},500\n{n} {more}\n\n",
+                    n / 3600,
+                    n / 60 % 60,
+                    n % 60,
+                    n / 3600,
+                    n / 60 % 60,
+                    n % 60,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_over_a_limit_keeps_its_first_cues() {
+        let shown = |cues: &Cues, time: f64| cues.at(time).first().map(|text| text.text.clone());
+        let many = parse(&numbered(CUES + 1, ""));
+        assert_eq!(many.list().len(), CUES);
+        assert_eq!(shown(&many, 0.0).as_deref(), Some("0"));
+        assert_eq!(shown(&many, 10_000.0).as_deref(), Some("10000"));
+        assert_eq!(shown(&many, (CUES - 1) as f64).as_deref(), Some("19999"));
+        assert_eq!(shown(&many, CUES as f64), None);
+
+        let large = parse(&numbered(6000, &format!("{}\n", "x".repeat(150)).repeat(7)));
+        let kept = large.list().len();
+        assert!((1000..6000).contains(&kept), "{kept}");
+        assert!(large.bytes < BYTES + 4000);
+        assert!(large.list()[0].text.text.starts_with("0 x"));
+        assert!(
+            large.list()[kept - 1]
+                .text
+                .text
+                .starts_with(&format!("{} x", kept - 1))
+        );
+    }
+
+    #[test]
+    fn a_stream_over_a_limit_drops_what_is_furthest_from_where_it_plays() {
+        let room = Cues::cost(&words("0000")) * 10;
+        let mut cues = Cues::default();
+        let add = |cues: &mut Cues, second: u32| {
+            let second = f64::from(second);
+            let text = words(&format!("{second:04}"));
+            cues.add_streamed(second, second + 0.5, text, second, room);
+        };
+        let starts =
+            |cues: &Cues| -> Vec<f64> { cues.list().iter().map(|cue| cue.start).collect() };
+
+        for second in 0..100 {
+            add(&mut cues, second);
+        }
+
+        assert_eq!(starts(&cues), (90..100).map(f64::from).collect::<Vec<_>>());
+
+        // A seek back reads the earlier ones again, and the latest make room.
+        for second in 20..25 {
+            add(&mut cues, second);
+        }
+
+        assert_eq!(starts(&cues)[..5], [20.0, 21.0, 22.0, 23.0, 24.0]);
+        assert_eq!(cues.list().len(), 10);
+
+        cues.add_streamed(30.0, 31.0, words("alone"), 30.0, 0);
+        assert_eq!(cues.list().len(), 1);
+    }
+
+    #[test]
+    fn cues_that_start_together_have_a_limit() {
+        let mut cues = Cues::default();
+
+        for number in 0..1000 {
+            cues.add(1.0, 2.0, words(&number.to_string()));
+        }
+
+        assert_eq!(cues.list().len(), SAME_START);
+    }
+
+    #[test]
+    fn a_tag_that_closes_far_away_is_text() {
+        let text = |codec: &str, data: &str| packet(codec, data.as_bytes()).unwrap().text;
+        let tag = format!("<b {}>word", "x".repeat(TAG_BYTES));
+        assert!(text("subrip", &tag).starts_with("<b x"));
+        let block = format!("0,0,,,0,0,0,,{{{}}}word", "x".repeat(LINE_BYTES));
+        assert!(text("ass", &block).starts_with("{x"));
+
+        // Nothing but openings, with the end far away.
+        for (codec, data) in [
+            ("subrip", format!("{}>", "<".repeat(31_999))),
+            ("subrip", format!("{}}}", "{\\".repeat(20_000))),
+            ("ass", format!("0,0,,,0,0,0,,{}}}", "{".repeat(40_000))),
+        ] {
+            assert!(packet(codec, data.as_bytes()).is_some());
+        }
+    }
+
+    #[test]
+    fn an_override_reset_ends_italics_and_drawing() {
+        let said = |data: &str| packet("ass", format!("0,0,,,0,0,0,,{data}").as_bytes()).unwrap();
+
+        let styled = said("{\\i1}one{\\r} two");
+        assert_eq!(
+            (styled.text.as_str(), styled.italic),
+            ("one two", vec![0..3])
+        );
+        assert_eq!(said("{\\p1}m 0 0{\\rDefault}words").text, "words");
+    }
+
+    #[test]
+    fn text_of_mp4_may_be_utf_16_and_end_its_lines_with_cr() {
+        let said = |text: &[u8]| {
+            let mut data = (text.len() as u16).to_be_bytes().to_vec();
+            data.extend_from_slice(text);
+
+            packet("mov_text", &data).unwrap().text
+        };
+
+        assert_eq!(said(b"\xfe\xff\0h\0\xe9"), "hé");
+        assert_eq!(said(b"\xff\xfeh\0\xe9\0"), "hé");
+        assert_eq!(said(b"one\rtwo\r\nthree"), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn lines_may_end_with_cr_alone() {
+        let cues = parse("1\r00:00:01,000 --> 00:00:02,000\rone\rtwo\r\r");
+        assert_eq!(said(&cues), [(1.0, 2.0, "one\ntwo")]);
+        assert_eq!(packet("subrip", b"one\rtwo").unwrap().text, "one\ntwo");
     }
 
     #[test]

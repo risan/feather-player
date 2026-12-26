@@ -154,6 +154,9 @@ int32_t wren_sound_stream(const WrenMedia *media);
 int32_t wren_select_sound(WrenMedia *media, int32_t stream);
 // Keeps the text subtitles of all streams as the file is read, for wren_next_subtitle.
 void wren_read_subtitles(WrenMedia *media);
+// Reads the file up to `until` seconds before its packets are asked for, within the limits of the
+// queues. A call reads a few packets, and returns 1 when there is more to read.
+int32_t wren_read_ahead(WrenMedia *media, double until);
 // Returns 1 with the next subtitle that was read, or 0.
 int32_t wren_next_subtitle(WrenMedia *media, WrenSubtitle *subtitle);
 

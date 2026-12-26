@@ -7,6 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::ui::action_of;
 use super::{App, DRAG_TIMER, Drag, FirstClick, Grab, IDLE_TIMER, LABEL_TIMER, TOOLTIP_TIMER};
 use crate::input::{Command, VOLUME_STEP};
 use crate::layout::{self, Kind, Layout, MenuKind, Part, SPEEDS};
@@ -204,8 +205,15 @@ impl App {
             _ => layout.at(x, y),
         };
 
-        if let (Some(Part::Choice(index)), Some(kind)) = (part, open) {
-            self.ui.borrow_mut().menu = Some((kind, index));
+        match (part, open) {
+            (Some(Part::Choice(index)), Some(MenuKind::Tracks)) => {
+                let rows = self.rows();
+                self.ui.borrow_mut().highlight(&rows, index);
+            }
+            (Some(Part::Choice(index)), Some(kind)) => {
+                self.ui.borrow_mut().menu = Some((kind, index));
+            }
+            _ => {}
         }
 
         self.hover(part, row.filter(|_| part == Some(Part::List)));
@@ -259,20 +267,25 @@ impl App {
         let (x, y) = self.client_point(lparam);
         let layout = self.layout();
         let open = self.ui.borrow().menu.map(|(kind, _)| kind);
-        let in_menu = open.map(|kind| self.choice(&layout, kind, x, y).0);
+        let in_menu = open.map(|kind| self.choice(&layout, kind, x, y));
+        let held = match (open, in_menu) {
+            (Some(MenuKind::Tracks), Some((_, Some(index)))) => action_of(&self.rows(), index),
+            _ => None,
+        };
         {
             let mut ui = self.ui.borrow_mut();
             ui.pointer = (x, y);
             // The ring of the keyboard goes when the mouse takes over.
             ui.focus = None;
             ui.tooltip = None;
+            ui.menu_held = held;
 
             if !double {
                 ui.clicked = None;
             }
         }
 
-        match in_menu {
+        match in_menu.map(|(inside, _)| inside) {
             Some(true) => {
                 self.hold(Grab::Button, None);
                 return;
@@ -385,7 +398,15 @@ impl App {
                 if menu_open && pressed.is_none() {
                     let open = self.ui.borrow().menu.map(|(kind, _)| kind);
 
-                    if let Some(index) = open.and_then(|kind| self.choice(&layout, kind, x, y).1) {
+                    let index = open.and_then(|kind| self.choice(&layout, kind, x, y).1);
+                    let chooses = index.filter(|index| {
+                        open != Some(MenuKind::Tracks) || {
+                            let rows = self.rows();
+                            self.ui.borrow_mut().released_on(&rows, *index)
+                        }
+                    });
+
+                    if let Some(index) = chooses {
                         self.activate(Part::Choice(index));
                     }
                 } else if let Some(part) = pressed.filter(|part| layout.at(x, y) == Some(*part)) {

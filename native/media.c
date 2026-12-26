@@ -54,6 +54,13 @@ static const size_t QUEUE_LIMIT[2] = {64 * 1024 * 1024, 8 * 1024 * 1024};
 #define TRACKS 64
 #define SUBTITLES 1000
 #define SUBTITLE_BYTES (64 * 1024)
+// The memory that the subtitles which wait can keep alive.
+#define SUBTITLE_QUEUE (4 * 1024 * 1024)
+
+// Jumps forward that are remembered, so that a seek can pass them.
+#define JOINS 256
+// Packets that one call reads ahead, so that the caller stays busy with what it decodes.
+#define READ_AHEAD 64
 
 // A jump of the timestamps by more seconds than this is taken out.
 #define JUMP 10.0
@@ -73,6 +80,12 @@ typedef struct {
     // What is added to the raw times, so that time goes on across a jump.
     double offset;
 } Times;
+
+// A jump forward: the raw time of the first packet after it, and the seconds that it left out.
+typedef struct {
+    double at;
+    double gap;
+} Join;
 
 struct WrenMedia {
     char *url;
@@ -136,9 +149,15 @@ struct WrenMedia {
     AVPacket *subtitle;
     int rotation;
     Times times[2];
-    // Seconds of timestamps that jumps forward left out, in this run of reading and at most.
-    double jumped;
+    // The jumps forward that were read, in the order of their raw times.
+    Join joins[JOINS];
+    int join_count;
+    // Seconds of timestamps that they leave out, at most.
     double skipped;
+    // The bytes that the waiting subtitles keep alive.
+    size_t subtitle_bytes;
+    // The latest time of the sound and picture that were read.
+    double read_to;
     // A jump back leaves the length unknown.
     int no_length;
 };
@@ -168,6 +187,17 @@ static void clear_queue(WrenMedia *m, int kind) {
     m->queued[kind] = 0;
 }
 
+// The memory that a queued packet keeps alive, which can be far more than its payload.
+static size_t packet_cost(const AVPacket *packet) {
+    size_t cost = sizeof(*packet) + (packet->buf ? packet->buf->size : (size_t)packet->size);
+
+    for (int i = 0; i < packet->side_data_elems; i++) {
+        cost += packet->side_data[i].size;
+    }
+
+    return cost;
+}
+
 static void clear_subtitles(WrenMedia *m) {
     AVPacket *packet;
 
@@ -176,6 +206,7 @@ static void clear_subtitles(WrenMedia *m) {
     }
 
     av_packet_free(&m->subtitle);
+    m->subtitle_bytes = 0;
 }
 
 static void drop_tempo(WrenMedia *m) {
@@ -615,6 +646,8 @@ int32_t wren_next_subtitle(WrenMedia *m, WrenSubtitle *out) {
         return 0;
     }
 
+    m->subtitle_bytes -= packet_cost(m->subtitle);
+
     AVRational base = m->format->streams[m->subtitle->stream_index]->time_base;
     out->stream = m->subtitle->stream_index;
     out->data = m->subtitle->data;
@@ -741,15 +774,50 @@ int32_t wren_cover(WrenMedia *m, int32_t size, uint8_t *pixels) {
     return drawn;
 }
 
-// The memory that a queued packet keeps alive, which can be far more than its payload.
-static size_t packet_cost(const AVPacket *packet) {
-    size_t cost = sizeof(*packet) + (packet->buf ? packet->buf->size : (size_t)packet->size);
+// Seconds that the jumps before this raw time left out. A packet of one stream can come a little
+// before the join that the other one noted.
+static double gaps_before(const WrenMedia *m, double raw) {
+    double gaps = 0;
 
-    for (int i = 0; i < packet->side_data_elems; i++) {
-        cost += packet->side_data[i].size;
+    for (int i = 0; i < m->join_count && m->joins[i].at - JUMP / 2 <= raw; i++) {
+        gaps += m->joins[i].gap;
     }
 
-    return cost;
+    return gaps;
+}
+
+// The raw time of a moment of the time that goes on, as far as the joins are known.
+static double raw_time(const WrenMedia *m, double time) {
+    double gaps = 0;
+
+    for (int i = 0; i < m->join_count && time >= m->joins[i].at - gaps - m->joins[i].gap; i++) {
+        gaps += m->joins[i].gap;
+    }
+
+    return time + gaps;
+}
+
+static void note_join(WrenMedia *m, double at, double gap) {
+    // After a jump back the raw times no longer tell the place.
+    if (m->no_length || m->join_count == JOINS) {
+        return;
+    }
+
+    int i = 0;
+
+    while (i < m->join_count && m->joins[i].at < at) {
+        i++;
+    }
+
+    // Known already, from an earlier time through it.
+    if ((i > 0 && at - m->joins[i - 1].at < JUMP / 2) || (i < m->join_count && m->joins[i].at - at < JUMP / 2)) {
+        return;
+    }
+
+    memmove(&m->joins[i + 1], &m->joins[i], (size_t)(m->join_count - i) * sizeof(Join));
+    m->joins[i].at = at;
+    m->joins[i].gap = gap;
+    m->join_count++;
 }
 
 // Takes jumps of the timestamps out, so that time goes on. Sound and picture jump together: the
@@ -766,7 +834,10 @@ static void continue_times(WrenMedia *m, int kind, AVPacket *packet) {
     const Times *other = &m->times[1 - kind];
     double raw = stamp * av_q2d(base);
 
-    if (own->seen) {
+    if (!own->seen) {
+        // At the start, or after a seek, which can land anywhere between the joins.
+        own->offset = -gaps_before(m, raw);
+    } else {
         double expected = own->next + own->offset;
 
         if (other->seen && other->offset != own->offset && fabs(raw + other->offset - expected) <= JUMP) {
@@ -778,10 +849,11 @@ static void continue_times(WrenMedia *m, int kind, AVPacket *packet) {
             own->offset += change;
 
             if (change < 0) {
-                m->jumped -= change;
-                m->skipped = FFMAX(m->skipped, m->jumped);
+                note_join(m, raw, -change);
+                m->skipped = FFMAX(m->skipped, -own->offset);
             } else {
                 m->no_length = 1;
+                m->join_count = 0;
             }
         }
     }
@@ -812,20 +884,117 @@ static void shift_times(const WrenMedia *m, int kind, AVPacket *packet) {
 static void keep_subtitle(WrenMedia *m, AVPacket *packet) {
     AVPacket *oldest = NULL;
 
-    if (av_fifo_can_read(m->subtitles) >= SUBTITLES && av_fifo_read(m->subtitles, &oldest, 1) >= 0) {
+    if (packet->pts == AV_NOPTS_VALUE || packet->size > SUBTITLE_BYTES || packet_cost(packet) > SUBTITLE_QUEUE) {
+        av_packet_free(&packet);
+
+        return;
+    }
+
+    size_t cost = packet_cost(packet);
+
+    while ((av_fifo_can_read(m->subtitles) >= SUBTITLES || m->subtitle_bytes + cost > SUBTITLE_QUEUE) &&
+           av_fifo_read(m->subtitles, &oldest, 1) >= 0) {
+        m->subtitle_bytes -= packet_cost(oldest);
         av_packet_free(&oldest);
     }
 
-    if (packet->pts == AV_NOPTS_VALUE || packet->size > SUBTITLE_BYTES || av_fifo_write(m->subtitles, &packet, 1) < 0) {
+    if (av_fifo_write(m->subtitles, &packet, 1) < 0) {
         av_packet_free(&packet);
+
+        return;
     }
+
+    m->subtitle_bytes += cost;
+}
+
+// Reads one packet of the file, and keeps it for its stream. At the end, sets at_end.
+static int read_packet(WrenMedia *m, int reasons) {
+    int retries = 0;
+    AVPacket *packet = NULL;
+
+    for (;;) {
+        packet = av_packet_alloc();
+        int result = packet ? av_read_frame(m->format, packet) : AVERROR(ENOMEM);
+
+        if (result >= 0) {
+            break;
+        }
+
+        av_packet_free(&packet);
+
+        // A read that was cut short says nothing about the file.
+        if (stopped(m, reasons)) {
+            return WREN_INTERRUPTED;
+        }
+
+        if (result == AVERROR(EAGAIN) && ++retries < READ_RETRIES) {
+            av_usleep(1000);
+            continue;
+        }
+
+        if (result != AVERROR_EOF) {
+            m->damage++;
+        }
+
+        m->at_end = 1;
+
+        return WREN_OK;
+    }
+
+    int target = packet->stream_index == m->stream[VIDEO]   ? VIDEO
+                 : packet->stream_index == m->stream[AUDIO] ? AUDIO
+                                                            : -1;
+
+    if (target < 0) {
+        if (is_read_subtitle(m, packet->stream_index)) {
+            AVRational base = m->format->streams[packet->stream_index]->time_base;
+
+            // Subtitles have no sense of jumps of their own: they go by the picture's, and until
+            // that is read after a seek, by the joins.
+            if (!m->times[VIDEO].seen && packet->pts != AV_NOPTS_VALUE) {
+                m->times[VIDEO].offset = -gaps_before(m, packet->pts * av_q2d(base));
+            }
+
+            shift_times(m, VIDEO, packet);
+            keep_subtitle(m, packet);
+        } else {
+            av_packet_free(&packet);
+        }
+
+        return WREN_OK;
+    }
+
+    continue_times(m, target, packet);
+    shift_times(m, target, packet);
+
+    if (packet->flags & AV_PKT_FLAG_CORRUPT) {
+        m->damage++;
+    }
+
+    int64_t stamp = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+
+    if (stamp != AV_NOPTS_VALUE) {
+        double time = stamp * av_q2d(m->format->streams[packet->stream_index]->time_base) - m->start;
+        m->read_to = FFMAX(m->read_to, time);
+    }
+
+    size_t cost = packet_cost(packet);
+
+    if (cost > QUEUE_LIMIT[target] || av_fifo_write(m->queue[target], &packet, 1) < 0) {
+        m->damage++;
+        av_packet_free(&packet);
+
+        return WREN_OK;
+    }
+
+    m->queued[target] += cost;
+
+    return WREN_OK;
 }
 
 // Gives the next packet of one stream. Reads the file until there is one, and keeps the packets of
 // the other stream for later. `reasons` are the ones that stop it.
 static int next_packet(WrenMedia *m, int kind, int reasons, AVPacket **out) {
-    int retries = 0;
-
     for (;;) {
         if (stopped(m, reasons)) {
             return WREN_INTERRUPTED;
@@ -845,64 +1014,33 @@ static int next_packet(WrenMedia *m, int kind, int reasons, AVPacket **out) {
             return WREN_BLOCKED;
         }
 
-        AVPacket *packet = av_packet_alloc();
-        int result = packet ? av_read_frame(m->format, packet) : AVERROR(ENOMEM);
-
-        if (result < 0) {
-            av_packet_free(&packet);
-
-            // A read that was cut short says nothing about the file.
-            if (stopped(m, reasons)) {
-                return WREN_INTERRUPTED;
-            }
-
-            if (result == AVERROR(EAGAIN) && ++retries < READ_RETRIES) {
-                av_usleep(1000);
-                continue;
-            }
-
-            if (result != AVERROR_EOF) {
-                m->damage++;
-            }
-
-            m->at_end = 1;
-            continue;
+        if (read_packet(m, reasons) == WREN_INTERRUPTED) {
+            return WREN_INTERRUPTED;
         }
-
-        retries = 0;
-        int target = packet->stream_index == m->stream[VIDEO]   ? VIDEO
-                     : packet->stream_index == m->stream[AUDIO] ? AUDIO
-                                                                : -1;
-
-        if (target < 0) {
-            if (is_read_subtitle(m, packet->stream_index)) {
-                // Subtitles have no sense of jumps of their own: they go by the picture's.
-                shift_times(m, VIDEO, packet);
-                keep_subtitle(m, packet);
-            } else {
-                av_packet_free(&packet);
-            }
-
-            continue;
-        }
-
-        continue_times(m, target, packet);
-        shift_times(m, target, packet);
-
-        if (packet->flags & AV_PKT_FLAG_CORRUPT) {
-            m->damage++;
-        }
-
-        size_t cost = packet_cost(packet);
-
-        if (cost > QUEUE_LIMIT[target] || av_fifo_write(m->queue[target], &packet, 1) < 0) {
-            m->damage++;
-            av_packet_free(&packet);
-            continue;
-        }
-
-        m->queued[target] += cost;
     }
+}
+
+int32_t wren_read_ahead(WrenMedia *m, double until) {
+    const int reasons = WREN_QUIT | WREN_SEEK;
+
+    for (int count = 0; count < READ_AHEAD; count++) {
+        if (!m->format || m->at_end || m->read_to >= until) {
+            return 0;
+        }
+
+        // Half of each queue stays free, so that what is read ahead never blocks a stream.
+        for (int kind = 0; kind < 2; kind++) {
+            if (m->queued[kind] > QUEUE_LIMIT[kind] / 2 || av_fifo_can_read(m->queue[kind]) >= QUEUE_PACKETS / 2) {
+                return 0;
+            }
+        }
+
+        if (stopped(m, reasons) || read_packet(m, reasons) == WREN_INTERRUPTED) {
+            return 0;
+        }
+    }
+
+    return 1;
 }
 
 // Drops a stream for good, so that its packets do not hold up the other one.
@@ -1736,7 +1874,7 @@ int32_t wren_seek(WrenMedia *m, double seconds) {
         return WREN_LOST;
     }
 
-    int64_t target = llround((seconds + m->start) * AV_TIME_BASE);
+    int64_t target = llround(raw_time(m, seconds + m->start) * AV_TIME_BASE);
 
     // Some demuxers report success for a file that cannot move at all.
     if (!(m->file->seekable & AVIO_SEEKABLE_NORMAL) ||
@@ -1764,7 +1902,7 @@ int32_t wren_seek(WrenMedia *m, double seconds) {
     drop_tempo(m);
     clear_subtitles(m);
     memset(m->times, 0, sizeof(m->times));
-    m->jumped = 0;
+    m->read_to = seconds;
     wren_set_skip(m, WREN_SKIP_NOTHING);
     m->pending_sound = 0;
     m->has_probed = 0;

@@ -250,12 +250,17 @@ make interlaced.mkv -f lavfi -i "color=c=black:size=720x576:rate=50,format=gray,
 JOINED=(-f lavfi -i "$(picture 320x180 30)" "${STEREO[@]}" -t 6 -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac)
 make jump_0.ts "${JOINED[@]}"
 make jump_100.ts "${JOINED[@]}" -output_ts_offset 100
-# join <name> <first> <second>
+# join <name> <part> <part>...
 join() {
-    [[ -s $1 ]] || { cat "$2" "$3" > "part-$1" && mv "part-$1" "$1"; }
+    [[ -s $1 ]] || { cat "${@:2}" > "part-$1" && mv "part-$1" "$1"; }
 }
 join jump_forward.ts jump_0.ts jump_100.ts
 join jump_back.ts jump_100.ts jump_0.ts
+# Three parts with a key picture each second, for seeks that pass two joins.
+for offset in 0 100 200; do
+    make "keys_$offset.ts" "${JOINED[@]}" -g 30 -output_ts_offset "$offset"
+done
+join jump_twice.ts keys_0.ts keys_100.ts keys_200.ts
 
 # Subtitles with made-up words. A cue covers each 10 s, so a picture tells which one shows.
 mkdir -p drive/Film drive/Other drive/Long
@@ -322,6 +327,10 @@ def pgs():
     return out
 
 
+# Hostile: tags that close only at the end of a long line, and together more than may wait for the
+# player. ffmpeg splits a line of 4096 or more.
+hostile = "\n".join(["<" * 4000 + ">"] * 7)
+write("hostile.srt", "\n".join(f"{n + 1}\n00:00:00,{n:03} --> 00:00:09,000\n{hostile}\n" for n in range(200)).encode())
 write("english.srt", srt("English", "\n<i>over two lines</i>"))
 write("signs.ass", ass("Signs"))
 write("french.vtt", vtt("French"))
@@ -330,14 +339,18 @@ write("drive/Film/Evening ferry.de.srt", srt("Deutsch"))
 write("drive/Other/extra words.srt", srt("Extra"))
 PY
 
-# Two sound tracks and four subtitle tracks, none of them flagged.
+# Two sound tracks and four subtitle tracks, none of them flagged. The second sound track is a level
+# that does not change, which tells it from the first and cannot be heard.
+LEVEL=(-f lavfi -i "aevalsrc=exprs=0.001|0.001:sample_rate=48000:channel_layout=stereo")
 make "drive/Film/Evening ferry.mkv" -f lavfi -i "gradients=size=1280x720:rate=30:c0=0x23507a:c1=0xd79a5b:speed=0.01" \
-    "${SILENCE[@]}" "${SILENCE[@]}" -i english.srt -i signs.ass -i french.vtt -i picture.sup \
+    "${SILENCE[@]}" "${LEVEL[@]}" -i english.srt -i signs.ass -i french.vtt -i picture.sup \
     -map 0 -map 1 -map 2 -map 3 -map 4 -map 5 -map 6 -t 90 -c:v libx264 -preset veryfast -pix_fmt yuv420p \
-    -c:a aac -c:s:0 srt -c:s:1 ass -c:s:2 webvtt -c:s:3 copy -default_mode passthrough -disposition 0 \
+    -c:a flac -c:s:0 srt -c:s:1 ass -c:s:2 webvtt -c:s:3 copy -default_mode passthrough -disposition 0 \
     -metadata:s:a:0 language=eng -metadata:s:a:1 language=deu -metadata:s:a:1 title=Commentary \
     -metadata:s:s:0 language=eng -metadata:s:s:1 language=deu -metadata:s:s:1 title=Signs \
     -metadata:s:s:2 language=fra -metadata:s:s:3 language=jpn
+make hostile_cues.mkv -f lavfi -i "$(picture 320x180 10)" "${SILENCE[@]}" -i hostile.srt -t 20 \
+    -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a flac -c:s copy
 # The subtitles that MP4 has.
 make mov_text.mp4 -i whole_small.mkv -i english.srt -map 0 -map 1 -c copy -c:s mov_text
 

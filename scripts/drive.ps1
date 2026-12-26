@@ -1420,11 +1420,16 @@ foreach ($turn in 90, 180, 270) {
 Write-Host 'Interlaced'
 $w = Start-Wren "`"$root\media\interlaced.mkv`""
 try {
-    $null = Wait-For { (Plays 'interlaced.mkv') -and (Position) -gt 0.5 } 8
+    Check 'the interlaced file plays' (Wait-For { (Plays 'interlaced.mkv') -and (Position) -gt 0.5 } 8)
     Hide-Controls
     $box = Drawn-Box 1
+    # The lines that are compared reach 100 below the middle.
+    Check 'and has a picture' ($box.width -gt 0 -and $box.height -ge 200) "$box"
     $x = $box.x + $box.width / 2
     $column = @(Colours @(0..99 | ForEach-Object { , @($x, ($box.y + $box.height / 2 + $_)) }))
+    # The fields are grays from 30 to 210: black is no picture at all.
+    $levels = $column | ForEach-Object R | Measure-Object -Minimum -Maximum
+    Check 'as bright as its fields' ($levels.Minimum -ge 20 -and $levels.Maximum -le 230) "from $($levels.Minimum) to $($levels.Maximum)"
     $step = (1..99 | ForEach-Object { [math]::Abs($column[$_].R - $column[$_ - 1].R) } | Measure-Object -Maximum).Maximum
     Check 'the two fields are not woven into stripes' ($step -lt 20) "neighbouring lines differ by $step"
 }

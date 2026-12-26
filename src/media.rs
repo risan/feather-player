@@ -107,6 +107,7 @@ mod ffi {
         pub fn wren_sound_stream(media: *const WrenMedia) -> i32;
         pub fn wren_select_sound(media: *mut WrenMedia, stream: i32) -> i32;
         pub fn wren_read_subtitles(media: *mut WrenMedia);
+        pub fn wren_read_ahead(media: *mut WrenMedia, until: f64) -> i32;
         pub fn wren_next_subtitle(media: *mut WrenMedia, subtitle: *mut WrenSubtitle) -> i32;
         pub fn wren_set_skip(media: *mut WrenMedia, skip: i32);
         pub fn wren_duration(media: *const WrenMedia) -> f64;
@@ -466,6 +467,13 @@ impl Media {
     pub fn read_subtitles(&mut self) {
         // SAFETY: `raw` is open.
         unsafe { ffi::wren_read_subtitles(self.raw.as_ptr()) };
+    }
+
+    /// Reads the file up to `until` seconds ahead of its packets, a few packets in a call. Returns
+    /// true when there is more to read.
+    pub fn read_ahead(&mut self, until: f64) -> bool {
+        // SAFETY: `raw` is open.
+        unsafe { ffi::wren_read_ahead(self.raw.as_ptr(), until) == 1 }
     }
 
     pub fn next_subtitle(&mut self) -> Option<Subtitle<'_>> {

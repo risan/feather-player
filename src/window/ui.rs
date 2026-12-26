@@ -1,7 +1,7 @@
 //! What the mouse and the keyboard hold in the window, and how it is kept in line with what is
 //! there.
 
-use crate::layout::{self, Kind, Layout, MenuKind, Part, Situation};
+use crate::layout::{self, Action, Kind, Layout, MenuKind, Part, Row, Situation};
 
 /// The shortest time between two jumps while the seek bar is dragged, in milliseconds.
 const DRAG: i64 = 100;
@@ -89,6 +89,10 @@ pub struct Ui {
     pub context: bool,
     /// The menu that is open, and its highlighted choice.
     pub menu: Option<(MenuKind, usize)>,
+    /// What the highlighted row of the tracks menu does, and what the row does that the mouse went
+    /// down on. Rows can come while the menu is open, so their numbers do not hold.
+    pub menu_on: Option<Action>,
+    pub menu_held: Option<Action>,
     /// How far the tracks menu is scrolled, and how many rows it had when last looked.
     pub menu_scroll: f32,
     pub menu_rows: usize,
@@ -170,6 +174,31 @@ impl Ui {
         self.scroll = layout::clamp_scroll(list, self.scroll, count);
     }
 
+    /// Puts the highlight of the tracks menu on this row.
+    pub fn highlight(&mut self, rows: &[Row], index: usize) {
+        self.menu = Some((MenuKind::Tracks, index));
+        self.menu_on = action_of(rows, index);
+    }
+
+    /// Takes the highlight of the tracks menu along with what it was on, when rows came.
+    pub fn keep_highlight(&mut self, rows: &[Row]) {
+        let Some((MenuKind::Tracks, at)) = self.menu else {
+            return;
+        };
+        let at = (0..rows.len())
+            .find(|index| self.menu_on.is_some() && action_of(rows, *index) == self.menu_on)
+            .unwrap_or(at);
+        self.highlight(rows, layout::next_choice(rows, at, 0));
+    }
+
+    /// Whether letting go on this row of the tracks menu chooses it: it does what the row did that
+    /// the mouse went down on.
+    pub fn released_on(&mut self, rows: &[Row], index: usize) -> bool {
+        self.menu_held
+            .take()
+            .is_some_and(|held| action_of(rows, index) == Some(held))
+    }
+
     /// Whether the controls are to be seen. They leave only a video that plays with nothing held.
     pub fn wants_controls(&self, video: bool, stopped: bool) -> bool {
         !video
@@ -187,6 +216,14 @@ impl Ui {
     pub fn drop_label_that_shows(&mut self, layout: &Layout) {
         self.label
             .take_if(|(_, part)| part.is_some_and(|part| layout.part(part).is_some()));
+    }
+}
+
+/// What a row of the tracks menu does.
+pub fn action_of(rows: &[Row], index: usize) -> Option<Action> {
+    match rows.get(index) {
+        Some(Row::Item { action, .. }) => Some(*action),
+        _ => None,
     }
 }
 
@@ -213,6 +250,31 @@ mod tests {
             duration: Some(60.0),
             ..Situation::default()
         }
+    }
+
+    #[test]
+    fn the_tracks_menu_holds_on_to_what_a_row_does_and_not_its_number() {
+        let item = |action| Row::Item {
+            text: String::new(),
+            action,
+            on: false,
+            enabled: true,
+        };
+        let off = Action::Subtitle(None);
+        let found = Action::Subtitle(Some(0));
+        let before = [item(off), item(Action::OpenSubtitle)];
+        let after = [item(off), item(found), item(Action::OpenSubtitle)];
+        let mut ui = Ui::default();
+        ui.highlight(&before, 1);
+
+        // A file beside the video is found while the menu is open.
+        ui.keep_highlight(&after);
+
+        assert_eq!(ui.menu, Some((MenuKind::Tracks, 2)));
+        ui.menu_held = action_of(&before, 1);
+        assert!(!ui.released_on(&after, 1));
+        ui.menu_held = action_of(&before, 1);
+        assert!(ui.released_on(&after, 2));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,8 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use crate::audio;
 use crate::media::{Info, Media, Next, Picture, Skip, Sought, SoundFormat, Stop, Tags, Track};
 use crate::memory::{self, Choice};
-use crate::subtitle::{self, Text};
+use crate::playlist::same_path;
+use crate::subtitle::{self, Cues, Text};
 use crate::sys::{self, Com, Event, SECOND};
 use crate::tracks::{self, Described, Sound, Sounds, Source, Subtitles};
 
@@ -36,6 +37,12 @@ const VERY_LATE: f64 = 0.5;
 const SUBTITLE_SECONDS: f64 = 5.0;
 /// The subtitle files beside a video that are offered.
 const BESIDE: usize = 16;
+/// Subtitle files of one playback that are read at a time: each read holds a whole file.
+const READS: u32 = 2;
+/// Packets of subtitles that one round of the decoder makes into cues.
+const SUBTITLE_BATCH: usize = 32;
+/// Subtitles that are shown early are read this long before they are due.
+const SUBTITLE_LEAD: f64 = 1.0;
 
 const DAMAGED: &str = "Parts of this file are damaged";
 const SOUND_FAILED: &str = "The sound cannot be played";
@@ -384,6 +391,16 @@ impl State {
         })
     }
 
+    /// How far the file has to be read for its subtitles, when they are shown earlier than it
+    /// says.
+    fn subtitles_wanted_until(&self) -> Option<f64> {
+        let on = self.subtitles.on.and_then(|on| self.subtitles.list.get(on));
+        let in_the_file = on.is_some_and(|one| matches!(one.source, Source::Stream(_)));
+
+        (self.subtitles.offset < 0.0 && in_the_file)
+            .then(|| self.position() - self.subtitles.offset + SUBTITLE_LEAD)
+    }
+
     /// A state that records what is shown, without a file or threads.
     #[cfg(test)]
     pub fn for_tests() -> State {
@@ -552,8 +569,35 @@ impl State {
     }
 }
 
+/// The turns to read a subtitle file.
+#[derive(Default)]
+struct Reads {
+    running: Mutex<u32>,
+    freed: Condvar,
+}
+
+impl Reads {
+    /// Waits for a turn, and runs `read` in it.
+    fn run<T>(&self, read: impl FnOnce() -> T) -> T {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut running = self
+            .freed
+            .wait_while(running, |running| *running >= READS)
+            .unwrap_or_else(PoisonError::into_inner);
+        *running += 1;
+        drop(running);
+
+        let result = read();
+        *self.running.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.freed.notify_one();
+
+        result
+    }
+}
+
 pub struct Shared {
     state: Mutex<State>,
+    reads: Arc<Reads>,
     pub decode_wake: Event,
     pub audio_wake: Event,
     pub render_wake: Arc<Event>,
@@ -612,6 +656,7 @@ impl Session {
         let stop = Stop::default();
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new(&settings, stop.clone())),
+            reads: Arc::default(),
             decode_wake: Event::new()?,
             audio_wake: Event::new()?,
             render_wake,
@@ -691,12 +736,13 @@ impl Session {
     pub fn choose_subtitle(&self, index: Option<usize>) {
         let mut state = self.shared.state();
         state.subtitles.choose(index);
-        let to_read = state.subtitles.to_read();
+        let wanted = state.subtitles.to_read();
         drop(state);
 
-        if let Some(path) = to_read {
-            let shared = self.shared.clone();
-            std::thread::spawn(move || read_subtitle(&shared, &path));
+        if wanted.is_some() {
+            let shared = Arc::downgrade(&self.shared);
+            let reads = self.shared.reads.clone();
+            std::thread::spawn(move || read_subtitle(&shared, &reads, wanted));
         }
 
         self.shared.wake_all();
@@ -705,29 +751,28 @@ impl Session {
     /// Reads a subtitle file that the user chose or dropped, and shows it, unless the user chose
     /// something else by the time it is read.
     pub fn open_subtitle(&self, path: PathBuf) {
-        let shared = self.shared.clone();
-        let video = self.path.clone();
         let asked = {
-            let mut state = shared.state();
+            let mut state = self.shared.state();
             state.subtitles.asked += 1;
 
             state.subtitles.asked
         };
+        // A read can hang on a network, and must keep nothing of the playback.
+        let shared = Arc::downgrade(&self.shared);
+        let reads = self.shared.reads.clone();
+        let video = self.path.clone();
 
         std::thread::spawn(move || {
-            let read = subtitle::read(&path);
+            let read = reads.run(|| subtitle::read(&path));
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
             let mut state = shared.state();
 
             match read {
                 Ok(cues) => {
                     let index = add_file(&mut state.subtitles, &video, &path);
-                    let subtitle = &mut state.subtitles.list[index];
-                    subtitle.cues = cues;
-                    subtitle.supported = true;
-
-                    if state.subtitles.asked == asked {
-                        state.subtitles.choose(Some(index));
-                    }
+                    state.subtitles.opened(index, asked, cues);
                 }
                 Err(why) => state.notice = Some(why),
             }
@@ -891,26 +936,33 @@ fn add_file(subtitles: &mut Subtitles, video: &Path, file: &Path) -> usize {
     subtitles.list.len() - 1
 }
 
-/// Reads the cues of a track that is a file. One that cannot be read stays, dimmed.
-fn read_subtitle(shared: &Shared, path: &Path) {
-    let read = subtitle::read(path);
-    let mut state = shared.state();
-    let Some(index) = state.subtitles.find(&Source::File(path.into())) else {
-        return;
-    };
+/// Reads the file that a track is waiting for. One that cannot be read stays, dimmed, and at the
+/// start the next in line is read.
+fn read_subtitle(shared: &Weak<Shared>, reads: &Reads, mut wanted: Option<(PathBuf, u64)>) {
+    while let Some((path, request)) = wanted.take() {
+        let read: Option<Result<Cues, &str>> = reads.run(|| {
+            // It can have waited for its turn, and be wanted no more.
+            let now = shared.upgrade()?.state().subtitles.to_read();
 
-    match read {
-        Ok(cues) => state.subtitles.list[index].cues = cues,
-        Err(why) => {
-            state.subtitles.list[index].supported = false;
-            state.subtitles.on = state.subtitles.on.filter(|on| *on != index);
+            (now == Some((path.clone(), request))).then(|| subtitle::read(&path))
+        });
+        let (Some(read), Some(shared)) = (read, shared.upgrade()) else {
+            return;
+        };
+        let mut state = shared.state();
+        let Some(index) = state.subtitles.find(&Source::File(path)) else {
+            return;
+        };
+
+        if let Some(why) = state.subtitles.read(index, request, read) {
             state.notice = Some(why);
+            wanted = state.subtitles.to_read().filter(|_| request == 0);
         }
-    }
 
-    state.changes += 1;
-    drop(state);
-    shared.wake_all();
+        state.changes += 1;
+        drop(state);
+        shared.wake_all();
+    }
 }
 
 /// The subtitle files with the video's name in its folder, the one without a language first.
@@ -939,33 +991,63 @@ fn files_beside(video: &Path) -> Vec<PathBuf> {
 
 /// Looks for subtitle files beside the video. The folder can be on a network, so this has a thread
 /// of its own, and the file plays meanwhile.
-fn find_subtitles(shared: &Shared, video: &Path) {
+fn find_subtitles(shared: &Weak<Shared>, reads: &Reads, video: &Path) {
     let mut files = files_beside(video);
-    let chosen = match &shared.state().subtitles.chosen {
+    let Some(strong) = shared.upgrade() else {
+        return;
+    };
+    let chosen = match &strong.state().subtitles.chosen {
         Some(Choice::File(path)) => Some(path.clone()),
         _ => None,
     };
 
     // A file that the user chose for this video before can be anywhere.
-    if let Some(path) = chosen.filter(|path| !files.contains(path) && path.is_file()) {
+    if let Some(path) =
+        chosen.filter(|path| !files.iter().any(|file| same_path(file, path)) && path.is_file())
+    {
         files.push(path);
     }
 
-    let mut state = shared.state();
+    let mut state = strong.state();
 
     for file in &files {
         add_file(&mut state.subtitles, video, file);
     }
 
     state.subtitles.start(true);
-    let to_read = state.subtitles.to_read();
+    let wanted = state.subtitles.to_read();
     state.changes += 1;
     drop(state);
-    shared.wake_all();
+    strong.wake_all();
+    drop(strong);
 
-    if let Some(path) = to_read {
-        read_subtitle(shared, &path);
+    read_subtitle(shared, reads, wanted);
+}
+
+/// A cue of a stream of the file: the stream, when it starts and ends, and what it says.
+type Heard = (i32, f64, f64, Text);
+
+/// The next cues that the file gave, and whether more of them wait. Their text is untrusted and
+/// can take a while, so this runs without the state's lock.
+fn heard(media: &mut Media, tracks: &[Track]) -> (Vec<Heard>, bool) {
+    let mut cues = Vec::new();
+
+    for _ in 0..SUBTITLE_BATCH {
+        let Some(read) = media.next_subtitle() else {
+            return (cues, false);
+        };
+        let track = tracks.iter().find(|track| track.stream == read.stream);
+        let Some(text) = track.and_then(|track| subtitle::packet(&track.codec, read.data)) else {
+            continue;
+        };
+        let duration = match read.duration {
+            duration if duration > 0.0 => duration,
+            _ => SUBTITLE_SECONDS,
+        };
+        cues.push((read.stream, read.time, read.time + duration, text));
     }
+
+    (cues, true)
 }
 
 struct Opened {
@@ -1076,7 +1158,7 @@ fn decode_file(
 
     let sounds: Vec<&Track> = tracks.iter().filter(|track| track.sound).collect();
     let described: Vec<Described> = sounds.iter().map(|track| describe(track)).collect();
-    let playing = media.sound_stream();
+    let playing = media.sound_stream().filter(|_| info.has_audio);
     let on = sounds
         .iter()
         .position(|track| Some(track.stream) == playing);
@@ -1103,19 +1185,16 @@ fn decode_file(
         state.info = Some(info);
         state.hardware = hardware;
         state.message = message.map(String::from);
-        state.sounds = Sounds {
-            list: sounds
-                .iter()
-                .zip(tracks::names(&described))
-                .map(|(track, name)| Sound {
-                    stream: track.stream,
-                    name,
-                    format: track.format.clone(),
-                })
-                .collect(),
-            on: on.unwrap_or(0),
-            chosen: settings.sound,
-        };
+        let list = sounds
+            .iter()
+            .zip(tracks::names(&described))
+            .map(|(track, name)| Sound {
+                stream: track.stream,
+                name,
+                format: track.format.clone(),
+            })
+            .collect();
+        state.sounds = Sounds::new(list, playing, settings.sound);
         state.subtitles.chosen.clone_from(&settings.subtitle);
 
         if info.has_video {
@@ -1144,16 +1223,19 @@ fn decode_file(
     shared.wake_all();
 
     if info.has_video {
-        let shared = shared.clone();
+        let reads = shared.reads.clone();
+        let shared = Arc::downgrade(shared);
         let video = path.to_path_buf();
-        std::thread::spawn(move || find_subtitles(&shared, &video));
+        std::thread::spawn(move || find_subtitles(&shared, &reads, &video));
     }
 
     let mut preroll = Preroll::new(0.0);
     let mut skip = Skip::Nothing;
+    // Subtitles wait to be taken, or are still to be read ahead.
+    let mut more = false;
 
     loop {
-        let (serial, seek, speed, sound, next) = {
+        let (serial, seek, speed, sound, next, until) = {
             let mut state = shared.state();
 
             if state.quit {
@@ -1172,28 +1254,21 @@ fn decode_file(
                 state.speed,
                 state.sounds.stream(),
                 wanted(&state, info),
+                state.subtitles_wanted_until(),
             )
         };
 
         if let Some(target) = seek {
             if let Some(stream) = sound.filter(|stream| media.sound_stream() != Some(*stream)) {
-                let selected = media.select_sound(stream);
+                media.select_sound(stream);
                 let playing = media.sound_stream();
                 let mut state = shared.state();
-                let on = state
-                    .sounds
-                    .list
-                    .iter()
-                    .position(|sound| Some(sound.stream) == playing)
-                    .unwrap_or(0);
 
-                if !selected {
-                    state.sounds.on = on;
+                if !state.sounds.switched(stream, playing) {
                     state.notice = Some(OTHER_SOUND_FAILED);
-                } else if let Some(format) = state.sounds.list.get(on).map(|one| one.format.clone())
-                {
+                } else if let Some(sound) = state.sounds.playing {
                     let mut tags = (*state.tags).clone();
-                    tags.format = format;
+                    tags.format.clone_from(&state.sounds.list[sound].format);
                     state.tags = Arc::new(tags);
                 }
 
@@ -1308,27 +1383,26 @@ fn decode_file(
                 }
             }
             Wanted::Nothing => {
-                shared.decode_wake.wait(Duration::from_millis(100));
-                continue;
+                if !more {
+                    shared.decode_wake.wait(Duration::from_millis(100));
+                }
             }
         }
 
+        let reading = until.is_some_and(|until| media.read_ahead(until));
+        let (cues, waiting) = heard(&mut media, &tracks);
+        more = reading || waiting;
+
+        // Nothing to draw anew.
+        if matches!(next, Wanted::Nothing) && cues.is_empty() {
+            continue;
+        }
+
         let mut state = shared.state();
+        let position = state.position() - state.subtitles.offset;
 
-        while let Some(read) = media.next_subtitle() {
-            let Some(index) = state.subtitles.find(&Source::Stream(read.stream)) else {
-                continue;
-            };
-            let codec = &state.subtitles.list[index].described.codec;
-
-            if let Some(text) = subtitle::packet(codec, read.data) {
-                let duration = match read.duration {
-                    duration if duration > 0.0 => duration,
-                    _ => SUBTITLE_SECONDS,
-                };
-                let cues = &mut state.subtitles.list[index].cues;
-                cues.add(read.time, read.time + duration, text);
-            }
+        for (stream, start, end, text) in cues {
+            state.subtitles.hear(stream, start, end, text, position);
         }
 
         if media.damage() > 0 && state.message.is_none() {
@@ -1696,6 +1770,59 @@ mod tests {
         );
 
         close_in_time(session);
+    }
+
+    #[test]
+    fn subtitles_that_are_shown_earlier_are_there_in_time() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/drive/Film/Evening ferry.mkv");
+        let (session, _gpu) = start(&path, true);
+        // Four in the file and one beside it.
+        wait_until(&session, |state| state.subtitles.list.len() == 5);
+        session.choose_subtitle(Some(0));
+        session.toggle_pause();
+
+        session.shift_subtitles(-25.0);
+
+        // Paused at the start, and the third cue is from 20 s on.
+        wait_until(&session, |state| {
+            let said = state.said();
+
+            said.iter().any(|text| text.text.starts_with("English 3"))
+        });
+    }
+
+    #[test]
+    fn hostile_subtitles_neither_stop_playback_nor_hold_up_closing() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/hostile_cues.mkv");
+        let (session, _gpu) = start(&path, true);
+        wait_until(&session, |state| {
+            state.clock.running && state.position() > 0.2
+        });
+
+        close_in_time(session);
+    }
+
+    #[test]
+    fn a_few_subtitle_files_are_read_at_a_time() {
+        let reads = Reads::default();
+        let running = Mutex::new((0, 0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    reads.run(|| {
+                        let mut now = running.lock().unwrap();
+                        now.0 += 1;
+                        now.1 = now.1.max(now.0);
+                        drop(now);
+                        std::thread::sleep(Duration::from_millis(20));
+                        running.lock().unwrap().0 -= 1;
+                    });
+                });
+            }
+        });
+
+        assert_eq!(*running.lock().unwrap(), (0, READS));
     }
 
     #[test]

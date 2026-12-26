@@ -148,7 +148,7 @@ impl App {
             rows.push(Row::Heading("Sound"));
 
             for (index, sound) in state.sounds.list.iter().enumerate() {
-                let on = index == state.sounds.on;
+                let on = state.sounds.on == Some(index);
                 rows.push(item(&sound.name, Action::Sound(index), on, true));
             }
         }
@@ -191,18 +191,21 @@ impl App {
         let menu = layout::tracks_menu(button, layout.stage.bottom, &rows);
         let mut ui = self.ui.borrow_mut();
 
-        if ui.menu_rows != rows.len() {
+        let changed = ui.menu_rows != rows.len();
+
+        if changed {
             ui.menu_rows = rows.len();
             // What the mouse held may be another row now.
             ui.hover = ui.hover.filter(|part| !matches!(part, Part::Choice(_)));
             ui.pressed = ui.pressed.filter(|part| !matches!(part, Part::Choice(_)));
         }
 
-        if let Some((_, at)) = &mut ui.menu {
-            *at = layout::next_choice(&rows, *at, 0);
-        }
-
-        ui.menu_scroll = layout::clamp_menu_scroll(menu, &rows, ui.menu_scroll);
+        ui.keep_highlight(&rows);
+        ui.menu_scroll = match ui.menu {
+            // The highlight stays in view when rows come.
+            Some((_, at)) if changed => layout::reveal_row(menu, &rows, at, ui.menu_scroll),
+            _ => layout::clamp_menu_scroll(menu, &rows, ui.menu_scroll),
+        };
 
         rows
     }
@@ -226,7 +229,7 @@ impl App {
             return;
         }
 
-        ui.menu = Some((MenuKind::Tracks, at));
+        ui.highlight(&rows, at);
         ui.menu_rows = rows.len();
         ui.menu_scroll = layout::reveal_row(menu, &rows, at, 0.0);
     }
@@ -272,7 +275,7 @@ impl App {
             let count = state.sounds.list.len();
 
             (count > 1).then(|| {
-                let next = (state.sounds.on + 1) % count;
+                let next = state.sounds.on.map_or(0, |on| (on + 1) % count);
 
                 (next, state.sounds.list[next].name.clone())
             })
@@ -431,6 +434,8 @@ impl App {
             }
             Command::Focus(back) => self.move_focus(back),
             Command::Press => {
+                // Rows can have come since the menu was last drawn.
+                self.settle_menu(&self.layout());
                 let (focus, menu) = {
                     let ui = self.ui.borrow();
 
@@ -513,7 +518,7 @@ impl App {
                 }
                 Some((MenuKind::Tracks, index)) => {
                     let index = layout::next_choice(&rows, index, step);
-                    ui.menu = Some((MenuKind::Tracks, index));
+                    ui.highlight(&rows, index);
 
                     if let Some(button) = layout.part(Part::Tracks) {
                         let menu = layout::tracks_menu(button, layout.stage.bottom, &rows);

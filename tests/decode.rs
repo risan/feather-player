@@ -494,6 +494,91 @@ fn a_jump_of_the_timestamps_is_taken_out() {
     }
 }
 
+/// Three parts of 6 s, whose times jump by 100 s twice. Once the joins were read, a place after one
+/// of them is found again.
+#[test]
+fn a_seek_passes_the_joins_that_were_read() {
+    let (mut media, _) = Media::open(&common::media("jump_twice.ts"), &Stop::default()).unwrap();
+    assert_eq!(media.open_video(None), Some(false));
+    assert!(media.open_audio(MONO));
+
+    while let Next::Data(_) = media.next_picture() {}
+
+    while let Next::Data(_) = media.next_sound() {}
+
+    for target in [2.0, 9.0, 15.0, 3.0, 16.0] {
+        assert_eq!(media.seek(target), Sought::There);
+        // What comes first is at the key picture before the place, or the one after it.
+        let near = target - 2.5..target + 1.2;
+
+        let Next::Data(picture) = media.next_picture() else {
+            panic!("no picture at {target}");
+        };
+        assert!(
+            near.contains(&picture.time()),
+            "{target}: {}",
+            picture.time()
+        );
+        let Next::Data(sound) = media.next_sound() else {
+            panic!("no sound at {target}");
+        };
+        assert!(near.contains(&sound.time), "{target}: {}", sound.time);
+    }
+}
+
+#[test]
+fn subtitles_are_read_ahead_of_the_sound() {
+    let name = "drive/Film/Evening ferry.mkv";
+    let (mut media, _) = Media::open(&common::media(name), &Stop::default()).unwrap();
+    media.read_subtitles();
+    assert!(media.open_audio(MONO));
+
+    while media.read_ahead(25.0) {}
+
+    let mut latest: f64 = 0.0;
+
+    while let Some(subtitle) = media.next_subtitle() {
+        latest = latest.max(subtitle.time);
+    }
+
+    assert_eq!(latest, 20.0);
+    // The sound that was read ahead still comes from the start.
+    let Next::Data(sound) = media.next_sound() else {
+        panic!("no sound");
+    };
+    assert!(sound.time < 1.0, "{}", sound.time);
+}
+
+/// 200 subtitles of 32 kB each are more than may wait to be taken.
+#[test]
+fn the_subtitles_that_wait_have_a_limit_of_bytes() {
+    let (mut media, _) = Media::open(&common::media("hostile_cues.mkv"), &Stop::default()).unwrap();
+    media.read_subtitles();
+    assert!(media.open_audio(MONO));
+
+    loop {
+        let Next::Data(sound) = media.next_sound() else {
+            panic!("no sound");
+        };
+
+        if sound.time > 2.0 {
+            break;
+        }
+    }
+
+    let mut bytes = 0;
+    let mut latest: f64 = 0.0;
+
+    while let Some(subtitle) = media.next_subtitle() {
+        bytes += subtitle.data.len();
+        latest = latest.max(subtitle.time);
+    }
+
+    assert!((2 << 20..=4 << 20).contains(&bytes), "{bytes}");
+    // The newest are the ones that stay.
+    assert!((latest - 0.199).abs() < 0.001, "{latest}");
+}
+
 #[test]
 fn the_tracks_of_a_file_are_listed_and_their_subtitles_read() {
     let name = "drive/Film/Evening ferry.mkv";
@@ -525,7 +610,10 @@ fn the_tracks_of_a_file_are_listed_and_their_subtitles_read() {
     let mut said = Vec::new();
 
     for _ in 0..20 {
-        assert!(matches!(media.next_sound(), Next::Data(_)));
+        let Next::Data(sound) = media.next_sound() else {
+            panic!("no sound of the first track");
+        };
+        assert!(sound.samples.iter().all(|sample| sample.abs() < 0.0001));
 
         while let Some(subtitle) = media.next_subtitle() {
             let words = String::from_utf8_lossy(subtitle.data).into_owned();
@@ -553,6 +641,21 @@ fn the_tracks_of_a_file_are_listed_and_their_subtitles_read() {
         panic!("no sound of the second track");
     };
     assert!((10.0..=20.0).contains(&sound.time), "{}", sound.time);
+
+    // The second track is a level that the first does not have.
+    for _ in 0..3 {
+        assert!(matches!(media.next_sound(), Next::Data(_)));
+    }
+
+    let Next::Data(sound) = media.next_sound() else {
+        panic!("no more sound of the second track");
+    };
+    let level = |sample: &f32| (0.0005..0.002).contains(sample);
+    assert!(
+        sound.samples.iter().all(level),
+        "{:?}",
+        sound.samples.first()
+    );
 }
 
 #[test]

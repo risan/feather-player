@@ -25,8 +25,13 @@ Part of the contract for slice 3, together with the items marked (3) in `control
   go. Overlapping lines stack. The text lies above the controls while they show, and comes down again.
 - Keys G and H move the subtitles 0.1 s earlier and later; the label says `Subtitles +0.3 s`. The
   offset belongs to this file until it is closed.
+- A cue that began before the key picture where a seek lands can be missing. The same holds for the
+  first seconds after a seek while H shows the subtitles later than the file says.
+- A track that cannot be read or decoded leaves the one before it on. At the start, the next file in
+  line is tried. A track is remembered once it plays or was read.
 - Subtitle text and files are untrusted: a file over 10 MB is refused with a message, long lines and
-  lines without end are bounded, and nothing in them can open another file.
+  lines without end are bounded, and nothing in them can open another file. A file with more cues than
+  fit (20,000 or 4 MB) shows its first ones.
 
 ## What Wren remembers
 - Volume, mute, window size and place, and per file: position, sound and subtitle track. Speed always
@@ -35,7 +40,8 @@ Part of the contract for slice 3, together with the items marked (3) in `control
   video is not kept at that size: it fits the next one anew. Maximized is kept.
 - One file in `%LOCALAPPDATA%\Wren\`, written on a thread, first to a temporary file and then renamed. A
   damaged file means a fresh start, never a message or a crash. Two open windows do not lose each
-  other's files: read again before writing.
+  other's files: read again before writing. A file that is there and cannot be read is left as it is,
+  and the write is tried again.
 - The newest 50 files. A position is kept for files of 5 minutes or longer, after the first 30 s, and
   is forgotten in the last 5 % or last 60 s, whichever is shorter.
 - Opening such a file goes on where it stopped, and the label says `Resumed at 16:04  Home: from start`
@@ -53,7 +59,8 @@ Part of the contract for slice 3, together with the items marked (3) in `control
 - Interlaced video on the graphics card is deinterlaced by the video processor.
 - A jump of the timestamps of sound and picture together by more than 10 s, forwards or back, plays on
   without silence, and the shown time goes on. A jump forward shortens the shown length by the gap.
-  After a jump back the length is not known, and the seek bar does nothing.
+  After a jump back the length is not known, and the seek bar does nothing. A seek passes a jump
+  forward that was played since the file was opened; one that was not reached yet is not known.
 - A decoder that is slower than real time skips pictures to stay with the sound.
 
 ## Limits
