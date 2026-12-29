@@ -3,7 +3,7 @@
 ## 0.4.1
 
 Better:
-- A link takes less memory: at times up to 4 MB less.
+- Playing a link can take a few megabytes less memory.
 
 ## 0.4.0
 
