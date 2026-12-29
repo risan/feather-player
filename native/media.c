@@ -131,7 +131,8 @@ struct FeatherMedia {
     AVFilterGraph *tempo;
     AVFilterContext *tempo_source;
     AVFilterContext *tempo_sink;
-    AVFrame *stretched;
+    // Sound on its way into the filter or out of it.
+    AVFrame *tempo_frame;
     // The time of the first sample that went in, and the samples that went in and came out.
     double tempo_start;
     int64_t tempo_in;
@@ -177,13 +178,16 @@ static int deny_open(AVFormatContext *format, AVIOContext **file, const char *ur
     return AVERROR(EPERM);
 }
 
-static void clear_queue(FeatherMedia *m, int kind) {
+static void free_packets(AVFifo *queue) {
     AVPacket *packet;
 
-    while (av_fifo_read(m->queue[kind], &packet, 1) >= 0) {
+    while (av_fifo_read(queue, &packet, 1) >= 0) {
         av_packet_free(&packet);
     }
+}
 
+static void clear_queue(FeatherMedia *m, int kind) {
+    free_packets(m->queue[kind]);
     m->queued[kind] = 0;
 }
 
@@ -199,12 +203,7 @@ static size_t packet_cost(const AVPacket *packet) {
 }
 
 static void clear_subtitles(FeatherMedia *m) {
-    AVPacket *packet;
-
-    while (av_fifo_read(m->subtitles, &packet, 1) >= 0) {
-        av_packet_free(&packet);
-    }
-
+    free_packets(m->subtitles);
     av_packet_free(&m->subtitle);
     m->subtitle_bytes = 0;
 }
@@ -384,7 +383,7 @@ void feather_close(FeatherMedia *m) {
     av_channel_layout_uninit(&m->in_layout);
     av_freep(&m->samples);
     drop_tempo(m);
-    av_frame_free(&m->stretched);
+    av_frame_free(&m->tempo_frame);
     sws_free_context(&m->converter);
     av_buffer_pool_uninit(&m->pool);
     close_input(m);
@@ -465,6 +464,42 @@ static int find_video(const AVFormatContext *format) {
     return found;
 }
 
+// What feather_open says about the file. Also takes from its picture stream what every picture needs.
+static void describe_file(FeatherMedia *m, FeatherInfo *info) {
+    m->start = m->format->start_time == AV_NOPTS_VALUE ? 0 : (double)m->format->start_time / AV_TIME_BASE;
+    m->frame_duration = 1.0 / 25;
+    memset(info, 0, sizeof(*info));
+    info->duration = feather_duration(m);
+    info->has_video = m->stream[VIDEO] >= 0;
+    info->has_audio = m->stream[AUDIO] >= 0;
+
+    if (info->has_video) {
+        AVStream *stream = m->format->streams[m->stream[VIDEO]];
+        AVRational rate = av_guess_frame_rate(m->format, stream, NULL);
+
+        if (rate.num > 0 && rate.den > 0 && av_q2d(rate) <= 1000) {
+            m->frame_duration = 1.0 / av_q2d(rate);
+        }
+
+        AVRational aspect = av_guess_sample_aspect_ratio(m->format, stream, NULL);
+        double shape = aspect.num > 0 && aspect.den > 0 ? av_q2d(aspect) : 1;
+        info->width = (int32_t)llround(FFMIN(stream->codecpar->width * shape, 32768));
+        info->height = stream->codecpar->height;
+
+        const AVPacketSideData *matrix = av_packet_side_data_get(
+            stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+        m->rotation = matrix ? rotation_of((const int32_t *)matrix->data, matrix->size) : 0;
+
+        if (m->rotation % 180) {
+            int32_t width = info->width;
+            info->width = info->height;
+            info->height = width;
+        }
+    }
+
+    info->frame_duration = m->frame_duration;
+}
+
 FeatherMedia *feather_open(const char *path, FeatherCheck check, const void *opaque, FeatherInfo *info, char *error,
                      int32_t error_size) {
     av_log_set_level(AV_LOG_ERROR);
@@ -483,21 +518,12 @@ FeatherMedia *feather_open(const char *path, FeatherCheck check, const void *opa
         m->stream[kind] = -1;
         m->queue[kind] = av_fifo_alloc2(64, sizeof(AVPacket *), AV_FIFO_FLAG_AUTO_GROW);
         m->frame[kind] = av_frame_alloc();
-
-        if (!m->queue[kind] || !m->frame[kind]) {
-            return fail(m, error, error_size, "Not enough memory");
-        }
     }
 
     m->subtitles = av_fifo_alloc2(8, sizeof(AVPacket *), AV_FIFO_FLAG_AUTO_GROW);
-
-    if (!m->subtitles) {
-        return fail(m, error, error_size, "Not enough memory");
-    }
-
     m->url = av_asprintf("file:%s", path);
 
-    if (!m->url) {
+    if (!m->queue[VIDEO] || !m->queue[AUDIO] || !m->frame[VIDEO] || !m->frame[AUDIO] || !m->subtitles || !m->url) {
         return fail(m, error, error_size, "Not enough memory");
     }
 
@@ -519,73 +545,23 @@ FeatherMedia *feather_open(const char *path, FeatherCheck check, const void *opa
     }
 
     discard_other_streams(m);
-    m->start = m->format->start_time == AV_NOPTS_VALUE ? 0 : (double)m->format->start_time / AV_TIME_BASE;
-    m->frame_duration = 1.0 / 25;
-
-    if (m->stream[VIDEO] >= 0) {
-        AVRational rate = av_guess_frame_rate(m->format, m->format->streams[m->stream[VIDEO]], NULL);
-
-        if (rate.num > 0 && rate.den > 0 && av_q2d(rate) <= 1000) {
-            m->frame_duration = 1.0 / av_q2d(rate);
-        }
-    }
-
-    info->duration = m->format->duration == AV_NOPTS_VALUE ? -1 : (double)m->format->duration / AV_TIME_BASE;
-    info->frame_duration = m->frame_duration;
-    info->has_video = m->stream[VIDEO] >= 0;
-    info->has_audio = m->stream[AUDIO] >= 0;
-    info->width = 0;
-    info->height = 0;
-    info->codec = "";
-    info->sample_rate = 0;
-    info->bits = 0;
-
-    if (m->stream[VIDEO] >= 0) {
-        AVStream *stream = m->format->streams[m->stream[VIDEO]];
-        AVRational aspect = av_guess_sample_aspect_ratio(m->format, stream, NULL);
-        double shape = aspect.num > 0 && aspect.den > 0 ? av_q2d(aspect) : 1;
-        info->width = (int32_t)llround(FFMIN(stream->codecpar->width * shape, 32768));
-        info->height = stream->codecpar->height;
-
-        const AVPacketSideData *matrix = av_packet_side_data_get(
-            stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
-        m->rotation = matrix ? rotation_of((const int32_t *)matrix->data, matrix->size) : 0;
-
-        if (m->rotation % 180) {
-            int32_t width = info->width;
-            info->width = info->height;
-            info->height = width;
-        }
-    }
-
-    if (m->stream[AUDIO] >= 0) {
-        const AVCodecParameters *sound = m->format->streams[m->stream[AUDIO]]->codecpar;
-        info->codec = avcodec_get_name(sound->codec_id);
-        info->sample_rate = sound->sample_rate;
-        info->bits = bits_of(sound);
-    }
+    describe_file(m, info);
 
     return m;
 }
 
-void feather_tag(const FeatherMedia *m, const char *name, char *text, int32_t size) {
-    const AVDictionaryEntry *entry = NULL;
-
-    if (m->format) {
-        entry = av_dict_get(m->format->metadata, name, NULL, 0);
-
-        // Ogg files keep their tags with the sound stream.
-        if (!entry && m->stream[AUDIO] >= 0) {
-            entry = av_dict_get(m->format->streams[m->stream[AUDIO]]->metadata, name, NULL, 0);
-        }
-    }
-
+static void copy_metadata(const AVDictionary *metadata, const char *name, char *text, size_t size) {
+    const AVDictionaryEntry *entry = av_dict_get(metadata, name, NULL, 0);
     av_strlcpy(text, entry ? entry->value : "", size);
 }
 
-static void copy_metadata(const AVStream *stream, const char *name, char *text, size_t size) {
-    const AVDictionaryEntry *entry = av_dict_get(stream->metadata, name, NULL, 0);
-    av_strlcpy(text, entry ? entry->value : "", size);
+void feather_tag(const FeatherMedia *m, const char *name, char *text, int32_t size) {
+    copy_metadata(m->format ? m->format->metadata : NULL, name, text, size);
+
+    // Ogg files keep their tags with the sound stream.
+    if (!text[0] && m->format && m->stream[AUDIO] >= 0) {
+        copy_metadata(m->format->streams[m->stream[AUDIO]]->metadata, name, text, size);
+    }
 }
 
 int32_t feather_stream(const FeatherMedia *m, int32_t index, FeatherStream *out) {
@@ -612,12 +588,12 @@ int32_t feather_stream(const FeatherMedia *m, int32_t index, FeatherStream *out)
         out->bits = bits_of(codec);
     }
 
-    copy_metadata(stream, "language", out->language, sizeof(out->language));
-    copy_metadata(stream, "title", out->title, sizeof(out->title));
+    copy_metadata(stream->metadata, "language", out->language, sizeof(out->language));
+    copy_metadata(stream->metadata, "title", out->title, sizeof(out->title));
 
     // MP4 keeps the name of a track here.
     if (!out->title[0]) {
-        copy_metadata(stream, "name", out->title, sizeof(out->title));
+        copy_metadata(stream->metadata, "name", out->title, sizeof(out->title));
     }
 
     return 1;
@@ -1054,7 +1030,9 @@ static void give_up(FeatherMedia *m, int kind) {
 static AVCodecContext *open_decoder(const AVStream *stream, const AVCodec *codec, ID3D11Device *device, int threads);
 
 static int software_threads(void) {
-    return av_cpu_count() < SOFTWARE_THREADS ? av_cpu_count() : SOFTWARE_THREADS;
+    int processors = av_cpu_count();
+
+    return FFMIN(processors, SOFTWARE_THREADS);
 }
 
 // Replaces the decoder of the graphics card, which refused the picture or keeps failing, with one
@@ -1319,12 +1297,16 @@ int32_t feather_open_audio(FeatherMedia *m, int32_t rate, int32_t channels, uint
     return 0;
 }
 
-static double frame_time(FeatherMedia *m, int kind, const AVFrame *frame) {
+static double frame_time(const FeatherMedia *m, int kind, const AVFrame *frame) {
     if (frame->best_effort_timestamp == AV_NOPTS_VALUE) {
         return m->next_time[kind];
     }
 
     return frame->best_effort_timestamp * av_q2d(m->format->streams[m->stream[kind]]->time_base) - m->start;
+}
+
+static int is_rgb(const AVPixFmtDescriptor *format) {
+    return (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) != 0;
 }
 
 // Converts a picture from the processor's decoder to NV12 or P010, the formats that the video
@@ -1372,11 +1354,10 @@ static AVFrame *convert(FeatherMedia *m, const AVFrame *source, int matrix, int 
     const int *coefficients = sws_getCoefficients(matrix == 2020  ? SWS_CS_BT2020
                                                   : matrix == 709 ? SWS_CS_ITU709
                                                                   : SWS_CS_ITU601);
-    int rgb = (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) != 0;
 
     // A picture that was not converted in full would show what the buffer held before.
-    if (sws_setColorspaceDetails(m->converter, coefficients, rgb ? 1 : full_range, coefficients, full_range, 0, 1 << 16,
-                                 1 << 16) < 0 ||
+    if (sws_setColorspaceDetails(m->converter, coefficients, is_rgb(format) || full_range, coefficients, full_range, 0,
+                                 1 << 16, 1 << 16) < 0 ||
         sws_scale(m->converter, (const uint8_t *const *)source->data, source->linesize, 0, source->height,
                   picture->data, picture->linesize) != source->height) {
         av_frame_free(&picture);
@@ -1389,6 +1370,108 @@ static AVFrame *convert(FeatherMedia *m, const AVFrame *source, int matrix, int 
     picture->height = rows;
 
     return picture;
+}
+
+// What a decoded picture says about itself, apart from where its pixels are.
+static void describe_picture(const FeatherMedia *m, AVFrame *frame, FeatherPicture *out) {
+    AVStream *stream = m->format->streams[m->stream[VIDEO]];
+    memset(out, 0, sizeof(*out));
+    out->time = frame_time(m, VIDEO, frame);
+    out->duration = frame->duration > 0 ? frame->duration * av_q2d(stream->time_base) : m->frame_duration;
+    out->width = frame->width;
+    out->height = frame->height;
+
+    AVRational aspect = av_guess_sample_aspect_ratio(m->format, stream, frame);
+    out->sar_num = aspect.num > 0 && aspect.den > 0 ? aspect.num : 1;
+    out->sar_den = aspect.num > 0 && aspect.den > 0 ? aspect.den : 1;
+
+    switch (frame->colorspace) {
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        out->matrix = 2020;
+        break;
+    case AVCOL_SPC_BT709:
+        out->matrix = 709;
+        break;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+    case AVCOL_SPC_SMPTE240M:
+    case AVCOL_SPC_FCC:
+        out->matrix = 601;
+        break;
+    default:
+        // Untagged files: by convention HD is BT.709 and smaller is BT.601.
+        out->matrix = frame->height > 576 || frame->width > 1024 ? 709 : 601;
+        break;
+    }
+
+    out->full_range = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P ||
+                      frame->format == AV_PIX_FMT_YUVJ422P || frame->format == AV_PIX_FMT_YUVJ444P;
+
+    const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(frame->format);
+
+    // What `convert` makes of it.
+    if (format && is_rgb(format)) {
+        out->matrix = 709;
+        out->full_range = 0;
+    }
+
+    out->transfer = frame->color_trc == AVCOL_TRC_SMPTE2084      ? 1
+                    : frame->color_trc == AVCOL_TRC_ARIB_STD_B67 ? 2
+                                                                 : 0;
+    out->top_left_chroma = frame->chroma_location == AVCHROMA_LOC_TOPLEFT;
+
+    const AVFrameSideData *matrix = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
+    out->rotation = matrix ? rotation_of((const int32_t *)matrix->data, matrix->size) : m->rotation;
+
+    if (frame->flags & AV_FRAME_FLAG_INTERLACED) {
+        out->interlaced = frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? 1 : 2;
+    }
+
+    out->key = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+}
+
+// Hands out a picture on the graphics card. Returns 0 without the memory for that.
+static int hand_out_texture(AVFrame *frame, FeatherPicture *out) {
+    AVFrame *held = av_frame_alloc();
+
+    if (!held) {
+        return 0;
+    }
+
+    av_frame_move_ref(held, frame);
+
+    D3D11_TEXTURE2D_DESC description;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)held->data[0], &description);
+    out->frame = held;
+    out->texture = held->data[0];
+    out->slice = (int32_t)(intptr_t)held->data[1];
+    out->columns = description.Width;
+    out->rows = description.Height;
+    out->left = (int32_t)held->crop_left;
+    out->top = (int32_t)held->crop_top;
+    out->ten_bit = description.Format != DXGI_FORMAT_NV12;
+
+    return 1;
+}
+
+// Hands out a picture in memory. Returns 0 when it cannot be converted.
+static int hand_out_pixels(FeatherMedia *m, AVFrame *frame, FeatherPicture *out) {
+    AVFrame *held = convert(m, frame, out->matrix, out->full_range);
+    av_frame_unref(frame);
+
+    if (!held) {
+        return 0;
+    }
+
+    out->frame = held;
+    out->pixels = held->data[0];
+    out->pitch = held->linesize[0];
+    out->columns = held->width;
+    out->rows = held->height;
+    out->ten_bit = held->format == AV_PIX_FMT_P010LE;
+
+    return 1;
 }
 
 int32_t feather_next_picture(FeatherMedia *m, FeatherPicture *out) {
@@ -1412,101 +1495,20 @@ int32_t feather_next_picture(FeatherMedia *m, FeatherPicture *out) {
         m->has_probed = 0;
 
         AVFrame *frame = m->frame[VIDEO];
-        const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(frame->format);
-        memset(out, 0, sizeof(*out));
-        out->time = frame_time(m, VIDEO, frame);
-        out->duration = frame->duration > 0
-                            ? frame->duration * av_q2d(m->format->streams[m->stream[VIDEO]]->time_base)
-                            : m->frame_duration;
+        describe_picture(m, frame, out);
         m->next_time[VIDEO] = out->time + out->duration;
-        out->width = frame->width;
-        out->height = frame->height;
-
-        AVRational aspect = av_guess_sample_aspect_ratio(m->format, m->format->streams[m->stream[VIDEO]], frame);
-        out->sar_num = aspect.num > 0 && aspect.den > 0 ? aspect.num : 1;
-        out->sar_den = aspect.num > 0 && aspect.den > 0 ? aspect.den : 1;
-
-        switch (frame->colorspace) {
-        case AVCOL_SPC_BT2020_NCL:
-        case AVCOL_SPC_BT2020_CL:
-            out->matrix = 2020;
-            break;
-        case AVCOL_SPC_BT709:
-            out->matrix = 709;
-            break;
-        case AVCOL_SPC_BT470BG:
-        case AVCOL_SPC_SMPTE170M:
-        case AVCOL_SPC_SMPTE240M:
-        case AVCOL_SPC_FCC:
-            out->matrix = 601;
-            break;
-        default:
-            // Untagged files: by convention HD is BT.709 and smaller is BT.601.
-            out->matrix = frame->height > 576 || frame->width > 1024 ? 709 : 601;
-            break;
-        }
-
-        out->full_range = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P ||
-                          frame->format == AV_PIX_FMT_YUVJ422P || frame->format == AV_PIX_FMT_YUVJ444P;
-        out->transfer = frame->color_trc == AVCOL_TRC_SMPTE2084      ? 1
-                        : frame->color_trc == AVCOL_TRC_ARIB_STD_B67 ? 2
-                                                                     : 0;
-        out->top_left_chroma = frame->chroma_location == AVCHROMA_LOC_TOPLEFT;
-
-        const AVFrameSideData *matrix_data = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
-        out->rotation =
-            matrix_data ? rotation_of((const int32_t *)matrix_data->data, matrix_data->size) : m->rotation;
-
-        if (frame->flags & AV_FRAME_FLAG_INTERLACED) {
-            out->interlaced = frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? 1 : 2;
-        }
-
-        out->key = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
 
         if (frame->format == AV_PIX_FMT_D3D11) {
-            D3D11_TEXTURE2D_DESC description;
-            ID3D11Texture2D_GetDesc((ID3D11Texture2D *)frame->data[0], &description);
-            AVFrame *held = av_frame_alloc();
-
-            if (!held) {
+            if (!hand_out_texture(frame, out)) {
                 give_up(m, VIDEO);
 
                 return FEATHER_FAILED;
             }
-
-            av_frame_move_ref(held, frame);
-            out->frame = held;
-            out->texture = held->data[0];
-            out->slice = (int32_t)(intptr_t)held->data[1];
-            out->columns = description.Width;
-            out->rows = description.Height;
-            out->left = (int32_t)held->crop_left;
-            out->top = (int32_t)held->crop_top;
-            out->ten_bit = description.Format != DXGI_FORMAT_NV12;
-            m->produced[VIDEO] = 1;
-
-            return FEATHER_OK;
-        }
-
-        if (format && (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL))) {
-            out->matrix = 709;
-            out->full_range = 0;
-        }
-
-        AVFrame *held = convert(m, frame, out->matrix, out->full_range);
-        av_frame_unref(frame);
-
-        if (!held) {
+        } else if (!hand_out_pixels(m, frame, out)) {
             m->damage++;
             continue;
         }
 
-        out->frame = held;
-        out->pixels = held->data[0];
-        out->pitch = held->linesize[0];
-        out->columns = held->width;
-        out->rows = held->height;
-        out->ten_bit = held->format == AV_PIX_FMT_P010LE;
         m->produced[VIDEO] = 1;
 
         return FEATHER_OK;
@@ -1619,38 +1621,35 @@ static int32_t next_sound(FeatherMedia *m, FeatherSound *out) {
 
         m->pending_sound = 0;
         AVFrame *frame = m->frame[AUDIO];
-        AVChannelLayout layout = {0};
+        const AVChannelLayout *layout = &frame->ch_layout;
+        // It owns no memory, so nothing has to free it.
+        AVChannelLayout usual;
 
-        if (frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
-            av_channel_layout_default(&layout, frame->ch_layout.nb_channels);
-        } else if (av_channel_layout_copy(&layout, &frame->ch_layout) < 0) {
-            return fail_sound(m);
+        if (layout->order == AV_CHANNEL_ORDER_UNSPEC) {
+            av_channel_layout_default(&usual, layout->nb_channels);
+            layout = &usual;
         }
 
-        if (!fits_resampler(m, frame, &layout)) {
+        if (!fits_resampler(m, frame, layout)) {
             // The end of the old format comes first. This frame waits for the next call.
             int tail = m->resampler ? resample(m, NULL) : 0;
             swr_free(&m->resampler);
 
             if (tail > 0) {
-                av_channel_layout_uninit(&layout);
                 m->pending_sound = 1;
 
                 return hand_out_sound(m, out, tail, m->sound_time);
             }
 
-            if (set_up_resampler(m, frame, &layout) < 0) {
-                av_channel_layout_uninit(&layout);
-
+            if (set_up_resampler(m, frame, layout) < 0) {
                 return fail_sound(m);
             }
         }
 
-        av_channel_layout_uninit(&layout);
-
+        double start = frame_time(m, AUDIO, frame);
+        m->next_time[AUDIO] = start + (double)frame->nb_samples / frame->sample_rate;
         // The resampler holds back some samples, so the output starts that much before this frame.
-        double time = frame_time(m, AUDIO, frame) - (double)swr_get_delay(m->resampler, 1000000) / 1000000;
-        m->next_time[AUDIO] = frame_time(m, AUDIO, frame) + (double)frame->nb_samples / frame->sample_rate;
+        double time = start - (double)swr_get_delay(m->resampler, 1000000) / 1000000;
         int frames = resample(m, frame);
         av_frame_unref(frame);
 
@@ -1705,26 +1704,18 @@ static int feed_tempo(FeatherMedia *m, const FeatherSound *sound) {
         m->tempo_out = 0;
     }
 
-    AVFrame *frame = av_frame_alloc();
-    int fed = 0;
-
-    if (frame) {
-        frame->format = AV_SAMPLE_FMT_FLT;
-        frame->sample_rate = m->out_rate;
-        frame->nb_samples = frames;
-        frame->pts = m->tempo_in;
-
-        if (av_channel_layout_copy(&frame->ch_layout, &m->out_layout) >= 0 && av_frame_get_buffer(frame, 0) >= 0) {
-            memcpy(frame->data[0], sound->samples, sound->count * sizeof(float));
-            fed = av_buffersrc_add_frame(m->tempo_source, frame) >= 0;
-        }
-
-        av_frame_free(&frame);
-    }
-
+    AVFrame *frame = m->tempo_frame;
+    av_frame_unref(frame);
+    frame->format = AV_SAMPLE_FMT_FLT;
+    frame->sample_rate = m->out_rate;
+    frame->nb_samples = frames;
+    frame->pts = m->tempo_in;
+    // The frame does not own the samples, so the filter copies them.
+    frame->data[0] = (uint8_t *)sound->samples;
     m->tempo_in += frames;
 
-    return fed;
+    return av_channel_layout_copy(&frame->ch_layout, &m->out_layout) >= 0 &&
+           av_buffersrc_write_frame(m->tempo_source, frame) >= 0;
 }
 
 // Tells the filter that no more sound comes, so that it gives what it holds.
@@ -1739,20 +1730,21 @@ int32_t feather_next_sound(FeatherMedia *m, FeatherSound *out) {
         return next_sound(m, out);
     }
 
-    if (!m->stretched && !(m->stretched = av_frame_alloc())) {
+    if (!m->tempo_frame && !(m->tempo_frame = av_frame_alloc())) {
         return fail_sound(m);
     }
 
     for (;;) {
         if (m->tempo) {
-            av_frame_unref(m->stretched);
-            int got = av_buffersink_get_frame(m->tempo_sink, m->stretched);
+            AVFrame *stretched = m->tempo_frame;
+            av_frame_unref(stretched);
+            int got = av_buffersink_get_frame(m->tempo_sink, stretched);
 
             if (got >= 0) {
-                out->samples = (const float *)m->stretched->data[0];
-                out->count = m->stretched->nb_samples * m->out_layout.nb_channels;
+                out->samples = (const float *)stretched->data[0];
+                out->count = stretched->nb_samples * m->out_layout.nb_channels;
                 out->time = m->tempo_start + (double)m->tempo_out * m->speed / m->out_rate;
-                m->tempo_out += m->stretched->nb_samples;
+                m->tempo_out += stretched->nb_samples;
 
                 return FEATHER_OK;
             }

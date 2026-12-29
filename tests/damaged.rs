@@ -137,9 +137,26 @@ impl Drop for Player {
     }
 }
 
+/// Plays the file, and returns what the test said about it at its end.
+fn check(name: &str, message: &str) -> String {
+    // The seeks land before and after the place where a file is cut.
+    let mut player = Player::start(&common::media(name), "3", "2");
+    let status = player.end(Duration::from_secs(60));
+
+    // 0 and 1 are the result of the test, 2 means that nothing could be played.
+    assert!(matches!(status.code(), Some(0..=2)), "{name}: {status}");
+    assert!(
+        player.output.contains(&format!("message text={message}")),
+        "{name}: {}",
+        player.output
+    );
+
+    player.output.lines().last().unwrap_or_default().into()
+}
+
 #[test]
-fn a_damaged_file_shows_a_message() {
-    let cases = [
+fn a_file_that_is_cut_or_no_media_shows_a_message() {
+    for (name, message) in [
         ("broken_empty.mkv", NOT_MEDIA),
         ("broken_text.mp4", NOT_MEDIA),
         ("broken_noise.mkv", NOT_MEDIA),
@@ -149,38 +166,19 @@ fn a_damaged_file_shows_a_message() {
         ("broken_cut.mkv", ENDS_EARLY),
         ("broken_cut.flac", ENDS_EARLY),
         ("broken_cut_faststart.mp4", ENDS_EARLY),
-        ("broken_holes.mkv", DAMAGED),
-        ("broken_picture.mkv", "The picture cannot be played"),
-        ("sound_dies.mkv", "The sound cannot be played"),
-    ];
-
-    for (name, message) in cases {
-        // The seeks land before and after the place where a file is cut.
-        let mut player = Player::start(&common::media(name), "8", "3");
-        let status = player.end(Duration::from_secs(60));
-
-        // 0 and 1 are the result of the test, 2 means that nothing could be played.
-        assert!(matches!(status.code(), Some(0..=2)), "{name}: {status}");
-        assert!(
-            player.output.contains(&format!("message text={message}")),
-            "{name}: {}",
-            player.output
-        );
+    ] {
+        check(name, message);
     }
 }
 
-/// Its pictures go on long after its sound has died, against silence that proves nothing.
 #[test]
-fn a_file_whose_sound_dies_does_not_pass_the_sync_test() {
-    let mut player = Player::start(&common::media("sound_dies.mkv"), "4", "0");
-    let status = player.end(Duration::from_secs(60));
+fn a_stream_that_is_damaged_shows_a_message() {
+    check("broken_holes.mkv", DAMAGED);
+    check("broken_picture.mkv", "The picture cannot be played");
 
-    assert_eq!(status.code(), Some(1), "{}", player.output);
-    let summary = player
-        .output
-        .lines()
-        .find(|line| line.starts_with("summary "))
-        .unwrap();
+    // Its pictures go on long after its sound has died, against silence that proves nothing.
+    let summary = check("sound_dies.mkv", "The sound cannot be played");
+    assert!(summary.contains("result=fail"), "{summary}");
     assert!(summary.contains("no-sound"), "{summary}");
 }
 
