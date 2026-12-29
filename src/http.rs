@@ -73,7 +73,7 @@ fn header(request: &Handle, which: u32) -> Result<u32> {
     Ok(value)
 }
 
-/// The file at `url`, of `limit` bytes at most. `progress` gets the percent that is there. A file
+/// The file at `url`, of `limit` bytes at most. `progress` gets each new percent that is there. A file
 /// that the server does not have is `ErrorKind::NotFound`.
 pub fn get(url: &str, limit: usize, mut progress: impl FnMut(u8)) -> Result<Vec<u8>> {
     let (secure, server, port, path) = split(url).ok_or(ErrorKind::InvalidInput)?;
@@ -131,6 +131,7 @@ pub fn get(url: &str, limit: usize, mut progress: impl FnMut(u8)) -> Result<Vec<
 
     let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
     let mut chunk = vec![0; CHUNK];
+    let mut told = None;
 
     loop {
         let mut read = 0;
@@ -154,11 +155,14 @@ pub fn get(url: &str, limit: usize, mut progress: impl FnMut(u8)) -> Result<Vec<
             return Err(ErrorKind::FileTooLarge.into());
         }
 
-        if let Some(percent) =
-            total.and_then(|total| (bytes.len() * 100).checked_div(total as usize))
-        {
+        let percent = total.and_then(|total| (bytes.len() * 100).checked_div(total as usize));
+
+        // Each one makes the window draw, and there are far more chunks than percents.
+        if let Some(percent) = percent.filter(|_| percent != told) {
             progress(percent.min(100) as u8);
         }
+
+        told = percent;
     }
 
     if total.is_some_and(|total| total as usize != bytes.len()) {

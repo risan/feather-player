@@ -1,13 +1,14 @@
 //! The files that next and previous move through: those of the opened file's folder, or those that
 //! were opened together.
 
-use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use windows::Win32::UI::Shell::StrCmpLogicalW;
-use windows::core::HSTRING;
+use windows::core::PCWSTR;
 
 /// The extensions of the containers in `FORMATS` (native/media.c). A file of an `AUDIO` extension
 /// plays by itself after a song. Containers that can hold either, such as MKV and MP4, count as
@@ -46,29 +47,41 @@ pub fn name(path: &Path) -> String {
         .into_owned()
 }
 
-/// The order that Explorer shows: numbers count as numbers.
-fn order(a: &Path, b: &Path) -> Ordering {
-    let [a, b] = [a, b].map(|path| HSTRING::from(path.file_name().unwrap_or_default()));
+/// Sorts by name in the order that Explorer shows: numbers count as numbers.
+pub fn sort(files: &mut [PathBuf]) {
+    // Two buffers for all of the comparisons: a folder of 10,000 names takes more than 100,000.
+    let mut names = [Vec::new(), Vec::new()];
 
-    // SAFETY: both strings are NUL terminated and live through the call.
-    unsafe { StrCmpLogicalW(&a, &b) }.cmp(&0)
+    files.sort_by(|a, b| {
+        for (name, path) in names.iter_mut().zip([a, b]) {
+            name.clear();
+            name.extend(path.file_name().unwrap_or_default().encode_wide());
+            name.push(0);
+        }
+
+        // SAFETY: both names end in NUL and live through the call.
+        unsafe { StrCmpLogicalW(PCWSTR(names[0].as_ptr()), PCWSTR(names[1].as_ptr())) }.cmp(&0)
+    });
 }
 
-pub fn sort(files: &mut [PathBuf]) {
-    files.sort_by(|a, b| order(a, b));
+fn same_text(a: &OsStr, b: &OsStr) -> bool {
+    let [a, b] = [a, b].map(OsStr::to_string_lossy);
+    let [a, b] = [&a, &b].map(|text| text.chars().flat_map(char::to_lowercase));
+
+    a.eq(b)
 }
 
 /// Whether two names are one file for Windows, which does not tell cases apart.
 pub fn same_name(a: &Path, b: &Path) -> bool {
-    a == b || name(a).to_lowercase() == name(b).to_lowercase()
+    let [a, b] = [a, b].map(|path| path.file_name().unwrap_or(path.as_os_str()));
+
+    same_text(a, b)
 }
 
 /// Whether two full paths are one file for Windows, which does not tell cases apart. Nothing is
 /// asked of the disk.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let lower = |path: &Path| path.as_os_str().to_string_lossy().to_lowercase();
-
-    a == b || lower(a) == lower(b)
+    a == b || same_text(a.as_os_str(), b.as_os_str())
 }
 
 /// What a folder holds: the files that can be opened, in order. Slow for a folder on a network.

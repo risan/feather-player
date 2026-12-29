@@ -1,0 +1,14 @@
+{
+  "name": "dav1d",
+  "version": "1.6.0",
+  "description": "The AV1 decoder that FFmpeg uses on the processor",
+  "homepage": "https://code.videolan.org/videolan/dav1d",
+  "license": "BSD-2-Clause AND ISC",
+  "supports": "windows & x64 & static",
+  "dependencies": [
+    {
+      "name": "vcpkg-tool-meson",
+      "host": true
+    }
+  ]
+}

@@ -5,7 +5,7 @@ and use your own version in the player.
 
 | Library | License |
 | --- | --- |
-| FFmpeg 9.1 (commit `6e8d12083321` of the release branch) | LGPL 2.1 or later |
+| FFmpeg 9.1 (commit `8cae55430ea9` of the release branch) | LGPL 2.1 or later |
 | dav1d | BSD 2-Clause |
 | zlib | zlib |
 | bzip2 | bzip2 |
@@ -29,6 +29,8 @@ libraries, headers and license texts into `third_party\ffmpeg-static`. The secon
 - `ports/ffmpeg/portfile.cmake` names the source code. To change the code, put a patch file next to it
   and add `PATCHES your.patch` below `SHA512`. To use another version, change `REF` and `SHA512`.
 - `ports/ffmpeg/build.sh` holds the options of FFmpeg.
+- `ports/dav1d` is there because vcpkg does not have this version of dav1d yet. The other libraries come
+  from the commit of vcpkg that `scripts/build-ffmpeg.ps1` names.
 
 Then run both commands again. The script notices the change and builds FFmpeg anew.
 

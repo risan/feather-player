@@ -1,9 +1,10 @@
-//! Small wrappers of Windows objects that more than one thread needs.
+//! Small wrappers of Windows that more than one module needs.
 
+use std::io;
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SHARING_VIOLATION, HANDLE};
 use windows::Win32::System::Com::{
     COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
@@ -32,6 +33,11 @@ pub fn now() -> i64 {
     unsafe { QueryPerformanceCounter(&mut ticks).ok() };
 
     from_counter(ticks)
+}
+
+/// Whether a file could not be opened because another program or window has it open.
+pub fn in_use(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
 }
 
 /// COM on the calling thread, for as long as this lives. Declare it before what uses COM, so that it
