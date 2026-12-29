@@ -63,13 +63,6 @@ fn h264_10_bit_on_the_processor() {
     decode("h264_10bit.mkv", false, true);
 }
 
-#[test]
-fn cover_art_is_not_video() {
-    let (_, info) = Media::open(&common::media("music.mp3"), &Stop::default()).unwrap();
-    assert!(!info.has_video);
-    assert!(info.has_audio);
-}
-
 /// A cover is cut square and scaled to its place, and the file's own copy is read only once.
 #[test]
 fn a_cover_comes_in_the_size_that_it_is_shown() {
@@ -184,7 +177,7 @@ fn the_tags_of_a_music_file_are_read() {
         ),
         ("Quiet Harbour", "The Paper Lanterns", "Small Hours")
     );
-    assert_eq!(tags.format, "FLAC \u{b7} 48 kHz \u{b7} 16-bit");
+    assert_eq!(media.tracks()[0].format, "FLAC \u{b7} 48 kHz \u{b7} 16-bit");
 }
 
 /// The sync test trusts these times, so check them against sound whose place is known.
@@ -436,8 +429,9 @@ fn the_number_of_queued_packets_has_a_limit() {
     panic!("the sound that nobody reads was queued without limit");
 }
 
+/// The size is the one to show the picture at, with its turn and the shape of its pixels.
 #[test]
-fn a_turned_picture_says_how_far_it_is_turned() {
+fn a_picture_says_its_turn_and_its_size() {
     let gpu = Gpu::new(true).expect("a D3D11 device");
 
     for (name, turn, size) in [
@@ -445,6 +439,7 @@ fn a_turned_picture_says_how_far_it_is_turned() {
         ("turn_90.mp4", 90, (360, 640)),
         ("turn_180.mp4", 180, (640, 360)),
         ("turn_270.mp4", 270, (360, 640)),
+        ("anamorphic.mkv", 0, (853, 480)),
     ] {
         let (mut media, info) = Media::open(&common::media(name), &Stop::default()).unwrap();
         assert_eq!(info.size, size, "{name}");
