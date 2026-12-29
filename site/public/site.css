@@ -286,6 +286,8 @@ footer :focus-visible { outline-color: #fff; }
 @keyframes turn { to { rotate: 360deg; } }
 @keyframes grow { 0%, 100% { scale: 1; } 50% { scale: 1.45; } }
 .paused *, .paused *::before { animation-play-state: paused !important; }
+.paused .moves *, .paused .moves *::before { animation-play-state: running !important; }
+.unseen { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 
 @media (max-width: 68rem) {
   .intro { grid-template-columns: 1fr; }

@@ -11,13 +11,17 @@
 
   /** Set by the pause buttons. Somebody who wants no motion starts with a page that stands still. */
   let paused = still;
+  /** The one part that a visitor asked for on a page that stands still. */
+  let wanted = null;
+  /** The pause stopped the film, so that the end of the pause starts it again. */
+  let held = still;
   const waiting = new Set();
 
   /**
    * Calls `draw(seconds since the last picture)` for each picture while `element` is on the screen.
-   * `draw` returns false when there is nothing more to move, and the returned function starts it again.
+   * `part` is what a visitor can ask for on its own. `draw` returns false when there is nothing more to move, and the returned function starts it again.
    */
-  const animate = (element, draw) => {
+  const animate = (element, draw, part = element) => {
     let frame = 0;
     let last = 0;
     let seen = false;
@@ -31,7 +35,7 @@
       }
     };
     const start = () => {
-      if (!seen || paused || document.hidden) {
+      if (!seen || (paused && wanted !== part) || document.hidden) {
         last = 0;
       } else if (!frame) {
         frame = requestAnimationFrame(tick);
@@ -46,12 +50,14 @@
     return start;
   };
 
-  const pause = (to) => {
+  const pause = (to, only = null) => {
     paused = to;
+    wanted = only;
     document.documentElement.classList.toggle("paused", paused);
+    table.classList.toggle("moves", wanted === table);
 
     for (const button of all("[data-pause]")) {
-      $("span", button).textContent = paused ? "Play animations" : "Pause animations";
+      $("span", button).textContent = paused && !wanted ? "Play animations" : "Pause animations";
     }
 
     for (const start of waiting) {
@@ -61,10 +67,14 @@
 
   for (const button of all("[data-pause]")) {
     button.addEventListener("click", () => {
-      pause(!paused);
+      pause(!paused || Boolean(wanted));
 
-      if (tour.on && state.playing === paused) {
-        player.press("k");
+      if (paused ? state.playing : held) {
+        held = paused;
+
+        if (state.playing === paused) {
+          player.press("k");
+        }
       }
     });
   }
@@ -87,6 +97,8 @@
         done = null;
         next();
       }
+
+      return done !== null;
     });
 
     return {
@@ -244,7 +256,18 @@
       };
       await SCENES[index](counted);
       await wait(Math.max(0.5, (began - spent) / 1000));
-      scene((index + 1) % SCENES.length);
+
+      if (!paused) {
+        scene((index + 1) % SCENES.length);
+        return;
+      }
+
+      // Only this one was asked for.
+      pause(true);
+
+      if (state.playing) {
+        player.press("k");
+      }
     });
   };
   const leave = () => {
@@ -255,13 +278,17 @@
       chip.hidden = true;
       table.classList.remove("toured");
       told.textContent = own;
+
+      if (wanted === table) {
+        pause(true);
+      }
     }
   };
 
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => {
       if (paused) {
-        pause(false);
+        pause(true, table);
       }
 
       scene(index);
@@ -463,6 +490,17 @@
     board.append(line);
   }
 
+  // The keyboard is a picture, so this says it to a screen reader.
+  const NAMES = { ",": "Comma", ".": "Full stop", "[": "Left bracket", "]": "Right bracket", Backspace: "Backspace", ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down" };
+  const spoken = document.createElement("ul");
+  spoken.className = "unseen";
+  spoken.append(...Object.keys(DOES).map((name) => {
+    const line = document.createElement("li");
+    line.textContent = `${NAMES[name] ?? caps.get(name).textContent} ${DOES[name]}.`;
+    return line;
+  }));
+  pair.after(spoken);
+
   const explain = (name) => {
     if (name in DOES) {
       const cap = document.createElement("kbd");
@@ -489,6 +527,7 @@
     explain(name);
     act();
     showScreen();
+    roll();
     await wait(0.22);
     cap.classList.remove("down");
     await wait(0.75);
@@ -496,6 +535,10 @@
   const jump = (by) => () => {
     shown.time += by;
     say(`${by > 0 ? "+" : "−"}${Math.abs(by)} s  ${player.clock(shown.time)}`);
+  };
+  const play = (on) => {
+    shown.playing = on;
+    say(on ? "Playing" : "Paused");
   };
   const speed = (to) => () => {
     shown.speed = to;
@@ -513,17 +556,15 @@
   // For each feature: the key at the end of the line, and what happens.
   const MOVES = [
     ["ArrowRight", [["ArrowRight", jump(5)], ["ArrowRight", jump(5)], ["ArrowRight", jump(5)], ["ArrowLeft", jump(-5)], ["ArrowLeft", jump(-5)]]],
-    [".", [[" ", () => {
-      shown.playing = false;
-      say("Paused");
-    }], ...[1, 1, 1, -1, -1].map((by) => [by > 0 ? "." : ",", () => {
+    [".", [[" ", () => play(false)], ...[1, 1, 1, -1, -1].map((by) => [by > 0 ? "." : ",", () => {
       say("");
+      // More than one picture, so that the step can be seen in a drawing this small.
       shown.time += by / 4;
     }])]],
     ["]", [["]", speed(1.25)], ["]", speed(1.5)], ["]", speed(2)], ["Backspace", speed(1)], ["[", speed(0.75)], ["[", speed(0.5)]]],
     ["h", [["h", later(0.1)], ["h", later(0.2)], ["h", later(0.3)], ["h", later(0.4)], ["g", later(0.3)]]],
     ["s", [["s", track(2)], ["s", track(0)], ["s", track(1)], ["a", () => say("Sound: Commentary")], ["a", () => say("Sound: English")]]],
-    ["f", [["f", () => screen.classList.add("whole")], [" ", () => say("Paused")], [" ", () => say("Playing")], ["f", () => screen.classList.remove("whole")]]],
+    ["f", [["f", () => screen.classList.add("whole")], [" ", () => play(false)], [" ", () => play(true)], ["f", () => screen.classList.remove("whole")]]],
   ];
   let current = 0;
 
@@ -570,16 +611,29 @@
       }
 
       await wait(0.9);
-      show((index + 1) % MOVES.length);
+
+      if (paused) {
+        pause(true);
+      } else {
+        show((index + 1) % MOVES.length);
+      }
     });
   };
-  moves.forEach((button, index) => button.addEventListener("click", () => show(index)));
-  animate(picture, (time) => {
+  moves.forEach((button, index) => button.addEventListener("click", () => {
+    if (paused) {
+      pause(true, pair);
+    }
+
+    show(index);
+  }));
+  const roll = animate(picture, (time) => {
     if (shown.playing) {
       shown.time += time * shown.speed;
       showScreen();
     }
-  });
+
+    return shown.playing;
+  }, pair);
   show(0);
   new ResizeObserver(() => {
     connect();

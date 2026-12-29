@@ -129,8 +129,13 @@ window.player = (() => {
 
   const menuOpen = () => !$(".speeds").hidden || !$(".tracks").hidden;
   const closeMenus = () => {
-    $(".speeds").hidden = true;
-    $(".tracks").hidden = true;
+    for (const [which, button] of [[".speeds", ".speed"], [".tracks", ".cc"]]) {
+      if ($(which).contains(document.activeElement)) {
+        $(button).focus();
+      }
+
+      $(which).hidden = true;
+    }
   };
   const wake = () => {
     state.active = performance.now();
@@ -261,7 +266,7 @@ window.player = (() => {
   const sayVolume = () => {
     const text = `Volume ${Math.round(state.volume * 100)} %`;
 
-    if (!loud.offsetWidth) {
+    if (!loud.offsetWidth || root.classList.contains("quiet")) {
       say(text);
       return;
     }
@@ -340,8 +345,8 @@ window.player = (() => {
     button.setAttribute("aria-checked", checked);
     button.textContent = text;
     button.addEventListener("click", () => {
-      act();
       closeMenus();
+      act();
       show();
     });
     return button;
@@ -370,6 +375,11 @@ window.player = (() => {
     closeMenus();
     $(which).hidden = !was;
     show();
+
+    // Who is at the button goes on in its menu.
+    if (was && root.contains(document.activeElement)) {
+      $(`${which} [aria-checked="true"]`).focus();
+    }
   };
 
   // A bar that follows the pointer.
@@ -473,14 +483,23 @@ window.player = (() => {
   };
 
   root.addEventListener("keydown", (event) => {
-    if (event.ctrlKey || event.metaKey || event.altKey) {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.key === "Shift") {
       return;
     }
 
     const onButton = event.target.tagName === "BUTTON";
+    const item = event.target.closest(".menu button");
+    const arrow = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[event.key];
 
     if (!sheet.hidden) {
       sheet.hidden = !event.repeat;
+    } else if (item && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      const items = [...item.parentNode.querySelectorAll("button")];
+      items[(items.indexOf(item) - arrow + items.length) % items.length].focus();
+    } else if (arrow && event.target === loud) {
+      setVolume(state.volume + arrow * 0.05);
+    } else if (arrow && event.target === seek) {
+      jump(arrow * 5);
     } else if (/^[0-9]$/.test(event.key)) {
       go((file().length * event.key) / 10);
     } else if (event.key === "Escape" && (menuOpen() || !$(".list").hidden)) {
@@ -504,9 +523,22 @@ window.player = (() => {
   });
   root.addEventListener("pointermove", wake);
   root.addEventListener("pointerdown", wake);
-  sheet.addEventListener("click", () => {
-    sheet.hidden = true;
-  });
+  // A click anywhere closes the sheet of the keys, and does nothing else.
+  let eaten = false;
+  root.addEventListener("pointerdown", (event) => {
+    eaten = !sheet.hidden;
+
+    if (eaten) {
+      sheet.hidden = true;
+      event.stopPropagation();
+    }
+  }, true);
+  root.addEventListener("click", (event) => {
+    if (eaten) {
+      eaten = false;
+      event.stopPropagation();
+    }
+  }, true);
   root.addEventListener("pointerleave", () => {
     state.active = 0;
   });
