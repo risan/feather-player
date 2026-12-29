@@ -8,7 +8,7 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, KEY_LABEL};
+use super::{App, KEY_LABEL, TOOLTIP_TIMER};
 use crate::frame::Windowed;
 use crate::input::{self, Arrows, Command};
 use crate::layout::{self, Kind, MenuKind, Part, SPEEDS};
@@ -17,6 +17,9 @@ use crate::player::Session;
 use crate::playlist::Previous;
 use crate::shell;
 
+/// How far before the end the End key goes, in seconds.
+const BEFORE_END: f64 = 5.0;
+
 fn speed_index(speed: f64) -> usize {
     SPEEDS.iter().position(|one| *one == speed).unwrap_or(2)
 }
@@ -24,6 +27,11 @@ fn speed_index(speed: f64) -> usize {
 impl App {
     /// Returns false for a key that means nothing to Feather.
     pub(super) fn key(&self, key: VIRTUAL_KEY, control: bool, shift: bool, repeated: bool) -> bool {
+        if self.close_keys(repeated) {
+            return true;
+        }
+
+        let empty = self.playing().0 == Kind::Empty;
         let (focused, arrows) = {
             let ui = self.ui.borrow();
             let arrows = match ui.focus {
@@ -36,13 +44,33 @@ impl App {
             (ui.focus.is_some() || ui.menu.is_some(), arrows)
         };
 
-        let command = input::command(key, control, shift, repeated, focused, arrows);
+        let command = input::command(key, control, shift, repeated, focused, empty, arrows);
 
         if let Some(command) = command {
             self.command(command);
         }
 
         command.is_some()
+    }
+
+    /// Any key closes the sheet of the keys, and does nothing else. The one that opened it may still
+    /// be held.
+    fn close_keys(&self, repeated: bool) -> bool {
+        if !self.ui.borrow().keys {
+            return false;
+        }
+
+        if !repeated {
+            self.ui.borrow_mut().keys = false;
+            let mut typed = MSG::default();
+            // What the key types is on its way already.
+            // SAFETY: `typed` is writable and the window is live.
+            let _ =
+                unsafe { PeekMessageW(&mut typed, Some(self.window), WM_CHAR, WM_CHAR, PM_REMOVE) };
+            self.refresh();
+        }
+
+        true
     }
 
     pub(super) fn media_key(&self, lparam: LPARAM) -> Option<LRESULT> {
@@ -84,6 +112,12 @@ impl App {
         }
     }
 
+    /// Goes to a place and says which it is.
+    fn go_to(&self, target: f64) {
+        self.with_session(|session| session.seek_to(target));
+        self.say(layout::clock_text(target), Part::Seek);
+    }
+
     /// Says what a key did, when the control that shows it is not on a video.
     fn say(&self, text: String, part: Part) {
         self.refresh();
@@ -98,9 +132,28 @@ impl App {
     }
 
     fn volume_text(&self) -> String {
-        match self.muted.get() {
-            true => "Muted".into(),
-            false => format!("Volume {:.0} %", self.volume.get() * 100.0),
+        layout::volume_text(self.volume.get(), self.muted.get())
+    }
+
+    /// Shows the volume as a number while it changes: above its bar, or as a label when the bar is
+    /// not to be seen.
+    pub(super) fn show_volume(&self) {
+        self.refresh();
+        let kind = self.playing().0;
+        let bar = self.layout().part(Part::Volume).is_some();
+        let mut ui = self.ui.borrow_mut();
+
+        if bar && ui.shown {
+            ui.tooltip = ui.menu.is_none().then_some(Part::Volume);
+            // Then the tooltip is again that of what the mouse is on.
+            self.set_timer(TOOLTIP_TIMER, KEY_LABEL);
+            return;
+        }
+
+        drop(ui);
+
+        if matches!(kind, Kind::Video | Kind::Music) {
+            self.label(self.volume_text(), Some(Part::Volume), KEY_LABEL);
         }
     }
 
@@ -148,14 +201,21 @@ impl App {
                     self.say(format!("{seconds:+} s  {time}"), Part::Seek);
                 }
             }
-            Command::Start => {
-                self.with_session(|session| session.seek_to(0.0));
-                self.say(layout::clock_text(0.0), Part::Seek);
+            Command::Start => self.go_to(0.0),
+            Command::End => {
+                if let Some(duration) = self.playing().1 {
+                    self.go_to((duration - BEFORE_END).max(0.0));
+                }
+            }
+            Command::Part(part) => {
+                if let Some(duration) = self.playing().1 {
+                    self.go_to(part * duration);
+                }
             }
             Command::Volume(step) => {
                 // Turning the knob ends mute.
                 self.set_volume(self.volume.get() + step, false);
-                self.say(self.volume_text(), Part::Volume);
+                self.show_volume();
             }
             Command::Mute => {
                 self.set_volume(self.volume.get(), !self.muted.get());
@@ -195,12 +255,27 @@ impl App {
                 self.say(layout::speed_text(speed), Part::Speed);
             }
             Command::Step(forward) => {
+                if self.playing().0 == Kind::Video && !self.is_stopped() {
+                    self.with_session(Session::toggle_pause);
+                }
+
                 self.with_session(|session| session.step(forward));
             }
             Command::List => self.toggle_list(),
             Command::Open => {
                 let files = shell::choose_files(self.window);
                 self.open(files);
+            }
+            Command::OpenRecent if self.memory.borrow().files.is_empty() => {
+                self.command(Command::Open);
+            }
+            Command::OpenRecent => self.open_recent(0),
+            Command::Close => self.close(),
+            Command::Keys => {
+                let mut ui = self.ui.borrow_mut();
+                ui.keys = true;
+                ui.menu = None;
+                ui.tooltip = None;
             }
             Command::Focus(back) => self.move_focus(back),
             Command::Press => {

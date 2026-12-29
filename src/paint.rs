@@ -64,6 +64,8 @@ pub struct View {
     /// The rows of the tracks menu, and how far it is scrolled.
     pub rows: Arc<Vec<Row>>,
     pub menu_scroll: f32,
+    /// What the keys do is shown.
+    pub keys: bool,
     /// The recent files of the empty window.
     pub recent: Arc<Recent>,
     pub tooltip: Option<Part>,
@@ -75,6 +77,8 @@ pub struct View {
     pub speed: f64,
     /// The words of the update button, and whether it can be pressed.
     pub update: Option<(String, bool)>,
+    /// What pressing it does.
+    pub update_hint: &'static str,
 }
 
 /// What the player knows at the moment of drawing.
@@ -109,6 +113,8 @@ pub struct Scene<'a> {
 #[derive(Clone, Default)]
 pub struct Report {
     pub tooltip: Option<Part>,
+    /// The words of that tooltip, when it is that of a control.
+    pub words: String,
     pub subtitle: Arc<str>,
     /// Where the subtitle went.
     pub subtitle_box: Rect,
@@ -118,6 +124,7 @@ pub struct Report {
     pub recent: String,
     pub label: String,
     pub update: String,
+    pub keys: String,
 }
 
 pub struct Painter {
@@ -317,7 +324,11 @@ impl Painter {
             None => {}
         }
 
-        report.tooltip = self.tooltip(scene)?;
+        report.tooltip = self.tooltip(scene, report)?;
+
+        if view.keys {
+            self.keys(layout, report)?;
+        }
 
         Ok(())
     }

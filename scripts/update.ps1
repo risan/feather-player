@@ -196,6 +196,9 @@ try {
         Check 'the process that asked is gone' (Wait-For { (Processes).Count -eq 1 }) (Processes).Count
         Show-Controls
         Check 'the title bar has the button' (Wait-For { Update-Is 'Update to 0.2.0' }) (Update-Text)
+        $button = Get-Part Update
+        Move-Mouse ([int]($button.x + $button.width / 2)) ([int]($button.y + $button.height * 0.6))
+        Check 'its tooltip says what it does' (Wait-For { (Tip-Text) -eq 'Installs while you go on' } 2) (Tip-Text)
         Shot 'update-available'
         # Paused, the controls stay.
         Key Space
@@ -218,6 +221,9 @@ try {
         Check 'it is refused' (Label-Is 'The download was not signed by Feather Player') (Label-Text)
         Check 'the button offers to try again' (Update-Is 'Try update again') (Update-Text)
         Shot 'update-failed'
+        Choose-Last 2
+        Check 'a check after a failure answers' (Label-Is 'Feather Player 0.2.0 is available') (Label-Text)
+        Check 'and brings the update back' (Update-Is 'Update to 0.2.0') (Update-Text)
         Check 'the program is the old one, and alone' ((Is-Version '0.1.0') -and -not (Beside)) "$(Beside)"
 
         Write-Host 'The update'
@@ -243,6 +249,9 @@ try {
         Shot 'update-ready'
         Check 'the new program is in place' (Is-Version '0.2.0')
         Check 'the old one is kept for now' ("$(Beside)" -eq "My pl$([char]0xE4)yer.feather-update-0.1.0.old.exe") "$(Beside)"
+        Choose-Last 2
+        Check 'a check now says to restart' (Label-Is 'Restart to update to 0.2.0') (Label-Text)
+        Check 'and the button stays' (Update-Is 'Restart to update') (Update-Text)
 
         Write-Host 'The restart'
         # This film is too short for its place to be remembered.

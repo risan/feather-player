@@ -950,4 +950,103 @@ foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080
     }
 }
 
+With-Feather 'The keys on a sheet' "`"$film`"" {
+    Check 'the film plays' (Wait-For { Plays $ferry } 8)
+    Show-Controls
+    Key F1
+    Check 'F1 shows what the keys do' (Wait-For { (Keys-Text) -match 'Play or pause' }) (Keys-Text)
+    Shot 'keys-video'
+    $null = $w.Send(0x0100, 0x70, (1 -shl 30))
+    Start-Sleep -Milliseconds 200
+    Check 'holding it keeps the sheet' ((Keys-Text) -ne '')
+    Key Space
+    Check 'another key closes it' (Wait-For { (Keys-Text) -eq '' }) (Keys-Text)
+    Check 'and does nothing else' (-not (Paused))
+    Send-Char '?'
+    Check 'a question mark shows it too' (Wait-For { (Keys-Text) -ne '' })
+    $middle = Center
+    Click $middle.x $middle.y
+    Check 'a click closes it' (Wait-For { (Keys-Text) -eq '' }) (Keys-Text)
+    Check 'and does not pause' (-not (Paused))
+
+    Write-Host 'Places in the file'
+    Key Digit7
+    Check '7 goes to seven tenths' (Wait-For { Seen-Between 62.9 66 }) (Seen)
+    Send-Char ','
+    Check 'a comma pauses a video that plays' (Wait-For { (Paused) -and (Seen) -ge 0 })
+    Key Space
+    $null = Wait-For { Running }
+    Send-Char '.'
+    Check 'and so does a full stop' (Wait-For { Paused })
+    Key End
+    Check 'End goes to 5 s before the end' (Wait-For { Seen-Between 84.9 85.1 }) (Seen)
+
+    Write-Host 'The volume as a number'
+    Key Down
+    Check 'it shows at the bar while the controls are there' (Wait-For { (Tip) -eq $parts.Volume -and (Tip-Text) -eq "Volume $(Volume) %" } 1) (Tip-Text)
+    Shot 'video-volume'
+    Check 'and not as a label as well' (-not (Labelled))
+    Check 'it goes after a second' (Wait-For { (Tip) -ne $parts.Volume } 3) (Tip)
+    $bar = Get-Part Volume
+    $y = [int]($bar.y + $bar.height / 2)
+    Press-Mouse ([int]($bar.x + $bar.width * 0.5)) $y
+    Move-Mouse ([int]($bar.x + $bar.width * 0.3)) ($y - (Px 60)) 1
+    Check 'it stays while the bar is dragged, off the bar too' (Wait-For { (Tip-Text) -eq "Volume $(Volume) %" } 1) (Tip-Text)
+    Release-Mouse ([int]($bar.x + $bar.width * 0.3)) ($y - (Px 60))
+    Move-Mouse 5 100
+    $time = Get-Part Time
+    Move-Mouse ($time.x + 5) ($time.y + 5)
+    Check 'the time says what a click does' (Wait-For { (Tip-Text) -eq 'Show the time left' } 2) (Tip-Text)
+
+    Write-Host 'A label and the wheel'
+    # The film is paused, so its controls are there. A wheel turn once kept the label for ever.
+    Key H
+    Check 'H names the delay' (Wait-For { (Label-Text) -eq 'Subtitles +0.1 s' } 1) (Label-Text)
+    Turn-Wheel $middle.x $middle.y 1
+    Check 'a label goes after a turn of the wheel too' (Wait-For { (Label-Text) -eq '' } 3) (Label-Text)
+    # Subtitles is the seventh item, and the reset is the last of its submenu.
+    Right-Click $middle.x $middle.y
+    Menu-Keys @('Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Right', 'Up', 'Return')
+    Check 'the menu takes the delay back' (Wait-For { (Label-Text) -eq 'Subtitles +0.0 s' } 2) (Label-Text)
+    Control-Key W -Posted
+    Check 'Ctrl W closes the window' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
+}
+
+With-Feather 'The volume of music' "`"$songs\02 Quiet Harbour.flac`"" {
+    Check 'the song plays' (Wait-For { Plays '02 Quiet Harbour.flac' } 8)
+    Key Down
+    Check 'its number shows' (Wait-For { (Tip-Text) -eq 'Volume 95 %' } 1) (Tip-Text)
+    Shot 'music-volume'
+    Key F1
+    Check 'all three columns of the keys fit a fresh window' (Wait-For { ((Keys-Text) -split "`n").Count -ge 21 }) (Keys-Text)
+    Shot 'keys-fresh'
+    Key Escape
+    $w.Resize(1, 1)
+    Start-Sleep -Milliseconds 300
+    Check 'the smallest window has no volume bar' (-not (Get-Part Volume))
+    Key Down
+    Check 'and says it in a label' (Wait-For { (Label-Text) -eq 'Volume 90 %' } 1) (Label-Text)
+    Key F1
+    Check 'the sheet of the keys is cut to fit it' (Wait-For { (Keys-Text) -match 'Play or pause' }) (Keys-Text)
+    Shot 'keys-smallest'
+    Key Escape
+    Close-Feather
+
+    Write-Host 'The empty window without focus'
+    $w = Start-Feather '' -Keep
+    $null = Wait-For { (Recent-Text) -ne '' }
+    # As if another window had turned the daily check off.
+    [IO.File]::WriteAllText($remembered, [IO.File]::ReadAllText($remembered).Replace("updates`t1", "updates`t0"))
+    $middle = Center
+    Right-Click $middle.x $middle.y
+    Menu-Keys Up, Return
+    Check 'the menu knows what another window chose' (Wait-For { [IO.File]::ReadAllText($remembered).Contains("updates`t1") } 3)
+    $w.Post(0x0100, $keys.Space, 0)
+    Check 'Space asks for a file' (Wait-For { Dialog-Up })
+    End-Dialog
+    $null = Wait-For { -not (Dialog-Up) }
+    Key Return
+    Check 'Enter opens the newest recent file' (Wait-For { Plays '02 Quiet Harbour.flac' } 8) $w.Title()
+}
+
 Sum-Up

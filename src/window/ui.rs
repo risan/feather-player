@@ -99,6 +99,8 @@ pub struct Ui {
     pub menu_on: Option<Action>,
     pub menu_held: Option<Action>,
     pub menu_scroll: f32,
+    /// What the keys do is shown, until any key or click.
+    pub keys: bool,
     /// The rows of the tracks menu as it was last drawn. None while it is closed.
     pub rows: Arc<Vec<Row>>,
     pub tooltip: Option<Part>,
@@ -294,6 +296,7 @@ impl Ui {
             || self.grab.is_some()
             || self.context
             || self.menu.is_some()
+            || self.keys
             || self.focus.is_some()
     }
 

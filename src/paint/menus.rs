@@ -10,6 +10,44 @@ use super::{Painter, Report, Scene, View};
 use crate::layout::{self, Layout, Part, Rect, Row, SPEEDS};
 use crate::playlist;
 
+/// The space around the sheet of the keys and within it, between its columns, and between a key and
+/// what it does.
+const KEYS_MARGIN: f32 = 4.0;
+const KEYS_PADDING: f32 = 12.0;
+const KEYS_GAP: f32 = 16.0;
+const KEY_GAP: f32 = 10.0;
+const KEYS_ROW: f32 = 22.0;
+/// The columns of the sheet, the more important keys first. All three fit a fresh window.
+const KEYS: [[(&str, &str); 7]; 3] = [
+    [
+        ("Space, K", "Play or pause"),
+        ("\u{2190} \u{2192}", "Jump 5 seconds"),
+        ("Ctrl \u{2190} \u{2192}", "Jump 60 seconds"),
+        ("Home, End", "Start, near the end"),
+        ("0 to 9", "Tenths of the file"),
+        ("[ ]", "Slower, faster"),
+        (", .", "One picture back, on"),
+    ],
+    [
+        ("\u{2191} \u{2193}", "Volume, or wheel"),
+        ("M", "Mute"),
+        ("F", "Full screen"),
+        ("N, P", "Next, previous file"),
+        ("L", "Files in this folder"),
+        ("Ctrl O", "Open a file"),
+        ("Ctrl W", "Close the window"),
+    ],
+    [
+        ("T", "Sound and subtitles"),
+        ("S", "Next subtitles"),
+        ("A", "Next sound track"),
+        ("G, H", "Subtitles earlier, later"),
+        ("Backspace", "Normal speed"),
+        ("Esc", "Close or leave"),
+        ("F1", "These keys"),
+    ],
+];
+
 impl Painter {
     pub(super) fn speeds(&self, view: &View, layout: &Layout, highlighted: usize) {
         let Some(menu) = layout.speed_menu() else {
@@ -125,7 +163,7 @@ impl Painter {
     }
 
     /// Draws the tooltip that is wanted, and returns the part that it is of.
-    pub(super) fn tooltip(&self, scene: &Scene) -> Result<Option<Part>> {
+    pub(super) fn tooltip(&self, scene: &Scene, report: &mut Report) -> Result<Option<Part>> {
         let Scene {
             view,
             playback,
@@ -158,6 +196,7 @@ impl Painter {
         let Some(button) = layout.part(part) else {
             return Ok(None);
         };
+        let volume;
         let (name, key) = match part {
             Part::Play if playback.stopped => ("Play", "Space"),
             Part::Play => ("Pause", "Space"),
@@ -165,17 +204,33 @@ impl Painter {
             Part::Next => ("Next file", "N"),
             Part::Mute if view.muted => ("Unmute", "M"),
             Part::Mute => ("Mute", "M"),
+            Part::Volume => {
+                volume = layout::volume_text(view.volume, view.muted);
+                (volume.as_str(), "\u{2191} \u{2193}")
+            }
+            // Without a length it only says where the file is.
+            Part::Time if playback.duration.is_none() || !layout.length => return Ok(None),
+            Part::Time if view.time_left => ("Show the length", ""),
+            Part::Time => ("Show the time left", ""),
             Part::Speed => ("Speed", "[ ]"),
             Part::Files => ("Files in this folder", "L"),
             Part::Tracks => ("Sound and subtitles", "T"),
             Part::FullScreen if view.full_screen => ("Leave full screen", "F"),
             Part::FullScreen => ("Full screen", "F"),
+            Part::Update if !view.update_hint.is_empty() => (view.update_hint, ""),
             _ => return Ok(None),
         };
         let name_width = self.width(name, &self.formats.small)?;
-        let key_width = self.width(key, &self.formats.small)?;
-        let width = name_width + 6.0 + key_width + 16.0;
-        let rect = layout::tooltip(button, layout.stage, width);
+        let key_width = match key {
+            "" => 0.0,
+            key => 6.0 + self.width(key, &self.formats.small)?,
+        };
+        let width = name_width + key_width + 16.0;
+        let rect = match part {
+            Part::Update => layout::title_tooltip(button, layout.title.right, width),
+            _ => layout::tooltip(button, layout.stage, width),
+        };
+        report.words = name.into();
         self.popup(rect, 4.0);
         let text = Rect {
             left: rect.left + 8.0,
@@ -189,6 +244,68 @@ impl Painter {
         self.text(key, &self.formats.small, text, DIM, Align::Left);
 
         Ok(Some(part))
+    }
+
+    /// The sheet of what the keys do. A low window cuts the last rows, a narrow one the last columns.
+    pub(super) fn keys(&self, layout: &Layout, report: &mut Report) -> Result<()> {
+        // SAFETY: the target of this drawing is set.
+        let window = unsafe { self.context.GetSize() };
+        let top = layout.title.bottom + KEYS_MARGIN;
+        let room = window.height - top - KEYS_MARGIN - 2.0 * KEYS_PADDING;
+        let rows = ((room / KEYS_ROW) as usize).min(KEYS[0].len());
+        let format = &self.formats.small;
+        let mut width = 2.0 * KEYS_PADDING;
+        let mut columns = Vec::new();
+
+        for column in &KEYS {
+            let mut widths = [0.0_f32; 2];
+
+            for (key, does) in &column[..rows] {
+                widths[0] = widths[0].max(self.width(key, format)?);
+                widths[1] = widths[1].max(self.width(does, format)?);
+            }
+
+            let gap = if columns.is_empty() { 0.0 } else { KEYS_GAP };
+            let wider = width + gap + widths[0] + KEY_GAP + widths[1];
+
+            if wider > window.width - 2.0 * KEYS_MARGIN {
+                break;
+            }
+
+            columns.push((width - 2.0 * KEYS_PADDING + gap, widths[0], column));
+            width = wider;
+        }
+
+        let height = rows as f32 * KEYS_ROW + 2.0 * KEYS_PADDING;
+        let sheet = Rect::new(
+            ((window.width - width) / 2.0).round(),
+            (top + (window.height - KEYS_MARGIN - top - height) / 2.0).round(),
+            width,
+            height,
+        );
+        // A popup lets a little through, which would disturb this much text.
+        self.round(sheet, 7.0, BACKGROUND);
+        self.popup(sheet, 7.0);
+
+        for (left, key_width, column) in columns {
+            for (index, (key, does)) in column[..rows].iter().enumerate() {
+                let row = Rect::new(
+                    sheet.left + KEYS_PADDING + left,
+                    sheet.top + KEYS_PADDING + index as f32 * KEYS_ROW,
+                    sheet.width(),
+                    KEYS_ROW,
+                );
+                self.text(key, format, row, TEXT, Align::Left);
+                let row = Rect {
+                    left: row.left + key_width + KEY_GAP,
+                    ..row
+                };
+                self.text(does, format, row, DIM, Align::Left);
+                report.keys += &format!("{key}|{does}\n");
+            }
+        }
+
+        Ok(())
     }
 
     /// A popup with the whole of a name, on as many lines as it takes within `window_width`.

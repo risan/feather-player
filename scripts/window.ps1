@@ -443,7 +443,7 @@ $parts = @{ Minimize = 1; Maximize = 2; Close = 3; Seek = 4; Play = 5; Previous 
 $keys = @{ Space = 0x20; Left = 0x25; Up = 0x26; Right = 0x27; Down = 0x28; Home = 0x24; Escape = 0x1B
     Return = 0x0D; Tab = 0x09; Back = 0x08; PageUp = 0x21; PageDown = 0x22; F11 = 0x7A
     K = 0x4B; M = 0x4D; F = 0x46; N = 0x4E; P = 0x50; L = 0x4C; O = 0x4F; T = 0x54; S = 0x53; A = 0x41
-    G = 0x47; H = 0x48
+    G = 0x47; H = 0x48; End = 0x23; F1 = 0x70; W = 0x57; Digit7 = 0x37
 }
 
 # A rectangle that Feather answers as x, y, width and height of 16 bits each.
@@ -556,6 +556,8 @@ function Menu-Text { $w.Drawn(1) }
 function Recent-Text { $w.Drawn(2) }
 function Label-Text { $w.Drawn(3) }
 function Update-Text { $w.Drawn(4) }
+function Keys-Text { $w.Drawn(5) }
+function Tip-Text { $w.Drawn(6) }
 function Menu-Lines { @((Menu-Text) -split "`n") }
 # Clicks the line of the tracks menu with these words. -Subtitle takes the one among the subtitles.
 # -Posted is for a line that opens a dialog, which runs inside the handling of the click.

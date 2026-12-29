@@ -49,18 +49,21 @@ It does not play streams from the web, or the menus of a DVD or Blu-ray. It does
 | --- | --- |
 | Space or K | Play or pause |
 | Left, Right | Jump 5 seconds (with Ctrl: 60) |
-| Home | Go to the start |
+| Home, End | Go to the start, or 5 seconds before the end |
+| 0 to 9 | Go to that tenth of the file |
 | Up, Down, or the wheel | Volume |
 | M | Mute |
 | F, F11 or a double click | Full screen |
 | N, P | Next and previous file |
-| `,` `.` | One picture back or on |
+| `,` `.` | One picture back or on (pauses first) |
 | `[` `]` | Slower or faster (Backspace: normal) |
 | S, A | Next subtitles, next sound track |
 | T | Menu of sound and subtitles |
 | G, H | Subtitles earlier or later |
 | L | Files in the folder |
 | Ctrl+O | Open a file |
+| Ctrl+W | Close the window |
+| F1 or `?` | Show the keys |
 
 ## Good to know
 
