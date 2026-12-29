@@ -101,6 +101,8 @@ pub struct Ui {
     pub menu_scroll: f32,
     /// What the keys do is shown, until any key or click.
     pub keys: bool,
+    /// The key that closed it may still be held, and what it types is not a command.
+    pub keys_closed: bool,
     /// The rows of the tracks menu as it was last drawn. None while it is closed.
     pub rows: Arc<Vec<Row>>,
     pub tooltip: Option<Part>,

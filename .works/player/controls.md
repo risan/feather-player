@@ -57,7 +57,7 @@ Tab move the focus with a visible ring; Space or Enter presses it; arrows move i
 the bars. Without focus the arrows mean seek and volume.
 
 The sheet of the keys lies over the window in the look of the menus, in three columns. Any key or click closes
-it and does nothing else. A low window cuts its last rows, a narrow one its last columns.
+it and does nothing else. The buttons of the title bar still work, and a right click opens its menu. A low window cuts its last rows, a narrow one its last columns.
 
 ## Files in the folder
 - The files of the same folder that Feather can open, sorted like Explorer (`StrCmpLogicalW`). Only names:

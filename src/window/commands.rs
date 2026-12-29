@@ -5,7 +5,7 @@ use windows::Win32::System::SystemServices::{
     APPCOMMAND_MEDIA_NEXTTRACK, APPCOMMAND_MEDIA_PAUSE, APPCOMMAND_MEDIA_PLAY,
     APPCOMMAND_MEDIA_PLAY_PAUSE, APPCOMMAND_MEDIA_PREVIOUSTRACK, APPCOMMAND_MEDIA_STOP,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, KEY_LABEL, TOOLTIP_TIMER};
@@ -27,7 +27,7 @@ fn speed_index(speed: f64) -> usize {
 impl App {
     /// Returns false for a key that means nothing to Feather.
     pub(super) fn key(&self, key: VIRTUAL_KEY, control: bool, shift: bool, repeated: bool) -> bool {
-        if self.close_keys(repeated) {
+        if self.close_keys(key, repeated) {
             return true;
         }
 
@@ -53,22 +53,27 @@ impl App {
         command.is_some()
     }
 
-    /// Any key closes the sheet of the keys, and does nothing else. The one that opened it may still
-    /// be held.
-    fn close_keys(&self, repeated: bool) -> bool {
-        if !self.ui.borrow().keys {
-            return false;
+    /// Any key closes the sheet of the keys, and does nothing else, also not while it is held on.
+    /// Returns whether this one was for the sheet.
+    pub(super) fn close_keys(&self, key: VIRTUAL_KEY, repeated: bool) -> bool {
+        {
+            let mut ui = self.ui.borrow_mut();
+
+            if !ui.keys {
+                ui.keys_closed &= repeated;
+                return ui.keys_closed;
+            }
+
+            // It may be held since it opened the sheet, or begin a combination.
+            if repeated || [VK_CONTROL, VK_SHIFT, VK_MENU].contains(&key) {
+                return true;
+            }
+
+            ui.keys = false;
+            ui.keys_closed = true;
         }
 
-        if !repeated {
-            self.ui.borrow_mut().keys = false;
-            let mut typed = MSG::default();
-            // What the key types is on its way already.
-            // SAFETY: `typed` is writable and the window is live.
-            let _ =
-                unsafe { PeekMessageW(&mut typed, Some(self.window), WM_CHAR, WM_CHAR, PM_REMOVE) };
-            self.refresh();
-        }
+        self.refresh();
 
         true
     }
@@ -143,8 +148,9 @@ impl App {
         let bar = self.layout().part(Part::Volume).is_some();
         let mut ui = self.ui.borrow_mut();
 
-        if bar && ui.shown {
-            ui.tooltip = ui.menu.is_none().then_some(Part::Volume);
+        // A menu can lie over the bar.
+        if bar && ui.shown && ui.menu.is_none() {
+            ui.tooltip = Some(Part::Volume);
             // Then the tooltip is again that of what the mouse is on.
             self.set_timer(TOOLTIP_TIMER, KEY_LABEL);
             return;
@@ -255,10 +261,6 @@ impl App {
                 self.say(layout::speed_text(speed), Part::Speed);
             }
             Command::Step(forward) => {
-                if self.playing().0 == Kind::Video && !self.is_stopped() {
-                    self.with_session(Session::toggle_pause);
-                }
-
                 self.with_session(|session| session.step(forward));
             }
             Command::List => self.toggle_list(),

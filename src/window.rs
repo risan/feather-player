@@ -124,8 +124,8 @@ struct App {
     update: Cell<State>,
     /// A check from the menu is under way.
     checking: Cell<bool>,
-    /// When the daily check was last turned on or off here.
-    daily_chosen: Cell<Option<i64>>,
+    /// Whether the daily check was turned on or off here, until that is seen in the file.
+    daily_chosen: Cell<Option<bool>>,
     answers: Answers,
     /// What to go on with after an update, until the file is opened.
     resume: Cell<Option<Resume>>,
@@ -512,7 +512,10 @@ impl App {
             TOOLTIP_TIMER => {
                 let mut ui = self.ui.borrow_mut();
                 // A menu opens over the button that the mouse is still on.
-                ui.tooltip = ui.hover.filter(|_| ui.menu.is_none() && !ui.keys);
+                ui.tooltip = match ui.grab {
+                    Some(Grab::Volume) => Some(Part::Volume),
+                    _ => ui.hover.filter(|_| ui.menu.is_none() && !ui.keys),
+                };
             }
             LABEL_TIMER => self.ui.borrow_mut().label = None,
             DRAG_TIMER => self.drag_seek(),
@@ -611,14 +614,14 @@ impl App {
             }
             // Alt with Enter. Everything else with Alt stays with Windows.
             WM_SYSKEYDOWN if wparam.0 == usize::from(VK_RETURN.0) => {
-                if !repeated {
+                if !self.close_keys(VK_RETURN, repeated) && !repeated {
                     self.command(Command::FullScreen);
                 }
             }
             // Without this, Alt+Enter would beep.
             WM_SYSCHAR if wparam.0 == usize::from(VK_RETURN.0) => {}
-            // The key that opened the sheet of the keys is still held.
-            WM_CHAR if self.ui.borrow().keys => {}
+            // What the key types that opened or closed the sheet of the keys.
+            WM_CHAR if self.ui.borrow().keys || self.ui.borrow().keys_closed => {}
             WM_CHAR => {
                 if let Some(command) = char::from_u32(wparam.0 as u32).and_then(input::character) {
                     self.command(command);

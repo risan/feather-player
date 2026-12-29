@@ -746,17 +746,24 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
         assert!(origin::RELEASES.starts_with("https://"));
     }
 
+    /// Word by word, because 0.1.0 is one end of it on the PCs of users.
     #[test]
     fn what_the_process_says_is_understood() {
-        for answer in [
-            Answer::Percent(42),
-            Answer::Found(V99),
-            Answer::Current(V1),
-            Answer::Installed(V99),
-            Answer::NoAccess,
-            failed("Could not reach GitHub"),
+        let version = Version::parse("0.2.0").unwrap();
+
+        for (line, answer) in [
+            ("percent 42", Answer::Percent(42)),
+            ("found 0.2.0", Answer::Found(version)),
+            ("current 0.2.0", Answer::Current(version)),
+            ("installed 0.2.0", Answer::Installed(version)),
+            ("no-access", Answer::NoAccess),
+            (
+                "failed Could not reach GitHub",
+                failed("Could not reach GitHub"),
+            ),
         ] {
-            assert_eq!(Answer::parse(&answer.to_string()), Some(answer));
+            assert_eq!(answer.to_string(), line);
+            assert_eq!(Answer::parse(line), Some(answer));
         }
 
         for bad in ["", "percent 101", "found 1.2", "hello 1.2.3"] {

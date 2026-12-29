@@ -578,6 +578,8 @@ pub fn run(shared: &Shared) {
     let mut feed = Feed::new(card.unwrap_or_else(|| Output::silent(format)));
     let mut serial = 0;
     let mut checked = Instant::now();
+    // The signal that all is ready can have come already, and gone with the wait above.
+    shared.audio_wake.set();
 
     loop {
         feed.wait(&shared.audio_wake);
@@ -655,6 +657,8 @@ pub fn run(shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::media::Info;
 
@@ -763,5 +767,33 @@ mod tests {
 
         assert!(completed(9.99));
         assert!(!completed(3.0));
+    }
+
+    /// The decoder can be done with its start before this thread looks for the first time. Then it
+    /// sleeps, and no other signal comes.
+    #[test]
+    fn a_file_that_is_ready_already_starts_at_once() {
+        let mut state = State::for_tests();
+        // Without sound, no sound card is needed.
+        state.info = Some(Info {
+            duration: Some(10.0),
+            frame_duration: 0.0,
+            has_video: false,
+            has_audio: false,
+            size: (0, 0),
+        });
+        state.end_time = 10.0;
+        state.ready = true;
+        let shared = Shared::new(state, Arc::new(Event::new().unwrap())).unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| run(&shared));
+            std::thread::sleep(DEVICE_CHECK / 2);
+            let running = shared.state().clock.running;
+            shared.state().quit = true;
+            shared.audio_wake.set();
+
+            assert!(running);
+        });
     }
 }

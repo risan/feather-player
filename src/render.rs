@@ -808,6 +808,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
             }
         }
 
+        let looked = sys::now();
         let mut turn = playing.turn(&mut display, &screen.chain, target.window);
         // Nobody watches a minimized video, so the screen may go off. The PC stays awake.
         if hidden && turn.keep_awake != EXECUTION_STATE(0) {
@@ -923,7 +924,12 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
             }
         }
 
-        timer.wait(&link.wake, turn.limit);
+        // The limit counts from the look at the clock. A present can have blocked since then.
+        let spent = Duration::from_secs_f64((sys::now() - looked).max(0) as f64 / SECOND);
+        timer.wait(
+            &link.wake,
+            turn.limit.map(|limit| limit.saturating_sub(spent)),
+        );
     }
 
     Ok(())

@@ -137,8 +137,8 @@ impl Drop for Player {
     }
 }
 
-/// Plays the file, and returns what the test said about it at its end.
-fn check(name: &str, message: &str) -> String {
+/// Plays the file, and returns how the test ended and what it said about the file last.
+fn check(name: &str, message: &str) -> (Option<i32>, String) {
     // The seeks land before and after the place where a file is cut.
     let mut player = Player::start(&common::media(name), "3", "2");
     let status = player.end(Duration::from_secs(60));
@@ -151,7 +151,9 @@ fn check(name: &str, message: &str) -> String {
         player.output
     );
 
-    player.output.lines().last().unwrap_or_default().into()
+    let summary = player.output.lines().last().unwrap_or_default();
+
+    (status.code(), summary.into())
 }
 
 #[test]
@@ -177,7 +179,8 @@ fn a_stream_that_is_damaged_shows_a_message() {
     check("broken_picture.mkv", "The picture cannot be played");
 
     // Its pictures go on long after its sound has died, against silence that proves nothing.
-    let summary = check("sound_dies.mkv", "The sound cannot be played");
+    let (code, summary) = check("sound_dies.mkv", "The sound cannot be played");
+    assert_eq!(code, Some(1), "{summary}");
     assert!(summary.contains("result=fail"), "{summary}");
     assert!(summary.contains("no-sound"), "{summary}");
 }

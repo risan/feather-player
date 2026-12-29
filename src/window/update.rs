@@ -13,15 +13,12 @@ use super::{App, HWND, NOTICE, SETTLE_TIMER, UPDATED};
 use crate::memory::{self, Change, Store};
 use crate::player::Session;
 use crate::shell;
-use crate::sys::{self, SECOND};
 use crate::update::{self, Answer, Version};
 
 /// How often a window that stays open looks whether the daily check is due, in milliseconds.
 const LOOK_AGAIN: u32 = 60 * 60 * 1000;
 /// How long a check may take to answer, in milliseconds. Its answer takes the place of the label.
 const LOOKING: u32 = 60 * 1000;
-/// By when a choice of the user is surely in the file, on the counter of `sys::now`.
-const WRITTEN: i64 = 5 * SECOND as i64;
 /// How long the new program may take to show its window, in milliseconds.
 const START_LIMIT: u32 = 5000;
 /// How long it must then stay, in milliseconds.
@@ -109,7 +106,9 @@ impl State {
             }
             // Another window has updated the program.
             Answer::Current(on_disk)
-                if on_disk > own && dealt_with.is_none_or(|known| on_disk >= known) =>
+                if on_disk > own
+                    && (dealt_with.is_none_or(|known| on_disk >= known)
+                        || asked && !matches!(self, State::Ready(_))) =>
             {
                 State::Ready(on_disk)
             }
@@ -193,6 +192,15 @@ impl Resume {
                 .ok()
                 .filter(|speed| (0.5..=2.0).contains(speed))?,
         })
+    }
+}
+
+/// Whether the daily check is on, and what was chosen here and is not in the file yet. The file may
+/// be busy or broken for long, and must not undo the choice.
+fn daily(chosen: Option<bool>, in_file: bool) -> (bool, Option<bool>) {
+    match chosen.filter(|chosen| *chosen != in_file) {
+        Some(chosen) => (chosen, Some(chosen)),
+        None => (in_file, None),
     }
 }
 
@@ -302,20 +310,17 @@ impl App {
     pub(super) fn toggle_daily(&self) {
         let on = !self.memory.borrow().updates;
         self.remember(Change::Updates(on));
-        self.daily_chosen.set(Some(sys::now()));
+        self.daily_chosen.set(Some(on));
     }
 
     /// Takes over whether the daily check is on: another window may have changed it.
     pub(super) fn read_daily(&self) {
-        let written = self
-            .daily_chosen
-            .get()
-            .is_none_or(|chosen| sys::now() - chosen > WRITTEN);
-
-        if let Some(folder) = self.folder.as_ref().filter(|_| written)
+        if let Some(folder) = &self.folder
             && let Ok(memory) = memory::read(folder)
         {
-            self.memory.borrow_mut().updates = memory.updates;
+            let (on, waiting) = daily(self.daily_chosen.get(), memory.updates);
+            self.memory.borrow_mut().updates = on;
+            self.daily_chosen.set(waiting);
         }
     }
 
@@ -552,6 +557,12 @@ mod tests {
         let after = says(State::NoAccess(new), Answer::Found(new));
         assert_eq!(after, (State::NoAccess(new), available));
 
+        // Another window put an older one in place than the one that failed here.
+        let between = version("0.1.5");
+        let after = says(State::Failed(new), Answer::Current(between));
+        let restart = "Restart to update to 0.1.5".into();
+        assert_eq!(after, (State::Ready(between), restart));
+
         let after = says(State::Failed(new), Answer::Current(own));
         let none = "Feather Player 0.1.0 is up to date".into();
         assert_eq!(after, (State::None, none));
@@ -583,22 +594,37 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_of_the_daily_check_stays_until_the_file_has_it() {
+        assert_eq!(daily(Some(false), true), (false, Some(false)));
+        assert_eq!(daily(Some(false), false), (false, None));
+        // From then on, another window may change it.
+        assert_eq!(daily(None, true), (true, None));
+    }
+
+    /// Word by word, because 0.1.0 is one end of it on the PCs of users.
+    #[test]
     fn a_restart_hands_on_the_place_the_speed_and_the_pause() {
-        for resume in [
-            Resume {
-                position: Some(12.345),
-                paused: true,
-                speed: 1.25,
-            },
-            Resume {
-                position: None,
-                paused: false,
-                speed: 1.0,
-            },
+        for (arguments, resume) in [
+            (
+                ["--resume", "12.345", "paused", "1.25"],
+                Resume {
+                    position: Some(12.345),
+                    paused: true,
+                    speed: 1.25,
+                },
+            ),
+            (
+                ["--resume", "-", "playing", "1"],
+                Resume {
+                    position: None,
+                    paused: false,
+                    speed: 1.0,
+                },
+            ),
         ] {
-            let [name, position, mode, speed] = resume.arguments();
-            assert_eq!(name, "--resume");
-            assert_eq!(Resume::parse(&position, &mode, &speed), Some(resume));
+            assert_eq!(resume.arguments(), arguments);
+            let [_, position, mode, speed] = arguments;
+            assert_eq!(Resume::parse(position, mode, speed), Some(resume));
         }
 
         assert_eq!(Resume::parse("inf", "paused", "1"), None);

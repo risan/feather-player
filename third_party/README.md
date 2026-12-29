@@ -6,7 +6,7 @@ and use your own version in the player.
 | Library | License |
 | --- | --- |
 | FFmpeg 9.1 (commit `8cae55430ea9` of the release branch) | LGPL 2.1 or later |
-| dav1d | BSD 2-Clause |
+| dav1d | BSD 2-Clause and ISC |
 | zlib | zlib |
 | bzip2 | bzip2 |
 | liblzma | 0BSD |

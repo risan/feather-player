@@ -753,64 +753,73 @@ With-Feather 'A window that the user did not size' '' {
 
 $gone = Join-Path $root 'target\drive-gone'
 New-Item -ItemType Directory -Force $gone | Out-Null
-Copy-Item "$trips\Hill walk 2.mp4" "$gone\Gone soon.mp4"
-With-Feather 'Recent files' "`"$long`"" {
-    $null = Wait-For { Plays 'Long crossing.mkv' } 8
-    Click-Part Seek 0.25
-    $null = Wait-For { Seen-Between 90 120 }
-    Close-Feather
-    foreach ($file in @($film, "$gone\Gone soon.mp4", "$songs\02 Quiet Harbour.flac")) {
-        $w = Start-Feather "`"$file`"" -Keep
-        $null = Wait-For { (Running) -and (Position) -gt 0.3 } 8
+try {
+    Copy-Item "$trips\Hill walk 2.mp4" "$gone\Gone soon.mp4"
+    With-Feather 'Recent files' "`"$long`"" {
+        $null = Wait-For { Plays 'Long crossing.mkv' } 8
+        Click-Part Seek 0.25
+        $null = Wait-For { Seen-Between 90 120 }
         Close-Feather
+        foreach ($file in @($film, "$gone\Gone soon.mp4", "$songs\02 Quiet Harbour.flac")) {
+            $w = Start-Feather "`"$file`"" -Keep
+            $null = Wait-For { (Running) -and (Position) -gt 0.3 } 8
+            Close-Feather
+        }
+        Remove-Item "$gone\Gone soon.mp4"
+        $w = Start-Feather '' -Keep
+        $null = Wait-For { (Recent-Text) -ne '' }
+        $lines = @((Recent-Text) -split "`n")
+        $wanted = '^02 Quiet Harbour\.flac\|04:07~Gone soon\.mp4\|00:20~Evening ferry\.mkv\|01:30~Long crossing\.mkv\|0[12]:\d\d of 07:00$'
+        Check 'the empty window lists the newest files, with their times' (($lines -join '~') -match $wanted) ($lines -join '~')
+        Shot 'recent'
+        Key Tab
+        Key Tab
+        Check 'Tab goes on to the files' ((Focus) -eq 1000) (Focus)
+        Key Down
+        Check 'and Down to the next' ((Focus) -eq 1001) (Focus)
+        Key Return
+        Check 'Enter on a file that is gone says so' (Wait-For { (Told) -and (Message) } 8)
+        Close-Feather
+        $w = Start-Feather '' -Keep
+        $null = Wait-For { (Recent-Text) -ne '' }
+        Check 'and its row has gone' ((Recent-Text) -notmatch 'Gone soon' -and (Recent-Text) -match 'Quiet Harbour') (Recent-Text)
+        $row = Get-Part 1001
+        Click ($row.x + 20) ($row.y + $row.height / 2)
+        Check 'a click opens the file' (Wait-For { Plays $ferry } 8) $w.Title()
+        Close-Feather
+        $w = Start-Feather '' -Keep
+        $null = Wait-For { (Recent-Text) -match '^Evening ferry' }
+        $row = Get-Part 1002
+        Right-Click ($row.x + 20) ($row.y + $row.height / 2)
+        Menu-Keys @('Down', 'Return')
+        Check 'Remove from the list takes one file' (Wait-For { (Recent-Text) -notmatch 'Long crossing' -and (Recent-Text) -match 'Quiet Harbour' }) (Recent-Text)
+        $row = Get-Part 1000
+        Right-Click ($row.x + 20) ($row.y + $row.height / 2)
+        Menu-Keys @('Down', 'Down', 'Return')
+        Check 'Clear the list takes all' (Wait-For { (Recent-Text) -eq '' -and -not (Get-Part 1000) }) (Recent-Text)
+        Close-Feather
+        $w = Start-Feather '' -Keep
+        Start-Sleep -Milliseconds 300
+        Check 'and they stay gone' (-not (Get-Part 1000) -and (Recent-Text) -eq '') (Recent-Text)
     }
-    Remove-Item "$gone\Gone soon.mp4"
-    $w = Start-Feather '' -Keep
-    $null = Wait-For { (Recent-Text) -ne '' }
-    $lines = @((Recent-Text) -split "`n")
-    $wanted = '^02 Quiet Harbour\.flac\|04:07~Gone soon\.mp4\|00:20~Evening ferry\.mkv\|01:30~Long crossing\.mkv\|0[12]:\d\d of 07:00$'
-    Check 'the empty window lists the newest files, with their times' (($lines -join '~') -match $wanted) ($lines -join '~')
-    Shot 'recent'
-    Key Tab
-    Key Tab
-    Check 'Tab goes on to the files' ((Focus) -eq 1000) (Focus)
-    Key Down
-    Check 'and Down to the next' ((Focus) -eq 1001) (Focus)
-    Key Return
-    Check 'Enter on a file that is gone says so' (Wait-For { (Told) -and (Message) } 8)
-    Close-Feather
-    $w = Start-Feather '' -Keep
-    $null = Wait-For { (Recent-Text) -ne '' }
-    Check 'and its row has gone' ((Recent-Text) -notmatch 'Gone soon' -and (Recent-Text) -match 'Quiet Harbour') (Recent-Text)
-    $row = Get-Part 1001
-    Click ($row.x + 20) ($row.y + $row.height / 2)
-    Check 'a click opens the file' (Wait-For { Plays $ferry } 8) $w.Title()
-    Close-Feather
-    $w = Start-Feather '' -Keep
-    $null = Wait-For { (Recent-Text) -match '^Evening ferry' }
-    $row = Get-Part 1002
-    Right-Click ($row.x + 20) ($row.y + $row.height / 2)
-    Menu-Keys @('Down', 'Return')
-    Check 'Remove from the list takes one file' (Wait-For { (Recent-Text) -notmatch 'Long crossing' -and (Recent-Text) -match 'Quiet Harbour' }) (Recent-Text)
-    $row = Get-Part 1000
-    Right-Click ($row.x + 20) ($row.y + $row.height / 2)
-    Menu-Keys @('Down', 'Down', 'Return')
-    Check 'Clear the list takes all' (Wait-For { (Recent-Text) -eq '' -and -not (Get-Part 1000) }) (Recent-Text)
-    Close-Feather
-    $w = Start-Feather '' -Keep
-    Start-Sleep -Milliseconds 300
-    Check 'and they stay gone' (-not (Get-Part 1000) -and (Recent-Text) -eq '') (Recent-Text)
 }
-Remove-Item $gone -Recurse -Force
+finally {
+    Remove-Item $gone -Recurse -Force
+}
 
 With-Feather 'Two windows, and a damaged memory' "`"$film`"" {
     $null = Wait-For { Plays $ferry } 8
     $first = $w
-    $w = Start-Feather "`"$long`"" -Keep
-    $null = Wait-For { Plays 'Long crossing.mkv' } 8
-    Close-Feather
-    $w = $first
-    Close-Feather
+    try {
+        $w = Start-Feather "`"$long`"" -Keep
+        $null = Wait-For { Plays 'Long crossing.mkv' } 8
+        Close-Feather
+        $w = $first
+        Close-Feather
+    }
+    finally {
+        $first.Dispose()
+    }
     $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     Check 'two windows keep the files of both' ((Recent-Text) -match 'Evening ferry' -and (Recent-Text) -match 'Long crossing') (Recent-Text)
@@ -959,9 +968,14 @@ With-Feather 'The keys on a sheet' "`"$film`"" {
     $null = $w.Send(0x0100, 0x70, (1 -shl 30))
     Start-Sleep -Milliseconds 200
     Check 'holding it keeps the sheet' ((Keys-Text) -ne '')
-    Key Space
+    # Ctrl alone begins a combination, whose other key then closes nothing but the sheet.
+    $null = $w.Send(0x0100, 0x11, 0)
+    Control-Key W
     Check 'another key closes it' (Wait-For { (Keys-Text) -eq '' }) (Keys-Text)
+    $null = $w.Send(0x0100, $keys.Space, (1 -shl 30))
     Check 'and does nothing else' (-not (Paused))
+    # The key goes down before it types.
+    $null = $w.Send(0x0100, 0xBF, 0)
     Send-Char '?'
     Check 'a question mark shows it too' (Wait-For { (Keys-Text) -ne '' })
     $middle = Center
@@ -991,6 +1005,7 @@ With-Feather 'The keys on a sheet' "`"$film`"" {
     $y = [int]($bar.y + $bar.height / 2)
     Press-Mouse ([int]($bar.x + $bar.width * 0.5)) $y
     Move-Mouse ([int]($bar.x + $bar.width * 0.3)) ($y - (Px 60)) 1
+    Start-Sleep -Milliseconds 1200
     Check 'it stays while the bar is dragged, off the bar too' (Wait-For { (Tip-Text) -eq "Volume $(Volume) %" } 1) (Tip-Text)
     Release-Mouse ([int]($bar.x + $bar.width * 0.3)) ($y - (Px 60))
     Move-Mouse 5 100

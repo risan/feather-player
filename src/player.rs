@@ -541,14 +541,18 @@ impl State {
         }
     }
 
-    /// Shows the picture after or before the one on the screen, while paused.
+    /// Shows the picture after or before the one on the screen, and pauses for that.
     pub fn step(&mut self, forward: bool) {
         let Some(info) = self.info.filter(|info| info.has_video) else {
             return;
         };
 
-        if !self.paused || self.ended {
+        if self.ended {
             return;
+        }
+
+        if !self.paused {
+            self.toggle_pause();
         }
 
         if forward {
@@ -625,6 +629,16 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn new(state: State, render_wake: Arc<Event>) -> windows::core::Result<Shared> {
+        Ok(Shared {
+            state: Mutex::new(state),
+            reads: Arc::default(),
+            decode_wake: Event::new()?,
+            audio_wake: Event::new()?,
+            render_wake,
+        })
+    }
+
     pub fn state(&self) -> MutexGuard<'_, State> {
         // A thread that panicked must not take the window down with it.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -692,13 +706,8 @@ impl Session {
         settings: Settings,
     ) -> windows::core::Result<Session> {
         let stop = Stop::default();
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::new(&settings, stop.clone())),
-            reads: Arc::default(),
-            decode_wake: Event::new()?,
-            audio_wake: Event::new()?,
-            render_wake,
-        });
+        let state = State::new(&settings, stop.clone());
+        let shared = Arc::new(Shared::new(state, render_wake)?);
 
         let decoder = shared.clone();
         let device = device.cloned().map(Device);
@@ -1675,6 +1684,20 @@ mod tests {
 
         state.toggle_pause();
         assert_eq!(state.step, 0);
+    }
+
+    #[test]
+    fn a_step_pauses_what_plays_and_leaves_a_finished_file_at_its_end() {
+        let mut state = film();
+        state.paused = false;
+        state.step(true);
+        assert_eq!((state.paused, state.step), (true, 1));
+
+        let mut state = film();
+        state.paused = false;
+        state.ended = true;
+        state.step(true);
+        assert_eq!((state.ended, state.seek, state.step), (true, None, 0));
     }
 
     /// Taken in other pieces than it came in, so that the memory of the ring is used all around.

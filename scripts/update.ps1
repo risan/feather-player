@@ -106,12 +106,18 @@ try {
             CARGO_PROFILE_RELEASE_LTO = 'off'
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
         }
-        foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $names[$name]) }
+        $before = @{}
+        foreach ($name in $names.Keys) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
         # Cargo reports its progress as errors, which must not end this script.
         $ErrorActionPreference = 'Continue'
-        cargo build --release --locked --features test-update --target-dir "$root\target\update-build" 2>&1 |
-            ForEach-Object { "$_" } | Out-File "$work\build.txt"
-        foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+        try {
+            foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $names[$name]) }
+            cargo build --release --locked --features test-update --target-dir "$root\target\update-build" 2>&1 |
+                ForEach-Object { "$_" } | Out-File "$work\build.txt"
+        }
+        finally {
+            foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+        }
         if ($LASTEXITCODE -ne 0) { throw "the build failed, see $work\build.txt" }
         Copy-Item "$root\target\update-build\release\feather-player.exe" "$work\$version.exe" -Force -ErrorAction Stop
     }

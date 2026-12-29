@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 
 use super::{App, KEY_LABEL};
 use crate::frame;
+use crate::input::Command;
 use crate::layout::{self, Action, Kind, Layout, Part, Row};
 use crate::memory::Change;
 use crate::shell::{self, Chosen, MenuState, RecentChoice};
@@ -285,8 +286,11 @@ impl App {
         self.ui.borrow_mut().context = false;
 
         match chosen {
+            // These belong to the file that the menu was made for.
+            Some(Chosen::Track(_) | Chosen::Command(Command::Shift(_)))
+                if self.sessions.get() != session => {}
+            Some(Chosen::Track(action)) => self.choose(action),
             Some(Chosen::Command(command)) => self.command(command),
-            Some(Chosen::Track(action)) if self.sessions.get() == session => self.choose(action),
             Some(Chosen::ShowInExplorer) => {
                 if let Some(path) = self.playlist.borrow().current() {
                     shell::show_in_explorer(path);
@@ -295,7 +299,7 @@ impl App {
             Some(Chosen::Update) => self.press_update(offered),
             Some(Chosen::CheckForUpdates) => self.check_for_updates(),
             Some(Chosen::CheckDaily) => self.toggle_daily(),
-            Some(Chosen::Track(_)) | None => {}
+            None => {}
         }
 
         self.refresh();
