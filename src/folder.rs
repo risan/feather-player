@@ -33,6 +33,21 @@ fn folder(path: &Path) -> Answer {
     }
 }
 
+/// Whether the path is a folder, which can be named like a file. What its own folder says about it
+/// costs no look at the path itself, which for a pipe would open it.
+fn is_folder(path: &Path) -> bool {
+    let Some(Ok(mut entries)) = path.parent().map(std::fs::read_dir) else {
+        return false;
+    };
+
+    entries.any(|entry| {
+        entry.is_ok_and(|entry| {
+            playlist::same_name(Path::new(&entry.file_name()), path)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+    })
+}
+
 fn answer(request: Request) -> Option<Answer> {
     match request {
         Request::Open(mut paths) => Some(match paths.as_slice() {
@@ -44,18 +59,13 @@ fn answer(request: Request) -> Option<Answer> {
         }),
         Request::Siblings(path) => {
             let parent = path.parent()?;
-            // A folder can be named like a file. What its own folder says about it costs no look at
-            // the path itself, which for a pipe would open it.
-            let is_folder = std::fs::read_dir(parent).ok()?.flatten().any(|entry| {
-                playlist::same_name(&entry.path(), &path)
-                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            });
+            let files = playlist::read_folder(parent).ok()?;
 
-            if is_folder {
+            if !files.iter().any(|file| playlist::same_name(file, &path)) && is_folder(&path) {
                 return Some(folder(&path));
             }
 
-            playlist::read_folder(parent).ok().map(Answer::Siblings)
+            Some(Answer::Siblings(files))
         }
     }
 }
