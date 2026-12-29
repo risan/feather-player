@@ -19,12 +19,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use minisign_verify::{PublicKey, Signature};
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_WRITE};
+use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use crate::http;
+use crate::{http, sys};
 
 /// Where releases come from, the key that they must be signed with, and the version of this
 /// program.
@@ -199,7 +199,7 @@ impl Source {
     fn install(&self, exe: &Path, current: Version, mut say: impl FnMut(Answer)) -> Answer {
         let _alone = match lock(exe) {
             Ok(file) => file,
-            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {
+            Err(error) if sys::in_use(&error) => {
                 return Answer::Failed("Another window is updating".into());
             }
             Err(_) => return Answer::NoAccess,
