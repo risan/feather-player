@@ -348,6 +348,13 @@ impl App {
     /// Tells the renderer what to draw. Every change of the file, the list, the window or a menu
     /// ends here, where what the mouse and the keyboard hold is brought in line with it.
     fn refresh(&self) {
+        // It has no size now, so what is held and scrolled would be lost. The message that brings it
+        // back comes here again.
+        // SAFETY: the window is live.
+        if unsafe { IsIconic(self.window).as_bool() } {
+            return;
+        }
+
         let (kind, _) = self.playing();
         let stopped = self.is_stopped();
         let video = matches!(kind, Kind::Video | Kind::Opening);
@@ -426,10 +433,7 @@ impl App {
     /// Makes a music window taller for its list, and shorter again. A window that fills the screen
     /// is left as it is, until it is a window again.
     fn make_room(&self, kind: Kind) {
-        // SAFETY: the window is live.
-        let minimized = unsafe { IsIconic(self.window).as_bool() };
-
-        if kind == Kind::Opening || minimized || self.maximized() || self.windowed.get().is_some() {
+        if kind == Kind::Opening || self.maximized() || self.windowed.get().is_some() {
             return;
         }
 
@@ -532,7 +536,9 @@ impl App {
             WM_GETMINMAXINFO => unsafe { frame::limits(self.window, lparam) },
             WM_SIZE => {
                 if let Some(renderer) = self.renderer.borrow().as_ref() {
-                    renderer.resize(self.size(), self.dpi());
+                    // Nothing is drawn while the window is only in the taskbar.
+                    let size = (wparam.0 != SIZE_MINIMIZED as usize).then(|| self.size());
+                    renderer.resize(size.unwrap_or_default(), self.dpi());
                 }
 
                 if wparam.0 == SIZE_MAXIMIZED as usize {
