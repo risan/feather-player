@@ -1,9 +1,9 @@
 # Changelog
 
-## Not released yet
+## 0.4.1
 
 Better:
-- A link never takes more memory for what comes in than it should.
+- A link takes less memory: at times up to 4 MB less.
 
 ## 0.4.0
 
