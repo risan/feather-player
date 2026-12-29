@@ -66,6 +66,21 @@ struct Inner {
     limit: usize,
 }
 
+impl Inner {
+    /// Keeps `bytes`, for which there is room. The queue would grow to twice its size by itself, which
+    /// can be far more than it may hold.
+    fn keep(&mut self, bytes: &[u8]) {
+        let length = self.waiting.len() + bytes.len();
+
+        if length > self.waiting.capacity() {
+            let room = (2 * length).min(self.limit);
+            self.waiting.reserve_exact(room - self.waiting.len());
+        }
+
+        self.waiting.extend(bytes);
+    }
+}
+
 struct Pipe {
     url: String,
     /// None when WinHTTP cannot be used.
@@ -188,7 +203,7 @@ impl Pipe {
                 return Err(Stopped::Unwanted);
             }
 
-            inner.waiting.extend(&chunk[..read]);
+            inner.keep(&chunk[..read]);
             at += read as u64;
             drop(inner);
             self.changed.notify_all();
@@ -633,6 +648,21 @@ mod tests {
         stream.jump(place as u64);
         assert!(read(&stream, 1000) == file[place..place + 1000]);
         assert!(Instant::now() < limit, "it waited for the other request");
+    }
+
+    #[test]
+    fn what_waits_takes_no_more_memory_than_it_may() {
+        for size in [1000, 5000, 50_000, CHUNK] {
+            let mut inner = Inner {
+                limit: SOUND_BUFFER,
+                ..Inner::default()
+            };
+
+            while inner.waiting.len() + size <= SOUND_BUFFER {
+                inner.keep(&vec![0; size]);
+                assert!(inner.waiting.capacity() <= SOUND_BUFFER, "{size}");
+            }
+        }
     }
 
     #[test]
