@@ -67,13 +67,12 @@ struct Inner {
 }
 
 impl Inner {
-    /// Keeps `bytes`, for which there is room. The queue would grow to twice its size by itself, which
-    /// can be far more than it may hold.
+    /// Keeps `bytes`, for which there is room. By itself, the queue could grow to far more than that.
     fn keep(&mut self, bytes: &[u8]) {
         let length = self.waiting.len() + bytes.len();
 
         if length > self.waiting.capacity() {
-            let room = (2 * length).min(self.limit);
+            let room = (2 * self.waiting.capacity()).max(length).min(self.limit);
             self.waiting.reserve_exact(room - self.waiting.len());
         }
 
@@ -164,6 +163,11 @@ impl Pipe {
             // Its reader knows the first answer, and what it read so far.
             if inner.known && (inner.jumps, inner.size) != (jumps, size) {
                 return Err(Stopped::Failed("The file on the server has changed".into()));
+            }
+
+            // One long answer cannot be cut later, so it starts with the small buffer.
+            if !inner.known && !jumps {
+                inner.limit = SOUND_BUFFER;
             }
 
             inner.known = true;
@@ -327,12 +331,19 @@ impl Stream {
         std::thread::spawn(move || pipe.run(turn));
     }
 
-    /// The file turned out to be sound alone, so what waits of it is cut to that. The rest is asked for
-    /// again when there is room.
-    pub fn keep_less(&self) {
+    /// Takes the buffer that fits the file, now that it is known whether it has a picture. What waits of
+    /// sound alone is cut to that, and the rest is asked for again when there is room.
+    pub fn settle(&self, has_picture: bool) {
         let mut inner = self.0.inner();
 
-        if !inner.jumps {
+        if has_picture {
+            inner.limit = PICTURE_BUFFER;
+            drop(inner);
+            self.0.changed.notify_all();
+            return;
+        }
+
+        if inner.limit == SOUND_BUFFER {
             return;
         }
 
@@ -579,11 +590,18 @@ mod tests {
             ..Rules::default()
         };
         let server = Server::start(file.clone(), rules);
-        let stream = Stream::new(&server.address, true);
+        let stream = Stream::new(&server.address, false);
 
         stream.open(|| false).unwrap();
         assert!(!stream.jumps());
         assert!(read(&stream, 5000) == file[..5000]);
+        // It is sound, whose rest cannot be asked for again.
+        stream.settle(false);
+        assert!(read(&stream, SOUND_BUFFER) == file[5000..5000 + SOUND_BUFFER]);
+        assert!(stream.0.inner().waiting.capacity() <= SOUND_BUFFER);
+        // As if it had a picture.
+        stream.settle(true);
+        assert_eq!(stream.0.inner().limit, PICTURE_BUFFER);
         stream.jump(0);
         assert!(read(&stream, 4 * SOUND_BUFFER) == file);
     }
@@ -652,7 +670,7 @@ mod tests {
 
     #[test]
     fn what_waits_takes_no_more_memory_than_it_may() {
-        for size in [1000, 5000, 50_000, CHUNK] {
+        for size in [1000, 5000, 8192, 50_000, CHUNK] {
             let mut inner = Inner {
                 limit: SOUND_BUFFER,
                 ..Inner::default()
@@ -660,7 +678,9 @@ mod tests {
 
             while inner.waiting.len() + size <= SOUND_BUFFER {
                 inner.keep(&vec![0; size]);
-                assert!(inner.waiting.capacity() <= SOUND_BUFFER, "{size}");
+                let room = inner.waiting.capacity();
+                assert!(room <= SOUND_BUFFER, "{size}");
+                assert!(room < 2 * inner.waiting.len(), "{size}");
             }
         }
     }
@@ -671,7 +691,7 @@ mod tests {
         let server = Server::start(file.clone(), Rules::default());
         let stream = Stream::new(&server.address, false);
         assert!(read(&stream, 1000) == file[..1000]);
-        stream.keep_less();
+        stream.settle(false);
         assert!(stream.0.inner().waiting.capacity() <= SOUND_BUFFER);
         assert!(read(&stream, usize::MAX) == file[1000..]);
         assert!(stream.0.inner().waiting.capacity() <= SOUND_BUFFER);
