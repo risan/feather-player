@@ -1,9 +1,9 @@
 # Changelog
 
-## Not released yet
+## 0.4.1
 
 Better:
-- A link never takes more memory for what comes in than it should.
+- Playing a link can take a few megabytes less memory.
 
 ## 0.4.0
 
