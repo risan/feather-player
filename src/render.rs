@@ -20,11 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, Result};
 
-use crate::layout::{self, Kind, Layout, Rect, Shape};
+use crate::layout::{self, Kind, Rect, Shape};
 use crate::media::Picture;
-use crate::paint::{Painter, Playback, Report, View};
+use crate::paint::{Painter, Playback, Report, Scene, View};
 use crate::player::{Clock, Shared, Shown, State};
-use crate::subtitle::Text;
 use crate::sys::{self, Event, SECOND, Timer};
 use crate::video::{Blitter, Gpu};
 
@@ -56,14 +55,13 @@ pub struct Drawn {
 }
 
 struct Control {
+    /// Zero while the window is minimized.
     size: (u32, u32),
     dpi: f32,
     playing: Option<Arc<Shared>>,
     /// Counts changes of `playing`.
     generation: u64,
-    view: View,
-    /// Counts changes of `view`.
-    version: u64,
+    view: Arc<View>,
     redraw: bool,
     drawn: Drawn,
 }
@@ -109,9 +107,8 @@ impl Renderer {
                 dpi,
                 playing: None,
                 generation: 0,
-                view: View::default(),
-                version: 0,
-                // The first view starts the drawing.
+                // No view of a window is like this one, so the first starts the drawing.
+                view: Arc::default(),
                 redraw: false,
                 drawn: Drawn::default(),
             }),
@@ -145,10 +142,15 @@ impl Renderer {
         self.link.wake.set();
     }
 
+    /// Draws the window anew, if this is not what it already looks like.
     pub fn show(&self, view: View) {
         let mut control = self.link.control();
-        control.view = view;
-        control.version += 1;
+
+        if *control.view == view {
+            return;
+        }
+
+        control.view = Arc::new(view);
         drop(control);
         self.link.wake.set();
     }
@@ -160,6 +162,7 @@ impl Renderer {
         (control.drawn.generation == control.generation).then(|| control.drawn.clone())
     }
 
+    /// `size` is zero while the window is minimized. Nothing is drawn then.
     pub fn resize(&self, size: (u32, u32), dpi: f32) {
         let mut control = self.link.control();
         control.size = size;
@@ -252,56 +255,35 @@ fn fade(alpha: f32, shown: bool, animate: bool, elapsed: f32) -> f32 {
     }
 }
 
-/// What of the player's state shows in the controls, to draw them again when it changes.
-#[derive(Default, PartialEq)]
-struct Appearance {
-    kind: Kind,
-    /// Fifths of a second.
-    position: i64,
-    duration: Option<f64>,
-    stopped: bool,
-    message: String,
-    said: Vec<Arc<Text>>,
-    tracks: bool,
+/// Whether two moments of playback look the same. The place in the file only shows in the controls,
+/// as seconds and as pixels of the seek bar, which is at most `across` pixels long.
+fn same_look(one: &Playback, other: &Playback, controls: bool, across: u32) -> bool {
+    let place = |playback: &Playback| {
+        let bar = playback
+            .duration
+            .map(|duration| (playback.position / duration * f64::from(across)) as i64);
+
+        (playback.position as i64, bar)
+    };
+
+    one.kind == other.kind
+        && one.duration == other.duration
+        && one.failed == other.failed
+        && one.tracks == other.tracks
+        && one.message == other.message
+        && one.said == other.said
+        && (one.kind == Kind::Empty || Arc::ptr_eq(&one.tags, &other.tags))
+        && (!controls || one.stopped == other.stopped && place(one) == place(other))
 }
 
-impl Appearance {
-    fn new(playback: &Playback, controls: bool) -> Appearance {
-        Appearance {
-            kind: playback.kind,
-            position: if controls {
-                (playback.position * 5.0) as i64
-            } else {
-                0
-            },
-            duration: playback.duration,
-            stopped: controls && playback.stopped,
-            message: playback.message.clone(),
-            said: playback.said.clone(),
-            tracks: playback.tracks,
-        }
-    }
-}
-
-/// What is drawn besides the picture.
-struct Scene<'a> {
-    view: &'a View,
-    playback: &'a Playback,
-    layout: &'a Layout,
-    /// How solid the controls of a video are.
-    controls: f32,
-}
-
-impl Scene<'_> {
-    /// A video without controls, message, subtitles or list is only its picture.
-    fn is_empty(&self) -> bool {
-        matches!(self.playback.kind, Kind::Video | Kind::Opening)
-            && self.controls <= 0.0
-            && self.playback.message.is_empty()
-            && self.playback.said.is_empty()
-            && self.view.label.is_none()
-            && self.layout.list.is_none()
-    }
+/// A video without controls, message, subtitles or list is only its picture.
+fn only_picture(scene: &Scene) -> bool {
+    matches!(scene.playback.kind, Kind::Video | Kind::Opening)
+        && scene.controls <= 0.0
+        && scene.playback.message.is_empty()
+        && scene.playback.said.is_empty()
+        && scene.view.label.is_none()
+        && scene.layout.list.is_none()
 }
 
 struct Screen<'a> {
@@ -417,21 +399,13 @@ impl<'a> Screen<'a> {
             ..Report::default()
         };
 
-        if !scene.is_empty() {
+        if !only_picture(scene) {
             if self.painter.is_none() {
                 self.painter = Some(Painter::new(self.gpu)?);
             }
 
             let painter = self.painter.as_mut().unwrap();
-            report = painter.draw(
-                &back_buffer,
-                dpi,
-                scene.view,
-                scene.playback,
-                scene.layout,
-                scene.controls,
-                drawn,
-            )?;
+            report = painter.draw(&back_buffer, dpi, scene, drawn)?;
         } else if drawn.is_none() {
             // SAFETY: the view is made for this buffer and released at the end of this block.
             unsafe {
@@ -460,6 +434,19 @@ struct Sent {
     duration: f64,
     /// For the first picture after a seek or after opening: the target.
     first: Option<f64>,
+}
+
+impl Sent {
+    /// What is known of a picture before it is presented.
+    fn new(picture: &Picture, first: Option<f64>) -> Sent {
+        Sent {
+            count: 0,
+            at: 0,
+            picture: picture.time(),
+            duration: picture.duration(),
+            first,
+        }
+    }
 }
 
 /// A presented picture with the moment that it reached the screen.
@@ -507,10 +494,6 @@ struct Display {
 }
 
 impl Display {
-    fn lead(&self) -> f64 {
-        self.delay
-    }
-
     /// Returns what reached the screen since the last call. A display that does not report is given
     /// up on after a second, and the present call plus the usual delay stands in.
     fn shown(&mut self, chain: &IDXGISwapChain1) -> Vec<Reached> {
@@ -597,14 +580,155 @@ impl Display {
     }
 }
 
-/// What is known of a picture before it is presented.
-fn sent((picture, first): (&Picture, Option<f64>)) -> Sent {
-    Sent {
-        count: 0,
-        at: 0,
-        picture: picture.time(),
-        duration: picture.duration(),
-        first,
+/// What the render thread knows of the file that plays.
+#[derive(Default)]
+struct Playing {
+    shared: Option<Arc<Shared>>,
+    /// The picture on the screen.
+    picture: Option<Picture>,
+    /// The seek that it belongs to.
+    serial: u64,
+    /// The first picture after that seek was taken. It is shown at once, also while paused.
+    first_taken: bool,
+    /// The latest running clock of this position, and the pictures that wait for one.
+    ran: Option<Clock>,
+    reached: Vec<Reached>,
+    /// Whether the file was known, over and failed when the window was last told, and how much was
+    /// known of its tracks.
+    told: (bool, bool, bool, u64),
+}
+
+/// What one look at the player's state asks of the render thread.
+#[derive(Default)]
+struct Turn {
+    seen: Playback,
+    /// The picture on the screen is another one now.
+    changed: bool,
+    /// What is to be written down of it, unless it was stepped to.
+    sent: Option<Sent>,
+    /// The next picture is due soon.
+    soon: bool,
+    /// How long to wait for something to do. None is until the wake event.
+    limit: Option<Duration>,
+    keep_awake: EXECUTION_STATE,
+}
+
+impl Playing {
+    /// Takes the picture that is due, and tells the window what became known.
+    fn turn(&mut self, display: &mut Display, chain: &IDXGISwapChain1, window: HWND) -> Turn {
+        let mut turn = Turn::default();
+        let Some(shared) = &self.shared else {
+            return turn;
+        };
+
+        self.reached.extend(display.shown(chain));
+        let mut state = shared.state();
+
+        if state.serial != self.serial {
+            // What was shown before the seek belongs to the clock of before.
+            record(&mut state, &mut self.reached, self.ran.take());
+            self.serial = state.serial;
+            self.first_taken = false;
+            self.reached.clear();
+            display.sent.clear();
+        }
+
+        // The sound waits for this.
+        if self
+            .reached
+            .iter()
+            .any(|reached| reached.sent.first.is_some())
+        {
+            state.picture_visible = true;
+            shared.audio_wake.set();
+        }
+
+        let clock = state.clock;
+
+        if clock.running {
+            self.ran = Some(clock);
+        }
+
+        record(&mut state, &mut self.reached, self.ran);
+        let now = clock.at(sys::now());
+        let due = now + display.delay * clock.speed;
+
+        if !self.first_taken && !state.pictures.is_empty() {
+            self.picture = state.pictures.pop_front();
+            let target = Some(state.target);
+            turn.sent = self.picture.as_ref().map(|first| Sent::new(first, target));
+            turn.changed = true;
+            self.first_taken = true;
+        } else if state.step > 0 && state.paused && !state.pictures.is_empty() {
+            self.picture = state.pictures.pop_front();
+            turn.changed = true;
+            state.step -= 1;
+            state.stepped = true;
+            state.clock = Clock::stopped(self.picture.as_ref().map_or(now, Picture::time));
+        } else if clock.running {
+            while state.pictures.len() >= 2 && state.pictures[1].time() <= due {
+                state.pictures.pop_front();
+                state.dropped += 1;
+            }
+
+            if state
+                .pictures
+                .front()
+                .is_some_and(|next| next.time() <= due)
+            {
+                self.picture = state.pictures.pop_front();
+                turn.sent = self.picture.as_ref().map(|next| Sent::new(next, None));
+                turn.changed = true;
+            }
+        }
+
+        if let Some(picture) = &self.picture {
+            state.picture_time = picture.time();
+        }
+
+        let known = (
+            state.info.is_some(),
+            state.ended,
+            state.failed,
+            state.changes,
+        );
+
+        if known != self.told {
+            self.told = known;
+            post(window, STATE_CHANGED);
+        }
+
+        if !state.paused && !state.ended && !state.failed {
+            let has_video = state.info.is_some_and(|info| info.has_video);
+            turn.keep_awake = if has_video {
+                ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            } else {
+                ES_SYSTEM_REQUIRED
+            };
+            let next = state.pictures.front().filter(|_| clock.running);
+            let seconds = match next {
+                Some(next) => {
+                    let wait = (next.time() - due) / clock.speed;
+                    turn.soon = wait < SOON;
+                    wait.clamp(0.0005, 0.1)
+                }
+                // The position of music moves a few times a second.
+                None if clock.running && !has_video => 0.2,
+                None => 0.01,
+            };
+            turn.limit = Some(Duration::from_secs_f64(seconds));
+        }
+
+        // More steps than one wait, and their pictures are already there.
+        if state.step > 0 && !state.pictures.is_empty() {
+            turn.limit = Some(Duration::from_millis(1));
+        }
+
+        turn.seen = playback(&state);
+        drop(state);
+        shared.decode_wake.set();
+
+        turn
     }
 }
 
@@ -618,56 +742,43 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
         delay: 0.008,
         ..Display::default()
     };
-    let mut playing: Option<Arc<Shared>> = None;
+    let mut playing = Playing::default();
     let mut generation = 0;
-    let mut view = View::default();
-    let mut version = 0;
-    let mut current: Option<Picture> = None;
-    let mut serial = 0;
-    // The first picture after a seek is shown at once, also while paused.
-    let mut waiting_for_first = true;
-    // The latest running clock of this position, and the pictures that wait for one.
-    let mut ran: Option<Clock> = None;
-    let mut reached: Vec<Reached> = Vec::new();
-    let mut drawn = Appearance::default();
-    // The controls changed since they were last drawn.
+    let mut view: Arc<View> = Arc::default();
+    // What the controls were last drawn for, and whether they changed since.
+    let mut drawn = Playback::default();
     let mut stale = false;
     let mut alpha = 0.0;
     let mut faded = sys::now();
-    // Whether the file was known, over and failed when the window was last told, and how much
-    // was known of its tracks.
-    let mut told = (false, false, false, 0);
     let mut awake = EXECUTION_STATE(0);
 
     while !link.quit.load(Ordering::Relaxed) {
         let mut dirty = false;
+        let hidden;
 
         {
             let mut control = link.control();
 
             if control.generation != generation {
                 generation = control.generation;
-                playing = control.playing.clone();
-                current = None;
-                waiting_for_first = true;
-                serial = 0;
+                playing = Playing {
+                    shared: control.playing.clone(),
+                    ..Playing::default()
+                };
                 display.sent.clear();
-                ran = None;
-                reached.clear();
-                told = (false, false, false, 0);
                 dirty = true;
             }
 
-            if control.version != version {
-                version = control.version;
+            if !Arc::ptr_eq(&control.view, &view) {
                 view = control.view.clone();
                 stale = true;
             }
 
             dirty |= std::mem::take(&mut control.redraw) || control.dpi != dpi;
             dpi = control.dpi;
+            hidden = control.size.0 == 0 || control.size.1 == 0;
 
-            if control.size != size && control.size.0 > 0 && control.size.1 > 0 {
+            if control.size != size && !hidden {
                 size = control.size;
                 drop(control);
                 screen.resize(size)?;
@@ -675,127 +786,17 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
             }
         }
 
-        let mut limit = None;
-        let mut new_picture = None;
-        let mut seen = Playback::default();
-        let mut soon = false;
-        let mut keep_awake = EXECUTION_STATE(0);
+        let mut turn = playing.turn(&mut display, &screen.chain, target.window);
+        dirty |= turn.changed;
 
-        if let Some(shared) = &playing {
-            reached.extend(display.shown(&screen.chain));
-            let mut state = shared.state();
-
-            if state.serial != serial {
-                // What was shown before the seek belongs to the clock of before.
-                record(&mut state, &mut reached, ran.take());
-                serial = state.serial;
-                waiting_for_first = true;
-                reached.clear();
-                display.sent.clear();
-            }
-
-            // The sound waits for this.
-            if reached.iter().any(|reached| reached.sent.first.is_some()) {
-                state.picture_visible = true;
-                shared.audio_wake.set();
-            }
-
-            let clock = state.clock;
-
-            if clock.running {
-                ran = Some(clock);
-            }
-
-            record(&mut state, &mut reached, ran);
-            let now = clock.at(sys::now());
-            let due = now + display.lead() * clock.speed;
-
-            if waiting_for_first && !state.pictures.is_empty() {
-                current = state.pictures.pop_front();
-                new_picture = current
-                    .as_ref()
-                    .map(|first| (first, Some(state.target)))
-                    .map(sent);
-                waiting_for_first = false;
-                dirty = true;
-            } else if state.step > 0 && state.paused && !state.pictures.is_empty() {
-                current = state.pictures.pop_front();
-                state.step -= 1;
-                state.stepped = true;
-                state.clock = Clock::stopped(current.as_ref().map_or(now, Picture::time));
-                dirty = true;
-            } else if clock.running {
-                while state.pictures.len() >= 2 && state.pictures[1].time() <= due {
-                    state.pictures.pop_front();
-                    state.dropped += 1;
-                }
-
-                if state
-                    .pictures
-                    .front()
-                    .is_some_and(|next| next.time() <= due)
-                {
-                    current = state.pictures.pop_front();
-                    new_picture = current.as_ref().map(|next| (next, None)).map(sent);
-                    dirty = true;
-                }
-            }
-
-            if let Some(picture) = &current {
-                state.picture_time = picture.time();
-            }
-
-            seen = playback(&state);
-            let has_video = state.info.is_some_and(|info| info.has_video);
-            let known = (
-                state.info.is_some(),
-                state.ended,
-                state.failed,
-                state.changes,
-            );
-
-            if known != told {
-                told = known;
-                post(target.window, STATE_CHANGED);
-            }
-
-            if !state.paused && !state.ended && !state.failed {
-                keep_awake = if has_video {
-                    ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-                } else {
-                    ES_SYSTEM_REQUIRED
-                };
-                let next = state.pictures.front().filter(|_| clock.running);
-                let seconds = match next {
-                    Some(next) => {
-                        let wait = (next.time() - due) / clock.speed;
-                        soon = wait < SOON;
-                        wait.clamp(0.0005, 0.1)
-                    }
-                    // The position of music moves a few times a second.
-                    None if clock.running && !has_video => 0.2,
-                    None => 0.01,
-                };
-                limit = Some(Duration::from_secs_f64(seconds));
-            }
-
-            // More steps than one wait, and their pictures are already there.
-            if state.step > 0 && !state.pictures.is_empty() {
-                limit = Some(Duration::from_millis(1));
-            }
-
-            drop(state);
-            shared.decode_wake.set();
-        }
-
-        if keep_awake != awake {
-            awake = keep_awake;
+        if turn.keep_awake != awake {
+            awake = turn.keep_awake;
             // SAFETY: sets a flag of this thread.
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS | keep_awake) };
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | awake) };
         }
 
         let now = sys::now();
-        let video = matches!(seen.kind, Kind::Video | Kind::Opening);
+        let video = matches!(turn.seen.kind, Kind::Video | Kind::Opening);
         let before = alpha;
         alpha = fade(
             alpha,
@@ -808,41 +809,55 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
 
         if fading {
             let frame = Duration::from_millis(5);
-            limit = Some(limit.map_or(frame, |limit| limit.min(frame)));
+            turn.limit = Some(turn.limit.map_or(frame, |limit| limit.min(frame)));
         }
 
         let controls = !video || alpha > 0.0;
-        let appearance = Appearance::new(&seen, controls);
-        stale |= appearance != drawn || (video && alpha != before);
+        stale |= !same_look(&turn.seen, &drawn, controls, size.0) || (video && alpha != before);
 
-        if dirty || (stale && !soon) {
-            let shape = Shape {
+        if hidden {
+            // Drawn once the window is back. Until then the sound must not wait for a first
+            // picture, and a graphics card that is gone must still be noticed.
+            stale |= dirty;
+
+            if let Some(sent) = turn.sent {
+                // SAFETY: the device is live. It only reports whether the driver dropped it.
+                unsafe { target.gpu.device.GetDeviceRemovedReason()? };
+                playing.reached.push(Reached {
+                    sent,
+                    at: now,
+                    from_display: false,
+                    on_screen: false,
+                });
+            }
+        } else if dirty || (stale && !turn.soon) {
+            let layout = layout::layout(&Shape {
                 width: size.0 as f32 * 96.0 / dpi,
                 height: size.1 as f32 * 96.0 / dpi,
-                kind: seen.kind,
-                duration: seen.duration,
+                kind: turn.seen.kind,
+                duration: turn.seen.duration,
                 list: view.list,
                 full_screen: view.full_screen,
-                tracks: seen.tracks,
+                tracks: turn.seen.tracks,
                 recent: view.recent.len(),
                 update: view.update.is_some(),
-            };
-            let layout = layout::layout(&shape);
+            });
             let scene = Scene {
                 view: &view,
-                playback: &seen,
+                playback: &turn.seen,
                 layout: &layout,
                 controls: alpha,
             };
 
-            let report = match screen.present(current.as_ref(), &scene, dpi) {
+            let report = match screen.present(playing.picture.as_ref(), &scene, dpi) {
                 Ok(report) => report,
                 Err(error) => {
-                    // SAFETY: the device is live. It only reports whether the driver dropped it.
+                    // SAFETY: as above.
                     unsafe { target.gpu.device.GetDeviceRemovedReason()? };
 
                     // The device is fine, so it is this picture that it cannot draw. Sound goes on.
-                    let Some(shared) = playing.as_ref().filter(|_| current.take().is_some()) else {
+                    let shown = playing.picture.take();
+                    let Some(shared) = playing.shared.as_ref().filter(|_| shown.is_some()) else {
                         return Err(error);
                     };
                     shared.state().message = Some("The picture cannot be shown".into());
@@ -850,33 +865,38 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 }
             };
 
-            drawn = appearance;
+            drawn = turn.seen;
             stale = false;
             link.control().drawn = Drawn {
                 generation,
-                serial,
-                picture: current
+                serial: playing.serial,
+                picture: playing
+                    .picture
                     .as_ref()
-                    .filter(|_| !waiting_for_first)
+                    .filter(|_| playing.first_taken)
                     .map(Picture::time),
                 controls: alpha,
                 scroll: view.scroll,
                 report,
             };
 
-            if let Some(mut picture) = new_picture {
-                picture.at = sys::now();
+            if let Some(mut sent) = turn.sent {
+                sent.at = sys::now();
                 // SAFETY: the swap chain is live.
-                picture.count = unsafe { screen.chain.GetLastPresentCount()? };
-                display.sent.push(picture);
+                sent.count = unsafe { screen.chain.GetLastPresentCount()? };
+                display.sent.push(sent);
             }
 
-            if let Some(shared) = playing.as_ref().filter(|_| !drawn.message.is_empty()) {
+            if let Some(shared) = playing
+                .shared
+                .as_ref()
+                .filter(|_| !drawn.message.is_empty())
+            {
                 shared.state().presented = Some(drawn.message.clone());
             }
         }
 
-        timer.wait(&link.wake, limit);
+        timer.wait(&link.wake, turn.limit);
     }
 
     Ok(())
@@ -972,6 +992,32 @@ mod tests {
         let shown = state.shown.unwrap();
         assert!(reached.is_empty());
         assert_eq!((shown[0].first, shown[0].sound), (Some(10.0), 10.0));
+    }
+
+    #[test]
+    fn a_moment_that_looks_like_the_last_is_not_drawn_again() {
+        let tags = Arc::default();
+        let at = |position| Playback {
+            kind: Kind::Music,
+            duration: Some(3600.0),
+            position,
+            tags: Arc::clone(&tags),
+            ..Playback::default()
+        };
+        let same = |other: &Playback, controls| same_look(&at(10.1), other, controls, 720);
+
+        // The bar moves by a pixel every 5 s, and the clock by a second.
+        assert!(same(&at(10.9), true));
+        assert!(!same(&at(11.0), true));
+        assert!(same(&at(500.0), false));
+        let paused = Playback {
+            stopped: true,
+            ..at(10.1)
+        };
+        assert!(!same(&paused, true));
+
+        let empty = Playback::default;
+        assert!(same_look(&empty(), &empty(), true, 720));
     }
 
     #[test]

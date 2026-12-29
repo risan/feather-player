@@ -4,6 +4,7 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 
 use super::App;
 use crate::layout::{self, Kind, Layout, MenuKind, Part, Rect, SPEEDS};
+use crate::render::{Drawn, Renderer};
 
 /// The number of a part, as `drive.ps1` knows it.
 fn number(part: Part) -> isize {
@@ -35,17 +36,15 @@ impl App {
     fn choice_rectangle(&self, layout: &Layout, kind: MenuKind, index: usize) -> Option<Rect> {
         match kind {
             MenuKind::Speed => {
-                let menu = layout::menu(layout.part(Part::Speed)?, layout.stage.bottom);
+                let menu = layout.speed_menu()?;
 
                 (index < SPEEDS.len()).then(|| layout::menu_item(menu, index))
             }
             MenuKind::Tracks => {
-                let rows = self.rows();
-                let menu =
-                    layout::tracks_menu(layout.part(Part::Tracks)?, layout.stage.bottom, &rows);
-                let scroll = self.ui.borrow().menu_scroll;
-                let row =
-                    (index < rows.len()).then(|| layout::tracks_row(menu, &rows, index, scroll))?;
+                let ui = self.ui.borrow();
+                let menu = layout.tracks_menu(&ui.rows)?;
+                let row = (index < ui.rows.len())
+                    .then(|| layout::tracks_row(menu, &ui.rows, index, ui.menu_scroll))?;
                 let view = layout::tracks_view(menu);
 
                 (row.top >= view.top - 0.5 && row.bottom <= view.bottom + 0.5).then_some(row)
@@ -71,38 +70,38 @@ impl App {
         rect.map_or(0, |rect| self.pixels(rect))
     }
 
+    /// What the latest present drew of the file that plays now.
+    fn drawn(&self) -> Drawn {
+        let renderer = self.renderer.borrow();
+
+        renderer
+            .as_ref()
+            .and_then(Renderer::drawn)
+            .unwrap_or_default()
+    }
+
     /// Words that the latest present drew: the subtitle (0), the tracks menu (1), the recent files
     /// (2), the label (3) or the update button (4).
     fn drawn_text(&self, which: usize) -> String {
-        let drawn = self
-            .renderer
-            .borrow()
-            .as_ref()
-            .and_then(|renderer| renderer.drawn())
-            .unwrap_or_default();
+        let report = self.drawn().report;
 
         match which {
-            0 => drawn.report.subtitle,
-            1 => drawn.report.menu,
-            2 => drawn.report.recent,
-            4 => drawn.report.update,
-            _ => drawn.report.label,
+            0 => report.subtitle.to_string(),
+            1 => report.menu,
+            2 => report.recent,
+            4 => report.update,
+            _ => report.label,
         }
     }
 
     /// Where the latest present drew the subtitle (0) and the picture (1), in client pixels.
     fn drawn_box(&self, which: isize) -> isize {
-        let drawn = self
-            .renderer
-            .borrow()
-            .as_ref()
-            .and_then(|renderer| renderer.drawn())
-            .unwrap_or_default();
+        let report = self.drawn().report;
 
         match which {
-            0 if drawn.report.subtitle.is_empty() => 0,
-            0 => self.pixels(drawn.report.subtitle_box),
-            _ => self.pixels(drawn.report.picture),
+            0 if report.subtitle.is_empty() => 0,
+            0 => self.pixels(report.subtitle_box),
+            _ => self.pixels(report.picture),
         }
     }
 
@@ -133,9 +132,11 @@ impl App {
         }
 
         let (kind, duration) = self.playing();
+        let drawn = self.drawn();
         let mut position = 0.0;
         let mut picture = 0.0;
         let mut flags = 0;
+        let (mut gain, mut presented, mut running, mut picture_drawn) = (0.0, false, false, -1);
 
         if let Some(session) = self.session.borrow().as_ref() {
             let state = session.shared.state();
@@ -143,6 +144,13 @@ impl App {
             picture = state.picture_time;
             flags |= isize::from(state.paused) | isize::from(state.ended) << 1;
             flags |= isize::from(state.message.is_some()) << 8;
+            gain = state.gain;
+            presented = state.message.is_some() && state.presented == state.message;
+            running = state.clock.running;
+
+            if let Some(time) = drawn.picture.filter(|_| drawn.serial == state.serial) {
+                picture_drawn = (time * 1000.0).round() as isize;
+            }
         }
 
         let ui = self.ui.borrow();
@@ -155,24 +163,6 @@ impl App {
             | isize::from(ui.time_left) << 9
             | isize::from(self.maximized()) << 10;
         let playlist = self.playlist.borrow();
-        let drawn = self
-            .renderer
-            .borrow()
-            .as_ref()
-            .and_then(|renderer| renderer.drawn())
-            .unwrap_or_default();
-        let (mut gain, mut presented, mut running, mut picture_drawn) = (0.0, false, false, -1);
-
-        if let Some(session) = self.session.borrow().as_ref() {
-            let state = session.shared.state();
-            gain = state.gain;
-            presented = state.message.is_some() && state.presented == state.message;
-            running = state.clock.running;
-
-            if let Some(time) = drawn.picture.filter(|_| drawn.serial == state.serial) {
-                picture_drawn = (time * 1000.0).round() as isize;
-            }
-        }
 
         LRESULT(match what.0 {
             1 => (position * 1000.0).round() as isize,

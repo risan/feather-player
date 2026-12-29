@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
@@ -174,30 +174,7 @@ pub struct MenuState {
     pub daily: bool,
 }
 
-/// What the items of the menu do, by their number less one. None is "Show in Explorer".
-fn commands() -> Vec<Option<Command>> {
-    let mut commands = vec![
-        Some(Command::Open),
-        Some(Command::TogglePlay),
-        Some(Command::Previous),
-        Some(Command::Next),
-        Some(Command::List),
-        Some(Command::FullScreen),
-        None,
-    ];
-    commands.extend(SPEEDS.map(|speed| Some(Command::Speed(speed))));
-
-    commands
-}
-
-/// The number of the first track in the right click menu: it and the next ones are rows of
-/// `MenuState::tracks`.
-const TRACK: usize = 100;
-/// The numbers of the items about updates.
-const UPDATE: usize = 50;
-const CHECK: usize = 51;
-const DAILY: usize = 52;
-
+/// What an item of the right click menu does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Chosen {
     Command(Command),
@@ -209,44 +186,50 @@ pub enum Chosen {
     CheckDaily,
 }
 
-fn append(menu: HMENU, id: usize, text: &str, enabled: bool, checked: bool) -> Result<()> {
-    let mut flags = MF_STRING;
+/// What the items of a menu and of its submenus do. The number of an item is its place here, from 1.
+struct Items<T>(Vec<T>);
 
-    if !enabled {
-        flags |= MF_GRAYED;
+impl<T> Items<T> {
+    fn add(
+        &mut self,
+        menu: HMENU,
+        text: &str,
+        does: T,
+        enabled: bool,
+        checked: bool,
+    ) -> Result<()> {
+        let mut flags = MF_STRING;
+
+        if !enabled {
+            flags |= MF_GRAYED;
+        }
+
+        if checked {
+            flags |= MF_CHECKED;
+        }
+
+        self.0.push(does);
+        // SAFETY: the menu is live and the text is copied.
+        unsafe { AppendMenuW(menu, flags, self.0.len(), &HSTRING::from(text)) }
     }
-
-    if checked {
-        flags |= MF_CHECKED;
-    }
-
-    // SAFETY: the menu is live and the text is copied.
-    unsafe { AppendMenuW(menu, flags, id, &HSTRING::from(text)) }
 }
 
-/// Adds the submenu of the speeds, which belongs to `menu` once it is there, and until then to
-/// this function.
-fn append_speeds(menu: HMENU, state: &MenuState) -> Result<()> {
+fn separate(menu: HMENU) -> Result<()> {
+    // SAFETY: the menu is live.
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) }
+}
+
+/// Adds a submenu that `fill` fills. It belongs to `menu` once it is there, and until then to this
+/// function.
+fn add_submenu(menu: HMENU, title: &str, fill: impl FnOnce(HMENU) -> Result<()>) -> Result<()> {
     // SAFETY: both menus are live, and the submenu is destroyed when `menu` does not take it.
     unsafe {
-        let speeds = CreatePopupMenu()?;
-        let added = SPEEDS
-            .into_iter()
-            .enumerate()
-            .try_for_each(|(index, speed)| {
-                let checked = speed == state.speed;
-                append(
-                    speeds,
-                    8 + index,
-                    &speed_text(speed),
-                    state.playable,
-                    checked,
-                )
-            })
-            .and_then(|()| AppendMenuW(menu, MF_POPUP, speeds.0 as usize, w!("Speed\t[ ]")));
+        let submenu = CreatePopupMenu()?;
+        let added = fill(submenu)
+            .and_then(|()| AppendMenuW(menu, MF_POPUP, submenu.0 as usize, &HSTRING::from(title)));
 
         if added.is_err() {
-            DestroyMenu(speeds).ok();
+            DestroyMenu(submenu).ok();
         }
 
         added
@@ -254,93 +237,142 @@ fn append_speeds(menu: HMENU, state: &MenuState) -> Result<()> {
 }
 
 /// Adds one submenu for the sound tracks and one for the subtitles, when the file has them.
-fn append_tracks(menu: HMENU, state: &MenuState) -> Result<()> {
-    let mut title = None;
-    let mut items: Vec<(usize, &str, bool, bool)> = Vec::new();
-    let end = Row::Separator;
+fn add_tracks(items: &mut Items<Chosen>, menu: HMENU, tracks: &[Row]) -> Result<()> {
+    for group in tracks.split(|row| *row == Row::Separator) {
+        let Some((Row::Heading(name), rows)) = group.split_first() else {
+            continue;
+        };
+        let key = if *name == "Sound" { "A" } else { "S" };
 
-    // A separator ends each group of rows, so one more ends the last.
-    for (index, row) in state.tracks.iter().chain([&end]).enumerate() {
-        match row {
-            Row::Heading(name) => title = Some(*name),
-            Row::Item {
-                text, on, enabled, ..
-            } => items.push((TRACK + index, text, *enabled, *on)),
-            Row::Separator => {
-                let Some(title) = title.take() else {
-                    continue;
-                };
-                let key = if title == "Sound" { "A" } else { "S" };
-                let label = HSTRING::from(format!("{title}\t{key}"));
-
-                // SAFETY: both menus are live, and the submenu is destroyed when `menu` does not
-                // take it.
-                unsafe {
-                    let submenu = CreatePopupMenu()?;
-                    let added = items
-                        .drain(..)
-                        .try_for_each(|(id, text, enabled, on)| {
-                            append(submenu, id, text, enabled, on)
-                        })
-                        .and_then(|()| AppendMenuW(menu, MF_POPUP, submenu.0 as usize, &label));
-
-                    if added.is_err() {
-                        DestroyMenu(submenu).ok();
-                        return added;
-                    }
+        add_submenu(menu, &format!("{name}\t{key}"), |submenu| {
+            for row in rows {
+                if let Row::Item {
+                    text,
+                    action,
+                    on,
+                    enabled,
+                } = row
+                {
+                    items.add(submenu, text, Chosen::Track(*action), *enabled, *on)?;
                 }
             }
-        }
+
+            Ok(())
+        })?;
     }
 
     Ok(())
 }
 
-fn fill(menu: HMENU, state: &MenuState) -> Result<()> {
+fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()> {
     let play = if state.playing { "Pause" } else { "Play" };
     let full = if state.full_screen {
         "Leave full screen"
     } else {
         "Full screen"
     };
+    let command = Chosen::Command;
+    let playable = state.playable;
 
-    // SAFETY: the menus are live. The submenu belongs to the menu once it is appended.
-    unsafe {
-        append(menu, 1, "Open\u{2026}\tCtrl+O", true, false)?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        append(menu, 2, &format!("{play}\tSpace"), state.playable, false)?;
-        append(menu, 3, "Previous\tP", state.previous, false)?;
-        append(menu, 4, "Next\tN", state.next, false)?;
-        append_speeds(menu, state)?;
-        append_tracks(menu, state)?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        append(menu, 5, "Files in this folder\tL", state.file, state.list)?;
-        append(menu, 6, &format!("{full}\tF"), state.video, false)?;
-        append(menu, 7, "Show in Explorer", state.file, false)?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+    items.add(
+        menu,
+        "Open\u{2026}\tCtrl+O",
+        command(Command::Open),
+        true,
+        false,
+    )?;
+    separate(menu)?;
+    items.add(
+        menu,
+        &format!("{play}\tSpace"),
+        command(Command::TogglePlay),
+        playable,
+        false,
+    )?;
+    items.add(
+        menu,
+        "Previous\tP",
+        command(Command::Previous),
+        state.previous,
+        false,
+    )?;
+    items.add(menu, "Next\tN", command(Command::Next), state.next, false)?;
+    add_submenu(menu, "Speed\t[ ]", |speeds| {
+        SPEEDS.into_iter().try_for_each(|speed| {
+            let on = speed == state.speed;
+            items.add(
+                speeds,
+                &speed_text(speed),
+                command(Command::Speed(speed)),
+                playable,
+                on,
+            )
+        })
+    })?;
+    add_tracks(items, menu, &state.tracks)?;
+    separate(menu)?;
+    items.add(
+        menu,
+        "Files in this folder\tL",
+        command(Command::List),
+        state.file,
+        state.list,
+    )?;
+    items.add(
+        menu,
+        &format!("{full}\tF"),
+        command(Command::FullScreen),
+        state.video,
+        false,
+    )?;
+    items.add(
+        menu,
+        "Show in Explorer",
+        Chosen::ShowInExplorer,
+        state.file,
+        false,
+    )?;
+    separate(menu)?;
 
-        if let Some((words, usable)) = &state.update {
-            append(menu, UPDATE, words, *usable, false)?;
-        }
-
-        append(menu, CHECK, "Check for updates", state.can_check, false)?;
-        append(menu, DAILY, "Check for updates daily", true, state.daily)
+    if let Some((words, usable)) = &state.update {
+        items.add(menu, words, Chosen::Update, *usable, false)?;
     }
+
+    items.add(
+        menu,
+        "Check for updates",
+        Chosen::CheckForUpdates,
+        state.can_check,
+        false,
+    )?;
+    items.add(
+        menu,
+        "Check for updates daily",
+        Chosen::CheckDaily,
+        true,
+        state.daily,
+    )
 }
 
-/// Shows the menu at a point of the screen, and waits until it is closed.
-pub fn context_menu(window: HWND, x: i32, y: i32, state: &MenuState) -> Option<Chosen> {
-    // SAFETY: the menu is destroyed below, with its submenu.
-    let menu = unsafe { CreatePopupMenu() }.ok()?;
-    let filled = fill(menu, state);
-    // SAFETY: the window is live. With TPM_RETURNCMD the number of the chosen item is returned.
+/// Shows a menu at a point of the screen, waits until it is closed, and returns what the chosen item
+/// does.
+fn pick<T: Copy>(
+    window: HWND,
+    point: POINT,
+    fill: impl FnOnce(&mut Items<T>, HMENU) -> Result<()>,
+) -> Option<T> {
+    let mut items = Items(Vec::new());
+
+    // SAFETY: the menu is destroyed here with its submenus, and the window is live. With
+    // TPM_RETURNCMD the number of the chosen item is returned, or 0.
     let chosen = unsafe {
-        let chosen = filled.ok().map(|()| {
+        let menu = CreatePopupMenu().ok()?;
+        let chosen = fill(&mut items, menu).ok().map(|()| {
             TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                x,
-                y,
+                point.x,
+                point.y,
                 None,
                 window,
                 None,
@@ -349,26 +381,15 @@ pub fn context_menu(window: HWND, x: i32, y: i32, state: &MenuState) -> Option<C
         });
         DestroyMenu(menu).ok();
 
-        chosen
+        usize::try_from(chosen?).ok()?
     };
-    let id = usize::try_from(chosen?).ok()?;
 
-    if id >= TRACK {
-        return match state.tracks.get(id - TRACK)? {
-            Row::Item { action, .. } => Some(Chosen::Track(*action)),
-            _ => None,
-        };
-    }
+    items.0.get(chosen.checked_sub(1)?).copied()
+}
 
-    Some(match id {
-        UPDATE => Chosen::Update,
-        CHECK => Chosen::CheckForUpdates,
-        DAILY => Chosen::CheckDaily,
-        _ => match commands().get(id.checked_sub(1)?)? {
-            Some(command) => Chosen::Command(*command),
-            None => Chosen::ShowInExplorer,
-        },
-    })
+/// The menu of a right click.
+pub fn context_menu(window: HWND, point: POINT, state: &MenuState) -> Option<Chosen> {
+    pick(window, point, |items, menu| fill(items, menu, state))
 }
 
 /// What the right click menu of a recent file does.
@@ -378,35 +399,17 @@ pub enum RecentChoice {
     Clear,
 }
 
-pub fn recent_menu(window: HWND, x: i32, y: i32) -> Option<RecentChoice> {
-    // SAFETY: the menu is destroyed below. The window is live, and with TPM_RETURNCMD the number of
-    // the chosen item is returned.
-    let chosen = unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        let filled = append(menu, 1, "Remove from the list", true, false)
-            .and_then(|()| append(menu, 2, "Clear the list", true, false));
-        let chosen = filled.ok().map(|()| {
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                x,
-                y,
-                None,
-                window,
-                None,
-            )
-            .0
-        });
-        DestroyMenu(menu).ok();
-
-        chosen
-    };
-
-    match chosen? {
-        1 => Some(RecentChoice::Remove),
-        2 => Some(RecentChoice::Clear),
-        _ => None,
-    }
+pub fn recent_menu(window: HWND, point: POINT) -> Option<RecentChoice> {
+    pick(window, point, |items, menu| {
+        items.add(
+            menu,
+            "Remove from the list",
+            RecentChoice::Remove,
+            true,
+            false,
+        )?;
+        items.add(menu, "Clear the list", RecentChoice::Clear, true, false)
+    })
 }
 
 #[cfg(test)]
@@ -417,6 +420,33 @@ mod tests {
 
     #[test]
     fn a_submenu_that_cannot_be_added_is_not_left_behind() {
+        // SAFETY: a plain query of this process.
+        let menus = || unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) };
+        // No menu takes it.
+        let add = || {
+            add_submenu(HMENU::default(), "Speed", |menu| {
+                Items(Vec::new()).add(menu, "1", (), true, false)
+            })
+        };
+        // Loads what menus need.
+        assert!(add().is_err());
+        let before = menus();
+
+        for _ in 0..100 {
+            assert!(add().is_err());
+        }
+
+        assert!(menus() < before + 10, "{before} -> {}", menus());
+    }
+
+    #[test]
+    fn each_item_of_the_menu_does_what_it_says() {
+        let item = |text: &str, action| Row::Item {
+            text: text.into(),
+            action,
+            on: false,
+            enabled: true,
+        };
         let state = MenuState {
             file: true,
             playing: true,
@@ -427,21 +457,45 @@ mod tests {
             list: false,
             full_screen: false,
             speed: 1.0,
-            tracks: Vec::new(),
-            update: None,
+            tracks: vec![
+                Row::Heading("Sound"),
+                item("English", Action::Sound(0)),
+                Row::Separator,
+                Row::Heading("Subtitles"),
+                item("Off", Action::Subtitle(None)),
+            ],
+            update: Some(("Update to 0.2.0".into(), true)),
             can_check: true,
             daily: true,
         };
-        // SAFETY: a plain query of this process.
-        let menus = || unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) };
-        // Loads what menus need.
-        assert!(append_speeds(HMENU::default(), &state).is_err());
-        let before = menus();
+        let mut items = Items(Vec::new());
+        // SAFETY: the menu is destroyed below, and the buffer is writable.
+        let (menu, text) = unsafe {
+            let menu = CreatePopupMenu().unwrap();
 
-        for _ in 0..100 {
-            assert!(append_speeds(HMENU::default(), &state).is_err());
+            (menu, move |number: usize| {
+                let mut text = [0; 64];
+                let length = GetMenuStringW(menu, number as u32, Some(&mut text), MF_BYCOMMAND);
+
+                String::from_utf16_lossy(&text[..length as usize])
+            })
+        };
+        fill(&mut items, menu, &state).unwrap();
+
+        // Also those of the submenus.
+        for (words, does) in [
+            ("Pause\tSpace", Chosen::Command(Command::TogglePlay)),
+            ("1.25\u{d7}", Chosen::Command(Command::Speed(1.25))),
+            ("English", Chosen::Track(Action::Sound(0))),
+            ("Off", Chosen::Track(Action::Subtitle(None))),
+            ("Show in Explorer", Chosen::ShowInExplorer),
+            ("Update to 0.2.0", Chosen::Update),
+        ] {
+            let at = items.0.iter().position(|one| *one == does).unwrap();
+            assert_eq!(text(at + 1), words);
         }
 
-        assert!(menus() < before + 10, "{before} -> {}", menus());
+        // SAFETY: made above.
+        unsafe { DestroyMenu(menu).unwrap() };
     }
 }
