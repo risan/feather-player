@@ -20,9 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, Result};
 
-use crate::layout::{self, Kind, Layout, Rect, Shape};
+use crate::layout::{self, Kind, Rect, Shape};
 use crate::media::Picture;
-use crate::paint::{Painter, Playback, Report, View};
+use crate::paint::{Painter, Playback, Report, Scene, View};
 use crate::player::{Clock, Shared, Shown, State};
 use crate::subtitle::Text;
 use crate::sys::{self, Event, SECOND, Timer};
@@ -61,7 +61,7 @@ struct Control {
     playing: Option<Arc<Shared>>,
     /// Counts changes of `playing`.
     generation: u64,
-    view: View,
+    view: Arc<View>,
     /// Counts changes of `view`.
     version: u64,
     redraw: bool,
@@ -109,7 +109,7 @@ impl Renderer {
                 dpi,
                 playing: None,
                 generation: 0,
-                view: View::default(),
+                view: Arc::default(),
                 version: 0,
                 // The first view starts the drawing.
                 redraw: false,
@@ -147,7 +147,7 @@ impl Renderer {
 
     pub fn show(&self, view: View) {
         let mut control = self.link.control();
-        control.view = view;
+        control.view = Arc::new(view);
         control.version += 1;
         drop(control);
         self.link.wake.set();
@@ -283,15 +283,6 @@ impl Appearance {
     }
 }
 
-/// What is drawn besides the picture.
-struct Scene<'a> {
-    view: &'a View,
-    playback: &'a Playback,
-    layout: &'a Layout,
-    /// How solid the controls of a video are.
-    controls: f32,
-}
-
 impl Scene<'_> {
     /// A video without controls, message, subtitles or list is only its picture.
     fn is_empty(&self) -> bool {
@@ -423,15 +414,7 @@ impl<'a> Screen<'a> {
             }
 
             let painter = self.painter.as_mut().unwrap();
-            report = painter.draw(
-                &back_buffer,
-                dpi,
-                scene.view,
-                scene.playback,
-                scene.layout,
-                scene.controls,
-                drawn,
-            )?;
+            report = painter.draw(&back_buffer, dpi, scene, drawn)?;
         } else if drawn.is_none() {
             // SAFETY: the view is made for this buffer and released at the end of this block.
             unsafe {
@@ -620,7 +603,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
     };
     let mut playing: Option<Arc<Shared>> = None;
     let mut generation = 0;
-    let mut view = View::default();
+    let mut view: Arc<View> = Arc::default();
     let mut version = 0;
     let mut current: Option<Picture> = None;
     let mut serial = 0;

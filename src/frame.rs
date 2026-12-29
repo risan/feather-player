@@ -40,6 +40,14 @@ pub fn monitor(window: HWND) -> MONITORINFO {
     info
 }
 
+/// The point in the two halves of the parameter of a mouse message.
+pub fn point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lparam.0 as i16),
+        y: i32::from((lparam.0 >> 16) as i16),
+    }
+}
+
 /// The size of a window whose client area is `width` by `height` pixels: only the left, right and
 /// bottom resize edges are outside of it.
 pub fn outer(window: HWND, width: i32, height: i32) -> (i32, i32) {
@@ -100,10 +108,7 @@ fn leave_room_for_taskbar(window: HWND, area: &mut RECT) {
 
 /// Answers WM_NCHITTEST: which part of the window is under the mouse.
 pub fn hit(window: HWND, lparam: LPARAM, layout: &Layout, full_screen: bool) -> LRESULT {
-    let mut point = POINT {
-        x: i32::from(lparam.0 as i16),
-        y: i32::from((lparam.0 >> 16) as i16),
-    };
+    let mut point = point(lparam);
 
     if !full_screen {
         // SAFETY: passes the message on unchanged.
@@ -170,21 +175,83 @@ pub unsafe fn limits(window: HWND, lparam: LPARAM) {
     }
 }
 
-/// Where the window is when it is not maximized or full screen. `windowed` is its place before
-/// full screen.
-pub fn place(window: HWND, windowed: Option<WINDOWPLACEMENT>) -> Option<Place> {
-    let placement = match windowed {
-        Some(placement) => placement,
-        None => {
-            let mut placement = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: the structure carries its size.
-            unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
+fn placement(window: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure carries its size.
+    unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
 
-            placement
+    Some(placement)
+}
+
+/// The style and the place of a window before it filled the screen.
+#[derive(Clone, Copy)]
+pub struct Windowed {
+    style: isize,
+    placement: WINDOWPLACEMENT,
+}
+
+impl Windowed {
+    pub fn of(window: HWND) -> Option<Windowed> {
+        Some(Windowed {
+            // SAFETY: the window is live.
+            style: unsafe { GetWindowLongPtrW(window, GWL_STYLE) },
+            placement: placement(window)?,
+        })
+    }
+
+    /// Fills the screen with the window, which looked like this. It sends messages to the window.
+    pub fn fill_screen(&self, window: HWND) {
+        let area = monitor(window).rcMonitor;
+
+        // SAFETY: the window is live.
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                self.style & !(WS_OVERLAPPEDWINDOW.0 as isize),
+            );
+            SetWindowPos(
+                window,
+                Some(HWND_TOP),
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+                SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .ok();
         }
+    }
+
+    /// Makes the window what it was. It sends messages to the window.
+    pub fn restore(&self, window: HWND) {
+        // SAFETY: the window is live, and the structure carries its size.
+        unsafe {
+            SetWindowLongPtrW(window, GWL_STYLE, self.style);
+            SetWindowPlacement(window, &self.placement).ok();
+            SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .ok();
+        }
+    }
+}
+
+/// Where the window is when it is not maximized or full screen. `windowed` is how it was before
+/// full screen.
+pub fn place(window: HWND, windowed: Option<Windowed>) -> Option<Place> {
+    let placement = match windowed {
+        Some(windowed) => windowed.placement,
+        None => placement(window)?,
     };
     let area = placement.rcNormalPosition;
     let command = placement.showCmd;

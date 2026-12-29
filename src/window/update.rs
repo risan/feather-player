@@ -9,8 +9,9 @@ use windows::Win32::Foundation::{HANDLE, LPARAM, WAIT_FAILED, WAIT_TIMEOUT, WPAR
 use windows::Win32::System::Threading::{WaitForInputIdle, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use super::{App, HWND, SETTLE_TIMER, UPDATED};
+use super::{App, HWND, NOTICE, SETTLE_TIMER, UPDATED};
 use crate::memory::{self, Change, Store};
+use crate::player::Session;
 use crate::shell;
 use crate::update::{self, Answer, Version};
 
@@ -236,7 +237,7 @@ impl App {
             // A film whose controls are away is not disturbed, unless the user has just asked. The
             // button says that something went wrong, once it is seen.
             if let Some(text) = text.filter(|_| shown || task == Task::Asked) {
-                self.notify(text);
+                self.label(text, None, NOTICE);
             }
 
             if shown || !progress {
@@ -323,11 +324,11 @@ impl App {
             *self.store.borrow_mut() = Some(Store::open(folder).0);
         }
 
-        if let Some(session) = self.session.borrow().as_ref().filter(|_| stopped) {
-            session.toggle_pause();
+        if stopped {
+            self.with_session(Session::toggle_pause);
         }
 
-        self.notify("The new version could not be started".into());
+        self.label("The new version could not be started".into(), None, NOTICE);
     }
 
     /// Goes on where the program before this one was.
@@ -336,7 +337,7 @@ impl App {
             return;
         };
 
-        if let Some(session) = self.session.borrow().as_ref() {
+        self.with_session(|session| {
             if let Some(position) = resume.position {
                 session.seek_to(position);
             }
@@ -344,7 +345,7 @@ impl App {
             if resume.paused {
                 session.toggle_pause();
             }
-        }
+        });
     }
 }
 
