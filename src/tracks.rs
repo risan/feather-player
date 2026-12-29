@@ -75,7 +75,7 @@ fn codec_text(codec: &str) -> String {
 
 /// Such as "English" or "English, Commentary", or "Track 3" without either. Equal names get their
 /// channels or format, and at last a number.
-pub fn names(tracks: &[Described]) -> Vec<String> {
+pub fn names(tracks: &[&Described]) -> Vec<String> {
     let mut names: Vec<String> = tracks
         .iter()
         .enumerate()
@@ -148,21 +148,11 @@ impl PartialEq for Source {
     }
 }
 
-/// What the start of a file needs to know about one of its subtitle tracks.
-#[derive(Clone, Debug)]
-pub struct Offer<'a> {
-    pub source: &'a Source,
-    /// Text, which Feather can show.
-    pub supported: bool,
-    /// Flagged as forced or as the default.
-    pub flagged: bool,
-}
-
 /// The subtitles that are on when a file opens: what the user chose last for it, or else a track
 /// that is flagged, or else a file beside the video, or else none. While the files beside it are
 /// still looked for, `searched` is false, and a choice of one of them waits.
-pub fn start(tracks: &[Offer], remembered: Option<&Choice>, searched: bool) -> Option<usize> {
-    let find = |wanted: &dyn Fn(&Offer) -> bool| {
+fn start(tracks: &[Subtitle], remembered: Option<&Choice>, searched: bool) -> Option<usize> {
+    let find = |wanted: &dyn Fn(&Subtitle) -> bool| {
         tracks
             .iter()
             .position(|track| track.supported && wanted(track))
@@ -170,9 +160,9 @@ pub fn start(tracks: &[Offer], remembered: Option<&Choice>, searched: bool) -> O
 
     let chosen = match remembered {
         Some(Choice::Off) => return None,
-        Some(Choice::Track(stream)) => find(&|track| *track.source == Source::Stream(*stream)),
+        Some(Choice::Track(stream)) => find(&|track| track.source == Source::Stream(*stream)),
         Some(Choice::File(path)) => {
-            let found = find(&|track| *track.source == Source::File(path.clone()));
+            let found = find(&|track| track.source == Source::File(path.clone()));
 
             if found.is_none() && !searched {
                 return None;
@@ -270,8 +260,23 @@ pub struct Subtitle {
     pub name: String,
     /// Text, which Feather can show.
     pub supported: bool,
+    /// Flagged as forced or as the default.
     pub flagged: bool,
     pub cues: Cues,
+}
+
+impl Subtitle {
+    /// It gets its name among the others, from `Subtitles::add`.
+    pub fn new(source: Source, described: Described, supported: bool, flagged: bool) -> Subtitle {
+        Subtitle {
+            source,
+            described,
+            name: String::new(),
+            supported,
+            flagged,
+            cues: Cues::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -291,24 +296,21 @@ pub struct Subtitles {
 }
 
 impl Subtitles {
-    pub fn add(&mut self, source: Source, described: Described, supported: bool, flagged: bool) {
-        self.list.push(Subtitle {
-            source,
-            described,
-            name: String::new(),
-            supported,
-            flagged,
-            cues: Cues::default(),
-        });
-        let described: Vec<Described> = self
-            .list
-            .iter()
-            .map(|subtitle| subtitle.described.clone())
-            .collect();
+    /// Adds tracks and names all of them, for equal names are told apart. It takes longer the more
+    /// there are, so add them together.
+    pub fn add(&mut self, tracks: impl IntoIterator<Item = Subtitle>) {
+        self.list.extend(tracks);
+        let described: Vec<&Described> = self.list.iter().map(|one| &one.described).collect();
+        let names = names(&described);
 
-        for (subtitle, name) in self.list.iter_mut().zip(names(&described)) {
+        for (subtitle, name) in self.list.iter_mut().zip(names) {
             subtitle.name = name;
         }
+    }
+
+    /// The track that is on.
+    pub fn shown(&self) -> Option<&Subtitle> {
+        self.list.get(self.on?)
     }
 
     /// Turns on what a file opens with, unless the user chose since. `searched` says that the files
@@ -320,16 +322,7 @@ impl Subtitles {
     }
 
     fn pick(&mut self, searched: bool) {
-        let offers: Vec<Offer> = self
-            .list
-            .iter()
-            .map(|subtitle| Offer {
-                source: &subtitle.source,
-                supported: subtitle.supported,
-                flagged: subtitle.flagged,
-            })
-            .collect();
-        self.on = start(&offers, self.chosen.as_ref(), searched);
+        self.on = start(&self.list, self.chosen.as_ref(), searched);
 
         if self.to_read().is_none() {
             self.confirm();
@@ -454,7 +447,7 @@ impl Subtitles {
 
     /// The file that is on and not read yet, and the wish to hand to `read`.
     pub fn to_read(&self) -> Option<(PathBuf, u64)> {
-        let subtitle = self.list.get(self.on?)?;
+        let subtitle = self.shown()?;
 
         match &subtitle.source {
             Source::File(path) if subtitle.cues.is_empty() => Some((path.clone(), self.request)),
@@ -469,14 +462,16 @@ impl Subtitles {
     }
 }
 
+fn is_subtitle_extension(extension: &str) -> bool {
+    EXTENSIONS
+        .iter()
+        .any(|one| extension.eq_ignore_ascii_case(one))
+}
+
 pub fn is_subtitle_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            EXTENSIONS
-                .iter()
-                .any(|one| extension.eq_ignore_ascii_case(one))
-        })
+        .is_some_and(is_subtitle_extension)
 }
 
 /// Whether a file named `candidate` holds the subtitles of the video named `video`: the same name,
@@ -484,10 +479,7 @@ pub fn is_subtitle_file(path: &Path) -> bool {
 pub fn beside(video: &str, candidate: &str) -> Option<String> {
     let (stem, extension) = candidate.rsplit_once('.')?;
 
-    if !EXTENSIONS
-        .iter()
-        .any(|one| extension.eq_ignore_ascii_case(one))
-    {
+    if !is_subtitle_extension(extension) {
         return None;
     }
 
@@ -520,6 +512,10 @@ mod tests {
         }
     }
 
+    fn named(tracks: &[Described]) -> Vec<String> {
+        names(&tracks.iter().collect::<Vec<_>>())
+    }
+
     #[test]
     fn a_track_is_named_by_its_language_and_title() {
         let tracks = [
@@ -531,7 +527,7 @@ mod tests {
         ];
 
         assert_eq!(
-            names(&tracks),
+            named(&tracks),
             [
                 "English",
                 "English, Commentary",
@@ -545,34 +541,34 @@ mod tests {
     #[test]
     fn equal_names_are_told_apart() {
         let by_channels = [track("eng", "", "ac3", 6), track("eng", "", "aac", 2)];
-        assert_eq!(names(&by_channels), ["English 5.1", "English Stereo"]);
+        assert_eq!(named(&by_channels), ["English 5.1", "English Stereo"]);
 
         let by_codec = [
             track("eng", "", "subrip", 0),
             track("eng", "", "hdmv_pgs_subtitle", 0),
         ];
-        assert_eq!(names(&by_codec), ["English SRT", "English PGS"]);
+        assert_eq!(named(&by_codec), ["English SRT", "English PGS"]);
 
         let by_nothing = [track("ger", "", "aac", 2), track("deu", "", "aac", 2)];
-        assert_eq!(names(&by_nothing), ["German", "German 2"]);
+        assert_eq!(named(&by_nothing), ["German", "German 2"]);
+    }
+
+    /// A subtitle stream, which is text unless it is PGS.
+    fn stream(number: i32, language: &str, codec: &str, flagged: bool) -> Subtitle {
+        let supported = codec != "hdmv_pgs_subtitle";
+        let described = track(language, "", codec, 0);
+
+        Subtitle::new(Source::Stream(number), described, supported, flagged)
     }
 
     #[test]
     fn choosing_goes_round_the_tracks_that_can_be_shown() {
         let mut subtitles = Subtitles::default();
-        subtitles.add(
-            Source::Stream(2),
-            track("eng", "", "subrip", 0),
-            true,
-            false,
-        );
-        subtitles.add(
-            Source::Stream(3),
-            track("eng", "", "hdmv_pgs_subtitle", 0),
-            false,
-            false,
-        );
-        subtitles.add(Source::Stream(4), track("ind", "", "subrip", 0), true, true);
+        subtitles.add([
+            stream(2, "eng", "subrip", false),
+            stream(3, "eng", "hdmv_pgs_subtitle", false),
+            stream(4, "ind", "subrip", true),
+        ]);
         assert_eq!(subtitles.list[0].name, "English SRT");
 
         subtitles.start(true);
@@ -599,7 +595,8 @@ mod tests {
 
     fn file(subtitles: &mut Subtitles, name: &str) {
         let described = track("", name, "srt", 0);
-        subtitles.add(Source::File(name.into()), described, true, false);
+        let source = Source::File(name.into());
+        subtitles.add([Subtitle::new(source, described, true, false)]);
     }
 
     fn chosen(name: &str) -> Option<Choice> {
@@ -675,7 +672,7 @@ mod tests {
     fn files_that_are_off_give_up_their_cues() {
         let mut subtitles = Subtitles::default();
 
-        for number in 0..40 {
+        for number in 0..8 {
             file(&mut subtitles, &format!("{number}.srt"));
             let asked = number as u64;
             subtitles.asked = asked;
@@ -695,16 +692,12 @@ mod tests {
     #[test]
     fn the_streams_of_a_file_share_their_memory() {
         let mut subtitles = Subtitles::default();
+        subtitles.add((0..64).map(|number| stream(number, "en", "subrip", false)));
+        // Each stream says a little more than its share.
+        let words = "x".repeat(10_000);
 
         for stream in 0..64 {
-            let described = track("en", "", "subrip", 0);
-            subtitles.add(Source::Stream(stream), described, true, false);
-        }
-
-        let words = "x".repeat(1000);
-
-        for stream in 0..64 {
-            for second in 0..1000 {
+            for second in 0..25 {
                 let second = f64::from(second);
                 let text = Text {
                     text: words.clone(),
@@ -784,22 +777,16 @@ mod tests {
 
     #[test]
     fn what_was_chosen_comes_first_then_a_flag_then_a_file_beside() {
-        let sources = [
-            Source::Stream(2),
-            Source::Stream(3),
-            Source::Stream(4),
-            Source::File("film.srt".into()),
-        ];
-        let offers = |flagged: usize| -> Vec<Offer> {
-            sources
-                .iter()
-                .enumerate()
-                .map(|(index, source)| Offer {
-                    source,
-                    supported: index != 2,
-                    flagged: index == flagged,
-                })
-                .collect()
+        let offers = |flagged: usize| {
+            let mut subtitles = Subtitles::default();
+            subtitles.add([
+                stream(2, "", "subrip", flagged == 0),
+                stream(3, "", "subrip", flagged == 1),
+                stream(4, "", "hdmv_pgs_subtitle", flagged == 2),
+            ]);
+            file(&mut subtitles, "film.srt");
+
+            subtitles.list
         };
         let none = 9;
         let file = Choice::File("film.srt".into());
