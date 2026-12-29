@@ -433,12 +433,15 @@
     n: "opens the next file", p: "opens the file before", l: "lists the files of the folder", s: "takes the next subtitles",
     a: "takes the next sound track", t: "opens the menu of sound and subtitles", g: "shows subtitles earlier",
     h: "shows subtitles later", ",": "goes back one picture", ".": "goes on one picture", "[": "plays slower", "]": "plays faster",
-    Backspace: "plays at normal speed", o: "opens a file, with Ctrl",
+    Backspace: "plays at normal speed", o: "opens a file, with Ctrl", w: "closes the window, with Ctrl",
+    End: "goes to the last 5 seconds", F1: "shows all of these keys",
+    ...Object.fromEntries([..."0123456789"].map((digit) => [digit, digit === "0" ? "goes to the start too" : `goes to ${digit}0 % of the file`])),
   };
   const ROWS = [
+    ["F1:1.2", ..."1234567890", "Home:1.5", "End:1.5"],
     ["Tab:1.5", ..."qwertyuiop[]", "Backspace:1.5:⌫"],
     ["Caps:1.8", ..."asdfghjkl;'", "Enter:2.2"],
-    ["Shift:2.3", ..."zxcvbnm,./", "ArrowUp:1:↑", "Home:1.7"],
+    ["Shift:2.3", ..."zxcvbnm,./", "ArrowUp:1:↑", "Shift:1.7"],
     ["Control:1.5:Ctrl", "Meta:1.2:⊞", "Alt:1.2", " :6.3:Space", "Alt:1.2", "ArrowLeft:1:←", "ArrowDown:1:↓", "ArrowRight:1.6:→"],
   ];
   const caps = new Map();
@@ -531,7 +534,7 @@
     const cap = caps.get(MOVES[current][0]);
     const to = cap.getBoundingClientRect();
     const frame = board.getBoundingClientRect();
-    const above = cap.parentNode !== board.lastChild && cap.parentNode !== board.children[2];
+    const above = cap.parentNode !== board.lastChild && cap.parentNode !== board.children[3];
     const x1 = from.right - box.left;
     const y1 = from.top + from.height / 2 - box.top;
     const x2 = to.left + to.width / 2 - box.left;
@@ -594,8 +597,8 @@
       caps.get(name).classList.add("down");
       explain(name);
 
-      // The page would scroll the keyboard away.
-      if (name === " " && event.target === document.body) {
+      // The page would scroll the keyboard away, and the browser would open its help.
+      if (name === "F1" || (name === " " && event.target === document.body)) {
         event.preventDefault();
       }
     }

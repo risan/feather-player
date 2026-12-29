@@ -10,23 +10,25 @@
   fixed and 4 rejected. Slice 4 is not started.
 
 - Slice 3 of `../release/brief.md` (`feat/update`) is built: updates. The findings of its external review are fixed or rejected.
+- 0.2.0 is an audit of all of it: less work for the processor, a smaller set of tests, the newest libraries, a sheet of the
+  keys, the volume as a number, a check for updates that always answers, a new icon and a new homepage.
 
 ## Build and check (Windows toolchain, from PowerShell)
 - A fresh clone: `scripts\build-ffmpeg.ps1` (about 7 minutes with 6 compilers), then `cargo build --release`.
   The libraries are in `third_party/ffmpeg-static`. Another worktree can copy that folder.
 - Test files: `./scripts/make-media.sh` in WSL (about 3 minutes, `media/` is git-ignored).
-- `cargo test --locked -- --test-threads=2`. `tests/damaged.rs` opens windows for about 40 s.
+- `cargo test --locked -- --test-threads=2`. About 35 s, half of it the windows of `tests/damaged.rs`.
 - `feather-player --self-test media\sync_1080p.mkv --seconds 60 --seeks 20`. Exit 0 pass, 1 fail, 2 cannot play.
   It passes only with picture, sound, a sound card, the full time and pictures the display reported.
   Music or a video without sound therefore ends with 1; `reasons=` says why. `--speed 1.5` tests
   another speed; the 40 ms are then measured in the viewer's time.
 - `scripts\measure.ps1` needs a release build.
-- `scripts\drive.ps1` needs a release build and takes about 10 minutes. It posts messages to Feather's own
+- `scripts\drive.ps1` needs a release build and takes about 7 minutes. It posts messages to Feather's own
   window and asks it for its state with the window message `FeatherPlayer.Query`. Keep the mouse away from the
   window. `-Shots <folder>` writes pictures of the window.
 - `scripts\update.ps1` drives an update from one build to the next in about 4 minutes, with its own server
   and key. Its two builds have the cargo feature `test-update`, which takes the address, the key and the
-  version from `FEATHER_TEST_*` at build time. Both drive scripts share `scripts\window.ps1`.
+  version from `FEATHER_TEST_*` at build time. Both drive scripts and `measure.ps1` share `scripts\window.ps1`.
 - No test or script may reach GitHub. With `FEATHER_DATA` set, or in a self test, a normal build refuses to
   ask, also from the menu (`may_ask` in `src/update.rs`).
 - `scripts\sign.ps1 -Key <file>` signs `target\release\feather-player.exe` for a release. It refuses a
@@ -60,6 +62,8 @@
 - The sound waits until the display reports the first picture after a seek. Starting it before put
   the picture up to 49 ms behind at 4K.
 - FFmpeg's `noise` filter only damages packets when copying from a finished file.
+- Right after opening, the display can report nothing for several presents. The sound then started without the
+  report, up to 60 ms before the picture was proven. `Display::lost_first` presents it again until it is.
 - The display's statistics only name the latest present. A redraw of the controls right after a
   picture hides that picture's report, so a later present counts as proof of it (`Display::reported`).
 - `TrackMouseEvent` says at once that the mouse left, unless the real pointer is over the window.
@@ -81,6 +85,10 @@
   after an update. So the process that a window starts for updates can be newer than the window. Its
   arguments and lines (`Answer` in `src/update.rs`), and those of `--resume` (`src/window/update.rs`), are
   shared by two versions: do not change what they mean.
+- The threads of the player only wake each other when there is something to do. The decoder wakes the renderer for a
+  picture after none, and each round until the first one is seen (`Decoder::wake`). The renderer wakes the decoder when
+  it took a picture, the sound thread when less than 0.4 s of sound is left. A new reason to wait needs its own signal.
+- A right click on a recent file has its own menu, so a script that wants the other one clicks beside them.
 - Windows replaces a running program in one step (`fs::rename`) only if it has a second name, so an update
   first makes a hard link. exFAT has none: there it takes two renames, and a power cut between them leaves
   only `<name>.feather-update-1.2.3.old.exe`. Files with `.feather-update` in their name are deleted.
@@ -90,7 +98,7 @@
 
 ## Shape
 - `native/media.c`: demux, packet queues, decode, seek, resample, speed, tags, cover. One thread owns it.
-- `src/player.rs`: the shared state and the decode thread. `src/audio.rs`: the time keeping thread
+- `src/player.rs`: the shared state and the decode thread (`Decoder`, one round at a time). `src/audio.rs`: the time keeping thread
   (WASAPI, or the performance counter with no sound). `src/render.rs`: the only user of the swap chain,
   with `src/paint.rs` (Direct2D) for everything but the picture. It draws only what looks different from
   the last time (`same_look`), and nothing while the window is minimized.

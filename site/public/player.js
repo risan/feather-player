@@ -53,6 +53,13 @@ window.player = (() => {
     ],
   };
   const TRACKS = ["Off", ...Object.keys(WORDS)];
+  // What F1 shows, column by column.
+  const SHEET = [
+    ["Space, K", "Play or pause"], ["← →", "Jump 5 seconds"], ["Home, End", "Start, near the end"], ["0 to 9", "Tenths of the file"],
+    ["[ ]", "Slower, faster"], [", .", "One picture back, on"],
+    ["↑ ↓", "Volume"], ["M", "Mute"], ["F", "Full screen"], ["N, P", "Next, previous file"], ["L", "Files in this folder"], ["Backspace", "Normal speed"],
+    ["T", "Sound and subtitles"], ["S", "Next subtitles"], ["G, H", "Subtitles earlier, later"], ["Esc", "Close or leave"], ["F1", "These keys"],
+  ];
   const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
   const FRAME = 1 / 24;
 
@@ -78,7 +85,7 @@ window.player = (() => {
         <button type="button" class="before" aria-label="Previous file" title="Previous file  P">${ICONS.before}</button>
         <button type="button" class="after" aria-label="Next file" title="Next file  N">${ICONS.after}</button>
         <button type="button" class="mute" aria-label="Mute" title="Mute  M"></button>
-        <div class="loud" role="slider" tabindex="0" aria-label="Volume" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+        <div class="loud" role="slider" tabindex="0" aria-label="Volume" aria-valuemin="0" aria-valuemax="100"><span></span><em hidden></em></div>
         <div class="time"></div>
         <button type="button" class="speed" aria-label="Speed" title="Speed  [ ]" aria-expanded="false"></button>
         <button type="button" class="cc" aria-label="Sound and subtitles" title="Sound and subtitles  T" aria-expanded="false">${ICONS.words}</button>
@@ -87,12 +94,14 @@ window.player = (() => {
       </div>
     </div>
     <div class="menu speeds" role="menu" hidden></div>
-    <div class="menu tracks" role="menu" hidden></div>`;
+    <div class="menu tracks" role="menu" hidden></div>
+    <dl class="sheet" hidden>${SHEET.map(([key, does]) => `<div><dt>${key}</dt><dd>${does}</dd></div>`).join("")}</dl>`;
 
   const $ = (selector) => root.querySelector(selector);
   const canvas = $("canvas");
   const seek = $(".seek");
   const loud = $(".loud");
+  const sheet = $(".sheet");
   const state = { file: FILM, time: 128, playing: !still, volume: 0.7, muted: false, speed: 1, track: 1, shift: 0, seen: false, active: 0, held: false };
   /** Where the film stopped, as the empty window says it. */
   let kept = 312;
@@ -108,6 +117,7 @@ window.player = (() => {
   };
 
   let labelEnd = 0;
+  let tipEnd;
   const say = (text, time = 1000) => {
     $(".label").textContent = text;
     $(".label").hidden = false;
@@ -247,11 +257,28 @@ window.player = (() => {
       say(`${by > 0 ? "+" : "−"}${Math.abs(by)} s  ${clock(state.time)}`);
     }
   };
+  /** The number stands above the bar, or in the label where there is no bar. */
+  const sayVolume = () => {
+    const text = `Volume ${Math.round(state.volume * 100)} %`;
+
+    if (!loud.offsetWidth) {
+      say(text);
+      return;
+    }
+
+    const tip = $(".loud em");
+    tip.textContent = text;
+    tip.hidden = false;
+    clearTimeout(tipEnd);
+    tipEnd = setTimeout(() => {
+      tip.hidden = true;
+    }, 1000);
+  };
   const setVolume = (to) => {
     state.volume = Math.round(clamp(to, 1) * 100) / 100;
     state.muted = false;
-    say(`Volume ${Math.round(state.volume * 100)} %`);
     show();
+    sayVolume();
   };
   const mute = () => {
     state.muted = !state.muted;
@@ -433,6 +460,12 @@ window.player = (() => {
     "]": () => faster(1),
     Backspace: () => setSpeed(1),
     Home: () => go(0),
+    End: () => go(file().length - 5),
+    F1: () => {
+      closeMenus();
+      sheet.hidden = false;
+    },
+    "?": () => KEYS.F1(),
     ArrowLeft: () => jump(-5),
     ArrowRight: () => jump(5),
     ArrowUp: () => setVolume(state.volume + 0.05),
@@ -446,7 +479,11 @@ window.player = (() => {
 
     const onButton = event.target.tagName === "BUTTON";
 
-    if (event.key === "Escape" && (menuOpen() || !$(".list").hidden)) {
+    if (!sheet.hidden) {
+      sheet.hidden = !event.repeat;
+    } else if (/^[0-9]$/.test(event.key)) {
+      go((file().length * event.key) / 10);
+    } else if (event.key === "Escape" && (menuOpen() || !$(".list").hidden)) {
       closeMenus();
       $(".list").hidden = true;
       show();
@@ -467,6 +504,9 @@ window.player = (() => {
   });
   root.addEventListener("pointermove", wake);
   root.addEventListener("pointerdown", wake);
+  sheet.addEventListener("click", () => {
+    sheet.hidden = true;
+  });
   root.addEventListener("pointerleave", () => {
     state.active = 0;
   });

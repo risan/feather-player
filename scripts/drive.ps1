@@ -1037,8 +1037,8 @@ With-Feather 'The volume of music' "`"$songs\02 Quiet Harbour.flac`"" {
     $null = Wait-For { (Recent-Text) -ne '' }
     # As if another window had turned the daily check off.
     [IO.File]::WriteAllText($remembered, [IO.File]::ReadAllText($remembered).Replace("updates`t1", "updates`t0"))
-    $middle = Center
-    Right-Click $middle.x $middle.y
+    # Beside the recent files, which have a menu of their own.
+    Right-Click (Px 20) (Px 60)
     Menu-Keys Up, Return
     Check 'the menu knows what another window chose' (Wait-For { [IO.File]::ReadAllText($remembered).Contains("updates`t1") } 3)
     $w.Post(0x0100, $keys.Space, 0)

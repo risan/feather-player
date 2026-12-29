@@ -436,8 +436,8 @@ struct Sent {
     duration: f64,
     /// For the first picture after a seek or after opening: the target.
     first: Option<f64>,
-    /// It was presented again, because its report did not come.
-    again: bool,
+    /// When it was last presented, which is again and again while its report does not come.
+    asked: i64,
 }
 
 impl Sent {
@@ -449,7 +449,7 @@ impl Sent {
             picture: picture.time(),
             duration: picture.duration(),
             first,
-            again: false,
+            asked: 0,
         }
     }
 }
@@ -546,15 +546,15 @@ impl Display {
         shown
     }
 
-    /// Whether the report of a first picture is lost. The sound waits for it, and the report of one
-    /// more present stands in for it. Says so once.
+    /// Whether the report of a first picture is overdue. The sound waits for it, and the report of a
+    /// later present stands in for it. A film that was just opened can take more than one.
     fn lost_first(&mut self, now: i64) -> bool {
         let lost = self.sent.iter_mut().find(|sent| {
-            sent.first.is_some() && !sent.again && now - sent.at > (REPORT * SECOND) as i64
+            sent.first.is_some() && now - sent.at.max(sent.asked) > (REPORT * SECOND) as i64
         });
 
         lost.is_some_and(|sent| {
-            sent.again = true;
+            sent.asked = now;
             true
         })
     }
@@ -941,7 +941,7 @@ mod tests {
             picture: f64::from(count),
             duration: 0.04,
             first: None,
-            again: false,
+            asked: 0,
         };
         let mut display = Display {
             delay: 0.008,
@@ -971,7 +971,7 @@ mod tests {
             picture: 10.0,
             duration: 0.04,
             first,
-            again: false,
+            asked: 0,
         };
         // The first picture after a seek, hidden by the report of a redraw 60 ms later.
         let mut display = Display {
@@ -985,10 +985,10 @@ mod tests {
         assert_eq!(shown[0].at, 600_000);
         assert!(shown[0].on_screen && !shown[0].from_display);
 
-        // While no report comes, it is presented once more.
+        // While no report comes, it is presented again.
         display.sent = vec![present(1, Some(10.0))];
-        let asked = [400_000, 600_000, 800_000].map(|now| display.lost_first(now));
-        assert_eq!(asked, [false, true, false]);
+        let asked = [400_000, 600_000, 900_000, 1_200_000].map(|now| display.lost_first(now));
+        assert_eq!(asked, [false, true, false, true]);
 
         // And by the report of the next picture.
         display.sent = vec![present(1, Some(10.0)), present(2, None)];
@@ -1006,7 +1006,7 @@ mod tests {
                 picture: 9.97,
                 duration: 0.033,
                 first: Some(10.0),
-                again: false,
+                asked: 0,
             },
             at: 20_000_000,
             from_display: true,
