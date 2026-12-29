@@ -310,6 +310,7 @@ footer :focus-visible { outline-color: #fff; }
   #player.listed .view, #player.listed .controls { right: 0; }
   #player .list { bottom: 5rem; }
   #player .loud, #player .row .speed, #player .caption i { display: none; }
+  #player .sheet { columns: 1; height: calc(100% - 3.5rem); padding-block: 0.5rem; }
   #player .menu { right: 3rem; }
   .under { padding-inline: 1.25rem; }
   .night, .keys { padding-top: 3.5rem; }
