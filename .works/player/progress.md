@@ -133,6 +133,11 @@
 - All parts joined (18.4 MB file, `drive.ps1` 280 of 280, `update.ps1` 90 of 90): empty 4.6 MB, MP3 6.6, FLAC 6.0,
   big cover 6.7, music named MP4 9.1, 10,000 names 8.2, music after a video 8.8, 1080p 46.0, 4K 97.8, 1080p on
   the processor 69.2. Start 22 to 25 ms median, 33 ms worst.
+- 0.2.0 on 2026-12-29 (`drive.ps1` 312 of 312, `update.ps1` 98 of 98), with 0.1.0 on the same day in brackets: empty 4.9 MB (4.9),
+  MP3 7.1 (7.0), FLAC 6.4 (6.3), big cover 7.5 (7.2), music named MP4 9.1 (9.5), 10,000 names 8.9 (9.1), music after a video 9.0
+  (9.1), 1080p 46.3 (46.5), 4K 85.9 (86.1), 1080p on the processor 71.6 (69.5). Start 20 to 31 ms median (24).
+- Processor, share of one core: a moving mouse over music 0.6 to 1.3 % (9 to 14), music 0.6 (0.6 to 0.9), 1080p 1.3 to 2.5 (1.3 to
+  1.9), a minimized video 0 to 2.2 (2.2 to 4.4). Context switches with 1080p: 779 a second (1150).
 - 4K jumps by 12 MB from run to run, from 86 to 112, with the DLLs too (77 to 102): the graphics driver keeps up to three
   upload blocks of that size and frees them when it likes.
 - Self-test, 25 s with 20 seeks, largest difference: 1080p 6 to 37 ms, 4K 21 to 29 ms.
