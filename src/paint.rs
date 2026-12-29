@@ -22,6 +22,7 @@ use crate::layout::{Kind, Layout, MenuKind, Part, Rect, Row};
 use crate::media::Tags;
 use crate::subtitle::Text;
 use crate::video::Gpu;
+pub use menus::keys_text;
 use subtitles::Said;
 use tools::*;
 

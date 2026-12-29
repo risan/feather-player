@@ -26,7 +26,7 @@ impl Painter {
         };
         self.round(button, 5.0, back);
         self.text(
-            "Open file",
+            layout::words(Part::Open, false).0,
             &self.formats.button,
             button,
             ACCENT_INK,

@@ -149,7 +149,7 @@ pub struct Info {
 }
 
 /// What a music window says about its file.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tags {
     pub title: String,
     pub artist: String,

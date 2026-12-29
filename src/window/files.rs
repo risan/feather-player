@@ -197,7 +197,7 @@ impl App {
         match self.reader.take() {
             Some(Answer::Play(files)) => self.play_list(files),
             Some(Answer::Siblings(files)) => {
-                let next = self.playlist.borrow_mut().fill(files);
+                let next = self.playlist.borrow_mut().fill(files, self.repeat.get());
 
                 match next.filter(|_| self.completed()) {
                     Some(next) => self.start(next),
@@ -317,13 +317,21 @@ impl App {
             self.toggle_full_screen();
         }
 
-        // Music goes on, but not past a file that stopped early: its message is to be read. The
+        // Playback goes on, but not past a file that stopped early: its message is to be read. The
         // self test plays the one file that it was given.
-        if completed && kind == Kind::Music && self.test.borrow().is_none() {
-            let next = self.playlist.borrow_mut().after_end();
+        if completed && self.test.borrow().is_none() {
+            let (current, next) = {
+                let mut playlist = self.playlist.borrow_mut();
 
-            if let Some(next) = next {
-                self.start(next);
+                (playlist.current, playlist.after_end(self.repeat.get()))
+            };
+
+            match next {
+                Some(next) if next == current => {
+                    self.with_session(|session| session.seek_to(0.0));
+                }
+                Some(next) => self.start(next),
+                None => {}
             }
         }
 

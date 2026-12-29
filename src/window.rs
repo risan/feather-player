@@ -2,6 +2,7 @@
 //! plays are in `window/files.rs`, what keys and controls do in `window/commands.rs`, the menus in
 //! `window/menus.rs` and the mouse in `window/mouse.rs`.
 
+mod access;
 mod commands;
 mod files;
 mod menus;
@@ -38,14 +39,16 @@ use crate::frame::{self, Windowed};
 use crate::input::{self, Command};
 use crate::layout::{self, Kind, Layout, Part, Shape, Situation};
 use crate::memory::{self, Change, Entry, Memory, Store};
+use crate::overlay::{About, Now, Overlay};
 use crate::paint::{Files, Recent, View};
 use crate::player::Session;
-use crate::playlist::{self, Playlist};
+use crate::playlist::{self, Playlist, Repeat};
 use crate::render::{DEVICE_LOST, Renderer, STATE_CHANGED, has_tracks, kind};
 use crate::selftest::SelfTest;
 use crate::shell;
 use crate::sys::Event;
 use crate::video::Gpu;
+use access::Access;
 use ui::{Grab, Ui};
 pub use update::Resume;
 use update::{Answers, State};
@@ -54,6 +57,10 @@ use update::{Answers, State};
 const FOLDER_READ: u32 = WM_APP + 2;
 /// The message that says that there is an answer about updates.
 const UPDATED: u32 = WM_APP + 3;
+/// The message of a button of the media controls of Windows.
+const OVERLAY: u32 = WM_APP + 4;
+/// The message that says that a screen reader told a control to do something.
+const ACCESS: u32 = WM_APP + 5;
 const TEST_TIMER: usize = 1;
 /// Hides the controls of a video.
 const IDLE_TIMER: usize = 2;
@@ -112,6 +119,7 @@ struct App {
     volume: Cell<f32>,
     muted: Cell<bool>,
     speed: Cell<f64>,
+    repeat: Cell<Repeat>,
     slow: Duration,
     /// What is remembered between runs, and the thread that writes it. The self test has neither a
     /// memory nor a thread.
@@ -127,6 +135,11 @@ struct App {
     /// Whether the daily check was turned on or off here, until that is seen in the file.
     daily_chosen: Cell<Option<bool>>,
     answers: Answers,
+    access: Access,
+    /// From the first file on. None also when Windows has no media controls.
+    overlay: RefCell<Option<Overlay>>,
+    /// When a media key last came, and whether it came through the media controls.
+    media_key: Cell<Option<(bool, i64)>>,
     /// What to go on with after an update, until the file is opened.
     resume: Cell<Option<Resume>>,
     /// The user gave the window its size.
@@ -314,6 +327,11 @@ impl App {
 
     /// Shows a label for some milliseconds. `part` is the control that says the same.
     fn label(&self, text: String, part: Option<Part>, time: u32) {
+        // What a control shows too is announced with it.
+        if part.is_none() {
+            self.announce(&text);
+        }
+
         self.ui.borrow_mut().label = Some((text, part));
         self.set_timer(LABEL_TIMER, time);
     }
@@ -350,6 +368,8 @@ impl App {
     /// Tells the renderer what to draw. Every change of the file, the list, the window or a menu
     /// ends here, where what the mouse and the keyboard hold is brought in line with it.
     fn refresh(&self) {
+        self.show_overlay();
+
         // It has no size now, so what is held and scrolled would be lost. The message that brings it
         // back comes here again.
         // SAFETY: the window is live.
@@ -432,6 +452,40 @@ impl App {
         }
 
         self.make_room(kind);
+        self.tell();
+    }
+
+    /// Shows what plays in the media controls of Windows.
+    fn show_overlay(&self) {
+        let now = self.with_session(|session| {
+            let state = session.shared.state();
+            state.info.filter(|_| !state.failed)?;
+
+            Some(Now {
+                playing: !(state.paused || state.ended),
+                next: self.playlist.borrow().next().is_some(),
+                about: About {
+                    video: kind(&state) == Kind::Video,
+                    name: playlist::name(&session.path),
+                    tags: state.tags.clone(),
+                    cover: state.cover.clone(),
+                },
+            })
+        });
+        let now = now.flatten().filter(|_| self.test.borrow().is_none());
+        // Windows can send the window a message while it takes what it is told here.
+        let Ok(mut overlay) = self.overlay.try_borrow_mut() else {
+            return;
+        };
+
+        if now.is_some() && overlay.is_none() {
+            *overlay = Overlay::new(self.window, OVERLAY).ok();
+        }
+
+        // Playback does not need it.
+        if let Some(overlay) = overlay.as_mut() {
+            overlay.show(now).ok();
+        }
     }
 
     /// Makes a music window taller for its list, and shorter again. A window that fills the screen
@@ -604,8 +658,12 @@ impl App {
                 let key = VIRTUAL_KEY(wparam.0 as u16);
                 // A media key that is held would switch over and over, also if Windows made a
                 // command of it.
-                let held_media_key =
-                    repeated && (VK_MEDIA_NEXT_TRACK.0..=VK_MEDIA_PLAY_PAUSE.0).contains(&key.0);
+                let media_key = (VK_MEDIA_NEXT_TRACK.0..=VK_MEDIA_PLAY_PAUSE.0).contains(&key.0);
+                let held_media_key = repeated && media_key;
+
+                if media_key && !repeated && self.came_already(false) {
+                    return Some(LRESULT(0));
+                }
 
                 // Windows acts on the keys that Feather does not know.
                 if !self.key(key, held(VK_CONTROL), held(VK_SHIFT), repeated) && !held_media_key {
@@ -661,12 +719,17 @@ impl App {
             FOLDER_READ => self.folder_read(),
             UPDATED => self.updated(),
             DEVICE_LOST => self.recover(),
+            OVERLAY => self.overlay_button(wparam),
+            ACCESS => self.act(),
+            WM_GETOBJECT => return self.access(wparam, lparam),
             WM_DESTROY => {
                 // Says so when the test is not over.
                 if let Some(test) = self.test.borrow_mut().as_mut() {
                     test.closed();
                 }
 
+                self.end_access();
+                self.overlay.take();
                 self.finish();
                 // The threads stop while the window still exists, because the renderer draws in it.
                 let session = self.session.borrow_mut().take();
@@ -798,6 +861,7 @@ pub fn run(options: Options) -> Result<i32> {
         // The self test plays at no volume, without touching the volume that Windows remembers.
         muted: Cell::new(testing || memory.muted),
         speed: Cell::new(options.speed),
+        repeat: Cell::default(),
         slow: options.slow,
         memory: RefCell::new(memory),
         recent: RefCell::default(),
@@ -807,6 +871,9 @@ pub fn run(options: Options) -> Result<i32> {
         checking: Cell::new(false),
         daily_chosen: Cell::new(None),
         answers: channel(),
+        access: Access::default(),
+        overlay: RefCell::default(),
+        media_key: Cell::new(None),
         resume: Cell::new(options.resume),
         sized: Cell::new(sized),
         windowed: Cell::new(None),

@@ -58,8 +58,9 @@ window.player = (() => {
     ["Space, K", "Play or pause"], ["← →", "Jump 5 seconds"], ["Home, End", "Start, near the end"], ["0 to 9", "Tenths of the file"],
     ["[ ]", "Slower, faster"], [", .", "One picture back, on"],
     ["↑ ↓", "Volume"], ["M", "Mute"], ["F", "Full screen"], ["N, P", "Next, previous file"], ["L", "Files in this folder"], ["Backspace", "Normal speed"],
-    ["T", "Sound and subtitles"], ["S", "Next subtitles"], ["G, H", "Subtitles earlier, later"], ["Esc", "Close or leave"], ["F1", "These keys"],
+    ["T", "Sound and subtitles"], ["S", "Next subtitles"], ["R", "Repeat"], ["G, H", "Subtitles earlier, later"], ["Esc", "Close or leave"], ["F1", "These keys"],
   ];
+  const REPEATS = ["Repeat off", "Repeat this file", "Repeat the folder"];
   const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
   const FRAME = 1 / 24;
 
@@ -102,7 +103,7 @@ window.player = (() => {
   const seek = $(".seek");
   const loud = $(".loud");
   const sheet = $(".sheet");
-  const state = { file: FILM, time: 128, playing: !still, volume: 0.7, muted: false, speed: 1, track: 1, shift: 0, seen: false, active: 0, held: false };
+  const state = { file: FILM, time: 128, playing: !still, volume: 0.7, muted: false, speed: 1, track: 1, shift: 0, repeat: 0, seen: false, active: 0, held: false };
   /** Where the film stopped, as the empty window says it. */
   let kept = 312;
 
@@ -310,6 +311,17 @@ window.player = (() => {
       show();
     }
   };
+  const repeat = () => {
+    state.repeat = (state.repeat + 1) % REPEATS.length;
+    say(REPEATS[state.repeat]);
+  };
+  /** What plays after the end, or -1: music goes on with the next song, and a film stops on its last picture. */
+  const afterEnd = () => {
+    const same = FILES.flatMap((entry, i) => (entry.film === file().film ? [i] : []));
+    const later = same[same.indexOf(state.file) + 1] ?? -1;
+
+    return [file().film ? -1 : later, state.file, later < 0 ? same[0] : later][state.repeat];
+  };
   const step = (by) => {
     state.playing = false;
     go(state.time + by * FRAME);
@@ -461,6 +473,7 @@ window.player = (() => {
     t: () => file().film && menu(".tracks"),
     g: () => shift(-0.1),
     h: () => shift(0.1),
+    r: repeat,
     l: list,
     n: next,
     p: previous,
@@ -554,10 +567,12 @@ window.player = (() => {
 
       if (state.time >= file().length) {
         state.time = file().length;
+        const then = afterEnd();
 
-        // Music goes on with the next song, and a film stops on its last picture.
-        if (file().title && FILES[state.file + 1]?.title) {
-          open(state.file + 1);
+        if (then === state.file) {
+          go(0);
+        } else if (then >= 0) {
+          open(then);
         } else {
           state.playing = false;
         }

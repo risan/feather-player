@@ -7,6 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::layout::{self, Layout, Part, Situation};
+use crate::playlist::Repeat;
 
 pub const SEEK_STEP: f64 = 5.0;
 pub const LONG_SEEK_STEP: f64 = 60.0;
@@ -55,6 +56,11 @@ pub enum Command {
     NextSubtitle,
     /// Shows the subtitles this many seconds later.
     Shift(f64),
+    /// Keeps the window above the others, or lets it go.
+    OnTop,
+    Repeat(Repeat),
+    /// The next way to repeat.
+    NextRepeat,
 }
 
 /// What has the focus, as far as the arrows care.
@@ -124,6 +130,7 @@ pub fn command(
         VK_BACK => Command::Speed(1.0),
         key if key == letter(b'O') && control => Command::Open,
         key if (key == letter(b'W') || key == letter(b'Q')) && control => Command::Close,
+        key if key == letter(b'T') && control => Command::OnTop,
         _ if control => return None,
         VK_END if !shift => Command::End,
         VIRTUAL_KEY(digit @ 0x30..=0x39) if !shift => Command::Part(f64::from(digit - 0x30) / 10.0),
@@ -134,6 +141,7 @@ pub fn command(
         key if key == letter(b'P') => Command::Previous,
         key if key == letter(b'L') => Command::List,
         key if key == letter(b'T') => Command::Tracks,
+        key if key == letter(b'R') => Command::NextRepeat,
         key if key == letter(b'A') => Command::NextSound,
         key if key == letter(b'S') => Command::NextSubtitle,
         _ => return None,
@@ -168,6 +176,17 @@ const ORDER: [Part; 13] = [
     Part::List,
 ];
 
+/// The controls that are there, in the order that Tab goes through them. The recent files of the empty
+/// window follow its button, and the title bar comes last.
+pub fn tab_order(layout: &Layout) -> impl Iterator<Item = Part> {
+    let late = |part: &Part| matches!(part, Part::Recent(_) | Part::Update);
+
+    ORDER
+        .into_iter()
+        .filter(|part| layout.part(*part).is_some())
+        .chain(layout.parts.iter().map(|(part, _)| *part).filter(late))
+}
+
 /// The control that Tab goes to from `focus`. What can do nothing is passed over.
 pub fn next_focus(
     layout: &Layout,
@@ -175,18 +194,9 @@ pub fn next_focus(
     focus: Option<Part>,
     back: bool,
 ) -> Option<Part> {
-    let mut there: Vec<Part> = ORDER
-        .into_iter()
-        .filter(|part| layout.part(*part).is_some() && layout::usable(*part, situation))
+    let there: Vec<Part> = tab_order(layout)
+        .filter(|part| layout::usable(*part, situation))
         .collect();
-    // The recent files of the empty window follow its button, and the title bar comes last.
-    there.extend(
-        layout
-            .parts
-            .iter()
-            .map(|(part, _)| *part)
-            .filter(|part| matches!(part, Part::Recent(_) | Part::Update)),
-    );
     let count = there.len();
 
     if count == 0 {

@@ -106,6 +106,32 @@ fn leave_room_for_taskbar(window: HWND, area: &mut RECT) {
     }
 }
 
+/// Whether the window stays above the others.
+pub fn is_on_top(window: HWND) -> bool {
+    // SAFETY: the window is live.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+
+    style as u32 & WS_EX_TOPMOST.0 != 0
+}
+
+pub fn set_on_top(window: HWND, on: bool) {
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+
+    // SAFETY: the window is live.
+    unsafe {
+        SetWindowPos(
+            window,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .ok()
+    };
+}
+
 /// Answers WM_NCHITTEST: which part of the window is under the mouse.
 pub fn hit(window: HWND, lparam: LPARAM, layout: &Layout, full_screen: bool) -> LRESULT {
     let mut point = point(lparam);

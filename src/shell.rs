@@ -18,7 +18,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::input::{Command, SUBTITLE_STEP};
 use crate::layout::{Action, Row, SPEEDS, speed_text};
-use crate::playlist::{MUSIC, VIDEO};
+use crate::playlist::{MUSIC, Repeat, VIDEO};
 use crate::sys::Com;
 use crate::update::Version;
 
@@ -165,7 +165,9 @@ pub struct MenuState {
     pub next: bool,
     pub list: bool,
     pub full_screen: bool,
+    pub on_top: bool,
     pub speed: f64,
+    pub repeat: Repeat,
     /// The rows of the tracks menu.
     pub tracks: Vec<Row>,
     /// How many seconds later than usual the subtitles show.
@@ -175,6 +177,8 @@ pub struct MenuState {
     /// No check for updates is under way.
     pub can_check: bool,
     pub daily: bool,
+    /// Explorer offers Feather in "Open with".
+    pub open_with: bool,
 }
 
 /// What an item of the right click menu does.
@@ -187,6 +191,7 @@ pub enum Chosen {
     Update,
     CheckForUpdates,
     CheckDaily,
+    OpenWith,
 }
 
 /// What the items of a menu and of its submenus do. The number of an item is its place here, from 1.
@@ -332,6 +337,18 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
             )
         })
     })?;
+    add_submenu(menu, "Repeat\tR", |ways| {
+        Repeat::ALL.into_iter().try_for_each(|repeat| {
+            let on = repeat == state.repeat;
+            items.add(
+                ways,
+                repeat.name(),
+                command(Command::Repeat(repeat)),
+                true,
+                on,
+            )
+        })
+    })?;
     add_tracks(items, menu, state)?;
     separate(menu)?;
     items.add(
@@ -350,6 +367,13 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
     )?;
     items.add(
         menu,
+        "Always on top\tCtrl+T",
+        command(Command::OnTop),
+        true,
+        state.on_top,
+    )?;
+    items.add(
+        menu,
         "Show in Explorer",
         Chosen::ShowInExplorer,
         state.file,
@@ -357,6 +381,13 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
     )?;
     items.add(menu, "Keys\tF1", command(Command::Keys), true, false)?;
     separate(menu)?;
+    items.add(
+        menu,
+        "Offer Feather in \"Open with\"",
+        Chosen::OpenWith,
+        true,
+        state.open_with,
+    )?;
     let version = HSTRING::from(format!("Feather Player {}", Version::current()));
     // Only to be read.
     // SAFETY: the menu is live and the text is copied.
@@ -484,7 +515,9 @@ mod tests {
             next: true,
             list: false,
             full_screen: false,
+            on_top: false,
             speed: 1.0,
+            repeat: Repeat::Off,
             tracks: vec![
                 Row::Heading("Sound"),
                 item("English", Action::Sound(0)),
@@ -496,6 +529,7 @@ mod tests {
             update: Some(("Update to 0.2.0".into(), true)),
             can_check: true,
             daily: true,
+            open_with: false,
         };
         let mut items = Items(Vec::new());
         // SAFETY: the menu is destroyed below, and the buffer is writable.
@@ -515,6 +549,10 @@ mod tests {
         for (words, does) in [
             ("Pause\tSpace", Chosen::Command(Command::TogglePlay)),
             ("1.25\u{d7}", Chosen::Command(Command::Speed(1.25))),
+            (
+                "The folder",
+                Chosen::Command(Command::Repeat(Repeat::Folder)),
+            ),
             ("English", Chosen::Track(Action::Sound(0))),
             ("Off", Chosen::Track(Action::Subtitle(None))),
             (
