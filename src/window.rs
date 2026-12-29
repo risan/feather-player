@@ -47,6 +47,7 @@ use crate::selftest::SelfTest;
 use crate::shell;
 use crate::sys::Event;
 use crate::video::Gpu;
+use crate::web;
 use access::Access;
 use ui::{Grab, Ui};
 pub use update::Resume;
@@ -110,6 +111,8 @@ struct App {
     render_wake: Arc<Event>,
     gpu: RefCell<Option<Gpu>>,
     session: RefCell<Option<Session>>,
+    /// The label says that a link opens.
+    opening: Cell<bool>,
     playlist: RefCell<Playlist>,
     reader: Reader,
     /// Counts the sessions, to tell one file's playback from the next.
@@ -260,6 +263,11 @@ impl App {
     /// Notes where the playing file is and what was chosen for it, once it is known what it is.
     fn keep_file(&self) {
         let entry = self.with_session(|session| {
+            // The recent files show the names of files, and a link has none.
+            if web::is_link(&session.path) {
+                return None;
+            }
+
             let state = session.shared.state();
             let info = state.info.filter(|_| !state.failed)?;
 
@@ -333,6 +341,7 @@ impl App {
         }
 
         self.ui.borrow_mut().label = Some((text, part));
+        self.opening.set(false);
         self.set_timer(LABEL_TIMER, time);
     }
 
@@ -406,7 +415,7 @@ impl App {
         // Anywhere else the place of the mouse shows nothing, and must not draw the window again.
         let points = drag.is_some() || ui.hover == Some(Part::Seek);
         let view = View {
-            name: playlist.current().map(playlist::name).unwrap_or_default(),
+            name: playlist.title(),
             full_screen: self.windowed.get().is_some(),
             maximized: self.maximized(),
             files: Files {
@@ -495,7 +504,7 @@ impl App {
                 next: self.playlist.borrow().next().is_some(),
                 about: About {
                     video: kind(&state) == Kind::Video,
-                    name: playlist::name(&session.path),
+                    name: self.playlist.borrow().title(),
                     tags: state.tags.clone(),
                     cover: state.cover.clone(),
                 },
@@ -866,6 +875,7 @@ pub fn run(options: Options) -> Result<i32> {
         render_wake: Arc::new(Event::new()?),
         gpu: RefCell::new(None),
         session: RefCell::new(None),
+        opening: Cell::new(false),
         playlist: RefCell::default(),
         reader: Reader::new(move || {
             let window = HWND(handle as *mut _);

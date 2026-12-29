@@ -9,7 +9,7 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, KEY_LABEL, TOOLTIP_TIMER};
+use super::{App, KEY_LABEL, NOTICE, TOOLTIP_TIMER};
 use crate::frame::{self, Windowed};
 use crate::input::{self, Arrows, Command};
 use crate::layout::{self, Kind, MenuKind, Part, SPEEDS};
@@ -17,7 +17,7 @@ use crate::memory::Change;
 use crate::player::Session;
 use crate::playlist::{Previous, Repeat};
 use crate::sys;
-use crate::{overlay, paint, shell};
+use crate::{overlay, paint, shell, web};
 
 /// How far before the end the End key goes, in seconds.
 const BEFORE_END: f64 = 5.0;
@@ -212,6 +212,7 @@ impl App {
             Command::Speed(_)
                 | Command::Faster(_)
                 | Command::Open
+                | Command::Paste
                 | Command::Tracks
                 | Command::NextSound
                 | Command::NextSubtitle
@@ -311,6 +312,7 @@ impl App {
                 let files = shell::choose_files(self.window);
                 self.open(files);
             }
+            Command::Paste => self.paste(),
             Command::OpenRecent if self.memory.borrow().files.is_empty() => {
                 self.command(Command::Open);
             }
@@ -533,8 +535,23 @@ impl App {
             return;
         }
 
+        let link = self
+            .with_session(|session| web::is_link(&session.path))
+            .unwrap_or(false);
+
+        if link {
+            self.label("A link has no folder".into(), None, NOTICE);
+            return;
+        }
+
+        let on = !self.ui.borrow().list;
+        self.show_list(on);
+    }
+
+    /// Opens or closes the list of the files in the folder.
+    pub(super) fn show_list(&self, on: bool) {
         let mut ui = self.ui.borrow_mut();
-        ui.list = !ui.list;
+        ui.list = on;
         ui.list_hover = None;
         ui.list_focus = None;
 

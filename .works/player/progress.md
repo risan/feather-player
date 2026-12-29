@@ -173,6 +173,12 @@
 - For slice 5: `src/languages.txt` was made from the iso-codes package (LGPL 2.1 or later). Name it in
   the notices, next to FFmpeg.
 - Music right after a video is at about 25 MB for the first seconds, until the driver lets go.
+- The driver keeps a buffer for each picture that the card has not decoded yet. After a jump that was 65 MB
+  (1080p from 45 to 112, 4K to 148) for 6 s, so `hold_back` in `native/media.c` waits for the card. Seen with
+  a wait of 5 ms for each picture; limits on frames in flight with D3D11 event queries did nothing, because
+  those do not wait for the video engine. Reading a corner of the picture does.
+  It waits only before the place of the jump. `skip_to_target` leaves out what nobody sees on the way: a 4K jump
+  takes 186 ms instead of 325, and 1080p H.264 48 instead of 77.
 - Memory with a video is the driver's own: fewer surfaces, a smaller probe and a trim gave nothing.
 - After a jump back of the timestamps the length is not known. A seek past a join reads on from
   before it. A joined TS file also says "Parts of this file are damaged".

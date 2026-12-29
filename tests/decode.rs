@@ -53,6 +53,55 @@ fn av1_on_the_card() {
     decode("av1_1080p.mkv", true, false);
 }
 
+/// On the way to the place of a seek, pictures that nobody sees are left out. The last one up to that
+/// place, which is shown there, and all that follow must be the same as without a seek.
+#[test]
+fn a_seek_leaves_out_only_pictures_that_nobody_sees() {
+    let gpu = Gpu::new(true).expect("a D3D11 device");
+
+    // The second one has no picture from 3 to 9 seconds.
+    for (name, targets) in [
+        ("h264_1080p.mkv", [1.0, 3.99, 5.5, 19.99]),
+        ("gap.mkv", [2.5, 5.0, 8.99, 11.99]),
+    ] {
+        let (mut media, _) = Media::open(&common::media(name), &Stop::default()).unwrap();
+        assert_eq!(media.open_video(Some(&gpu.device)), Some(true));
+        let rest = |media: &mut Media| {
+            let mut times = Vec::new();
+
+            loop {
+                match media.next_picture() {
+                    Next::Data(picture) => times.push(picture.time()),
+                    Next::End => return times,
+                    _ => panic!("{name} does not come to its end"),
+                }
+            }
+        };
+        let seen = |times: &[f64], target| {
+            let first = times.iter().rposition(|time| *time <= target).unwrap();
+
+            times[first..].to_vec()
+        };
+        let all = rest(&mut media);
+        let mut left_out = 0;
+
+        for target in targets {
+            assert_eq!(media.seek(target), Sought::There);
+            let times = rest(&mut media);
+            assert_eq!(
+                seen(&times, target),
+                seen(&all, target),
+                "{name} at {target}"
+            );
+            let before = |times: &[f64]| times.len() - seen(times, target).len();
+            let from_key = all.iter().filter(|time| **time >= times[0]).count();
+            left_out += before(&all) - (all.len() - from_key) - before(&times);
+        }
+
+        assert!(left_out > 0, "{name}: nothing was left out");
+    }
+}
+
 #[test]
 fn mpeg4_on_the_processor() {
     decode("mpeg4.avi", false, false);

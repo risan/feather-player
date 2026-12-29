@@ -25,7 +25,7 @@ const KEYS: [[(&str, &str); 7]; 3] = [
         ("Ctrl \u{2190} \u{2192}", "Jump 60 seconds"),
         ("Home, End", "Start, near the end"),
         ("0 to 9", "Tenths of the file"),
-        ("[ ]", "Slower, faster"),
+        ("Ctrl O, V, W", "File, link, close"),
         (", .", "One picture back, on"),
     ],
     [
@@ -34,7 +34,7 @@ const KEYS: [[(&str, &str); 7]; 3] = [
         ("F", "Full screen"),
         ("N, P", "Next, previous file"),
         ("L", "Files in this folder"),
-        ("Ctrl O, W", "Open a file, close"),
+        ("[ ]", "Slower, faster"),
         ("Ctrl T", "Always on top"),
     ],
     [

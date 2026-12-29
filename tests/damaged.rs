@@ -140,7 +140,11 @@ impl Drop for Player {
 /// Plays the file, and returns how the test ended and what it said about the file last.
 fn check(name: &str, message: &str) -> (Option<i32>, String) {
     // The seeks land before and after the place where a file is cut.
-    let mut player = Player::start(&common::media(name), "3", "2");
+    check_seeks(name, "2", message)
+}
+
+fn check_seeks(name: &str, seeks: &str, message: &str) -> (Option<i32>, String) {
+    let mut player = Player::start(&common::media(name), "3", seeks);
     let status = player.end(Duration::from_secs(60));
 
     // 0 and 1 are the result of the test, 2 means that nothing could be played.
@@ -175,7 +179,8 @@ fn a_file_that_is_cut_or_no_media_shows_a_message() {
 
 #[test]
 fn a_stream_that_is_damaged_shows_a_message() {
-    check("broken_holes.mkv", DAMAGED);
+    // Without a seek, which leaves out pictures that nobody sees, damaged ones too.
+    check_seeks("broken_holes.mkv", "0", DAMAGED);
     check("broken_picture.mkv", "The picture cannot be played");
 
     // Its pictures go on long after its sound has died, against silence that proves nothing.

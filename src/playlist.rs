@@ -10,6 +10,8 @@ use std::sync::Arc;
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
 
+use crate::web;
+
 /// The extensions of the containers in `FORMATS` (native/media.c). A file of an `AUDIO` extension
 /// plays by itself after a song. Containers that can hold either, such as MKV and MP4, count as
 /// video: telling them apart would mean opening every file.
@@ -40,7 +42,18 @@ pub fn can_open(path: &Path) -> bool {
     has_extension(path, &MUSIC) || has_extension(path, &VIDEO)
 }
 
+/// The name of a file, or the server and the path of a link. The rest of a link can hold a password.
 pub fn name(path: &Path) -> String {
+    if web::is_link(path) {
+        let link = path.to_string_lossy();
+        let link = link.split(['?', '#']).next().unwrap_or_default();
+        let link = link.split_once("://").map_or("", |(_, rest)| rest);
+        let (server, path) = link.split_at(link.find('/').unwrap_or(link.len()));
+        let server = server.rsplit('@').next().unwrap_or_default();
+
+        return format!("{server}{path}");
+    }
+
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -157,6 +170,8 @@ pub struct Playlist {
     pub current: usize,
     /// The name of the folder that all the files are in, or nothing.
     pub folder: String,
+    /// What the current one is called, when that is known better than from its path.
+    pub title: Option<String>,
     /// The current file played to its end, and nothing was there to follow it. Holds whether it was
     /// music.
     ended: Option<bool>,
@@ -166,6 +181,7 @@ impl Playlist {
     pub fn new(files: Vec<PathBuf>) -> Playlist {
         let parent = files.first().and_then(|first| first.parent());
         let folder = parent
+            .filter(|parent| !web::is_link(parent))
             .filter(|parent| files.iter().all(|file| file.parent() == Some(*parent)))
             .map(name)
             .unwrap_or_default();
@@ -174,6 +190,7 @@ impl Playlist {
             files: Arc::new(files),
             current: 0,
             folder,
+            title: None,
             ended: None,
         }
     }
@@ -182,9 +199,18 @@ impl Playlist {
     pub fn choose(&mut self, index: usize) -> Option<&Path> {
         let file = self.files.get(index)?;
         self.current = index;
+        self.title = None;
         self.ended = None;
 
         Some(file)
+    }
+
+    /// What to call the current one, or nothing without one.
+    pub fn title(&self) -> String {
+        self.title
+            .clone()
+            .or_else(|| self.current().map(name))
+            .unwrap_or_default()
     }
 
     /// Takes the files of the folder, and keeps the file that plays, also when it is not among them.
@@ -249,6 +275,17 @@ mod tests {
 
     fn list(names: &[&str]) -> Playlist {
         Playlist::new(names.iter().map(PathBuf::from).collect())
+    }
+
+    #[test]
+    fn the_name_of_a_link_keeps_its_secrets() {
+        for (link, shown) in [
+            ("https://me:word@a.b/c/d.mp4?key=1#x", "a.b/c/d.mp4"),
+            ("https://a.b?key=1", "a.b"),
+            ("http://a.b/@c", "a.b/@c"),
+        ] {
+            assert_eq!(name(Path::new(link)), shown);
+        }
     }
 
     #[test]

@@ -40,6 +40,10 @@ jobs:
           --skip the_sound_waits_for_the_first_picture_to_be_on_screen
           --skip closing_does_not_wait_for_a_read_that_hangs
           --skip a_picture_without_a_card_for_it_asks_for_one
+          --skip a_separate_sound_file_plays_and_jumps_with_the_picture
+          --skip playback_goes_on_after_a_lost_connection
+          --skip a_film_waits_for_a_slow_server
+          --skip a_newer_jump_does_not_wait_for_one_that_hangs
           --skip subtitles_that_are_shown_earlier_are_there_in_time
           --skip hostile_subtitles_neither_stop_playback_nor_hold_up_closing
           --skip closing_and_replacing_during_seeks_in_a_damaged_file

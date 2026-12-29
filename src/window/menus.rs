@@ -12,6 +12,7 @@ use crate::layout::{self, Action, Kind, Layout, Part, Row};
 use crate::memory::Change;
 use crate::openwith;
 use crate::shell::{self, Chosen, MenuState, RecentChoice};
+use crate::web;
 
 impl App {
     /// The rows of the tracks menu, as the file is now.
@@ -256,7 +257,10 @@ impl App {
         let offered = self.update.get();
         self.read_daily();
         let state = MenuState {
-            file,
+            file: file
+                && !self
+                    .with_session(|session| web::is_link(&session.path))
+                    .unwrap_or(false),
             playing: file && !self.is_stopped(),
             playable: file && !situation.failed,
             video: kind == Kind::Video,

@@ -367,8 +367,8 @@ With-Feather 'Command line, a video' "`"$trips\$walk`"" {
     Menu-Keys Escape
     Check 'Esc closes it' (Wait-For { -not (Menu-Up) })
     Right-Click $middle.x $middle.y
-    # The second item is play or pause.
-    Menu-Keys Down, Down, Return
+    # The third item is play or pause.
+    Menu-Keys Down, Down, Down, Return
     Check 'choosing Play or Pause works' (Wait-For { (Paused) -ne $paused })
     if (Paused) { Key K }
 
@@ -654,8 +654,8 @@ With-Feather 'Subtitles beside and inside a film (AC6)' "`"$film`"" {
     Write-Host 'The right click menu has the tracks'
     $middle = Center
     Right-Click $middle.x $middle.y
-    # Open, Play, Previous, Next, Speed, Repeat, Sound, Subtitles: the last one opens on Off.
-    Menu-Keys @('Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Right', 'Return')
+    # Open, Copied link, Play, Previous, Next, Speed, Repeat, Sound, Subtitles: the last one opens on Off.
+    Menu-Keys @('Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Right', 'Return')
     Check 'its Subtitles submenu turns them off' (Wait-For { -not (Menu-Up) -and (Subtitle) -eq '' }) (Subtitle)
 
     Write-Host 'Subtitle files'
@@ -1019,9 +1019,9 @@ With-Feather 'The keys on a sheet' "`"$film`"" {
     Check 'H names the delay' (Wait-For { (Label-Text) -eq 'Subtitles +0.1 s' } 1) (Label-Text)
     Turn-Wheel $middle.x $middle.y 1
     Check 'a label goes after a turn of the wheel too' (Wait-For { (Label-Text) -eq '' } 3) (Label-Text)
-    # Subtitles is the eighth item, and the reset is the last of its submenu.
+    # Subtitles is the ninth item, and the reset is the last of its submenu.
     Right-Click $middle.x $middle.y
-    Menu-Keys @('Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Right', 'Up', 'Return')
+    Menu-Keys @('Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Right', 'Up', 'Return')
     Check 'the menu takes the delay back' (Wait-For { (Label-Text) -eq 'Subtitles +0.0 s' } 2) (Label-Text)
     Control-Key W -Posted
     Check 'Ctrl W closes the window' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)

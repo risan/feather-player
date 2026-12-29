@@ -4,9 +4,13 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HGLOBAL, HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
     DragFinish, DragQueryFileW, FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
@@ -21,6 +25,7 @@ use crate::layout::{Action, Row, SPEEDS, speed_text};
 use crate::playlist::{MUSIC, Repeat, VIDEO};
 use crate::sys::Com;
 use crate::update::Version;
+use crate::web;
 
 /// The files that the user chose, or none when the dialog was cancelled.
 pub fn choose_files(window: HWND) -> Vec<PathBuf> {
@@ -309,6 +314,13 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
         true,
         false,
     )?;
+    items.add(
+        menu,
+        "Play the copied link\tCtrl+V",
+        command(Command::Paste),
+        true,
+        false,
+    )?;
     separate(menu)?;
     items.add(
         menu,
@@ -411,6 +423,52 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
         true,
         state.daily,
     )
+}
+
+/// The text on the clipboard, unless it is too long for a link.
+pub fn copied_text(window: HWND) -> Option<String> {
+    // Another program can hold it for a moment, such as one that keeps what was copied.
+    let open = || {
+        // SAFETY: the window is live. It is closed below.
+        unsafe { OpenClipboard(Some(window)) }.is_ok()
+    };
+    let opened = (0..10).any(|_| {
+        open() || {
+            std::thread::sleep(Duration::from_millis(10));
+
+            false
+        }
+    });
+
+    if !opened {
+        return None;
+    }
+
+    // SAFETY: the data belongs to the clipboard and stays until it is closed. It is a text that ends
+    // in NUL within the size of its memory.
+    unsafe {
+        let text = GetClipboardData(u32::from(CF_UNICODETEXT.0))
+            .ok()
+            .and_then(|data| {
+                let memory = HGLOBAL(data.0);
+                let start = GlobalLock(memory).cast::<u16>();
+
+                if start.is_null() {
+                    return None;
+                }
+
+                let size = (GlobalSize(memory) / 2).min(web::LONGEST + 1);
+                let all = std::slice::from_raw_parts(start, size);
+                let end = all.iter().position(|unit| *unit == 0);
+                let text = end.map(|end| String::from_utf16_lossy(&all[..end]));
+                GlobalUnlock(memory).ok();
+
+                text
+            });
+        CloseClipboard().ok();
+
+        text
+    }
 }
 
 /// Shows a menu at a point of the screen, waits until it is closed, and returns what the chosen item

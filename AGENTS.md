@@ -25,6 +25,9 @@ CI runs the format, the lints and the tests that need no films.
   of the arguments of `--resume` cuts them off from updates.
 - Never install a program before its signature and its version are checked.
 
+- A plugin's answer comes from the web: it may name web addresses, never files. `docs/plugins.md` is the
+  promise to people who wrote one, so version 1 of the question and the answer must keep working.
+
 ## Release
 1. Raise the version in `Cargo.toml` and `Cargo.lock`, `CHANGELOG.md` and `site/public/index.html`, and
    merge that with green checks.

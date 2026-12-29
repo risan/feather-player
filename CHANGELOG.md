@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+New:
+- **Links.** Copy the address of a video or music file on the web and press **Ctrl+V**. It plays while it comes in, and jumps to any place if the server allows it.
+- **Plugins.** A small program of your own can teach Feather Player the links of a web site. See [docs/plugins.md](docs/plugins.md).
+
+Better:
+- Less memory after a jump: at most about 50 MB instead of 114 MB for 1080p, and 135 MB instead of 279 MB for 4K.
+- Faster jumps in most videos: a jump in 4K takes about 190 ms instead of 280.
+
 ## 0.3.0
 
 New:
