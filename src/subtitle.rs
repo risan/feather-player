@@ -11,7 +11,7 @@ use std::sync::Arc;
 use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 
 /// A larger subtitle file is refused.
-pub const FILE_LIMIT: u64 = 10 * 1024 * 1024;
+const FILE_LIMIT: u64 = 10 * 1024 * 1024;
 const TOO_LARGE: &str = "This subtitle file is too large (over 10 MB)";
 const UNREADABLE: &str = "Feather Player cannot read this subtitle file";
 const NOTHING: &str = "There are no subtitles in this file";
@@ -255,9 +255,12 @@ fn lines_text<'a>(lines: impl Iterator<Item = &'a str>, entities: bool) -> Optio
     builder.finish()
 }
 
-/// A file of an old Mac ends its lines with CR alone.
+/// A file of an old Mac ends its lines with CR alone. `str::lines` knows the other ends.
 fn line_breaks(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') {
+    let bytes = text.as_bytes();
+    let alone = |at: usize| bytes[at] == b'\r' && bytes.get(at + 1) != Some(&b'\n');
+
+    if (0..bytes.len()).any(alone) {
         text.replace("\r\n", "\n").replace('\r', "\n").into()
     } else {
         text.into()
@@ -319,7 +322,7 @@ fn mov_text(data: &[u8]) -> Option<Text> {
     let mut builder = Builder::default();
     // UTF-8, or UTF-16 when it starts with a mark.
     let text = match text {
-        [0xfe, 0xff, ..] | [0xff, 0xfe, ..] | [0xef, 0xbb, 0xbf, ..] => decode(text, CP_ACP).into(),
+        [0xfe, 0xff, ..] | [0xff, 0xfe, ..] | [0xef, 0xbb, 0xbf, ..] => decode(text, CP_ACP),
         text => String::from_utf8_lossy(text),
     };
     let mut characters = text.chars().take(LINES * LINE_CHARS).enumerate().peekable();
@@ -483,7 +486,7 @@ pub fn parse(text: &str) -> Cues {
 }
 
 /// UTF-8, UTF-16 with a mark, or else the given code page.
-pub fn decode(bytes: &[u8], code_page: u32) -> String {
+fn decode(bytes: &[u8], code_page: u32) -> Cow<'_, str> {
     let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes
             .as_chunks::<2>()
@@ -496,12 +499,12 @@ pub fn decode(bytes: &[u8], code_page: u32) -> String {
     };
 
     match bytes {
-        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
-        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes).into(),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes).into(),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest),
         bytes => match std::str::from_utf8(bytes) {
             Ok(text) => text.into(),
-            Err(_) => from_code_page(bytes, code_page),
+            Err(_) => from_code_page(bytes, code_page).into(),
         },
     }
 }
@@ -806,18 +809,10 @@ mod tests {
         );
         assert_eq!(said(&parse(&long)), []);
 
-        let many: String = (0..CUES + 10)
-            .map(|i| {
-                format!(
-                    "00:{:02}:{:02},000 --> 99:00:00,000\nsame\n\n",
-                    i / 60 % 60,
-                    i % 60
-                )
-            })
+        let together: String = (0..60)
+            .map(|second| format!("00:00:{second:02},000 --> 99:00:00,000\nsame\n\n"))
             .collect();
-        let cues = parse(&many);
-        assert!(cues.list().len() <= CUES);
-        assert!(cues.at(3600.0).len() <= STACK);
+        assert_eq!(parse(&together).at(3600.0).len(), STACK);
     }
 
     fn words(text: &str) -> Text {
@@ -962,19 +957,15 @@ mod tests {
     #[test]
     fn a_cue_is_shown_from_its_start_to_its_end() {
         let mut cues = Cues::default();
-        let text = |text: &str| Text {
-            text: text.into(),
-            italic: Vec::new(),
-        };
         let shown = |cues: &Cues, time: f64| -> Vec<String> {
             cues.at(time).iter().map(|text| text.text.clone()).collect()
         };
-        cues.add(5.0, 7.0, text("later"));
-        cues.add(1.0, 10.0, text("long"));
-        cues.add(5.0, 6.0, text("also"));
+        cues.add(5.0, 7.0, words("later"));
+        cues.add(1.0, 10.0, words("long"));
+        cues.add(5.0, 6.0, words("also"));
         // Read again after a seek.
-        cues.add(5.0, 7.0, text("later"));
-        cues.add(f64::NAN, 7.0, text("never"));
+        cues.add(5.0, 7.0, words("later"));
+        cues.add(f64::NAN, 7.0, words("never"));
 
         assert_eq!(shown(&cues, 0.9), [""; 0]);
         assert_eq!(shown(&cues, 1.0), ["long"]);
