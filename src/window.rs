@@ -124,6 +124,8 @@ struct App {
     update: Cell<State>,
     /// A check from the menu is under way.
     checking: Cell<bool>,
+    /// When the daily check was last turned on or off here.
+    daily_chosen: Cell<Option<i64>>,
     answers: Answers,
     /// What to go on with after an update, until the file is opened.
     resume: Cell<Option<Resume>>,
@@ -406,6 +408,7 @@ impl App {
             menu: ui.menu,
             rows: ui.rows.clone(),
             menu_scroll: ui.menu_scroll,
+            keys: ui.keys,
             recent,
             tooltip: ui.tooltip,
             label: ui.label.as_ref().map(|(text, _)| text.clone()),
@@ -414,6 +417,7 @@ impl App {
             muted: self.muted.get(),
             speed: self.speed.get(),
             update: self.update.get().button(),
+            update_hint: self.update.get().hint(),
         };
         drop(ui);
         drop(playlist);
@@ -508,7 +512,7 @@ impl App {
             TOOLTIP_TIMER => {
                 let mut ui = self.ui.borrow_mut();
                 // A menu opens over the button that the mouse is still on.
-                ui.tooltip = ui.hover.filter(|_| ui.menu.is_none());
+                ui.tooltip = ui.hover.filter(|_| ui.menu.is_none() && !ui.keys);
             }
             LABEL_TIMER => self.ui.borrow_mut().label = None,
             DRAG_TIMER => self.drag_seek(),
@@ -613,6 +617,8 @@ impl App {
             }
             // Without this, Alt+Enter would beep.
             WM_SYSCHAR if wparam.0 == usize::from(VK_RETURN.0) => {}
+            // The key that opened the sheet of the keys is still held.
+            WM_CHAR if self.ui.borrow().keys => {}
             WM_CHAR => {
                 if let Some(command) = char::from_u32(wparam.0 as u32).and_then(input::character) {
                     self.command(command);
@@ -796,6 +802,7 @@ pub fn run(options: Options) -> Result<i32> {
         folder,
         update: Cell::default(),
         checking: Cell::new(false),
+        daily_chosen: Cell::new(None),
         answers: channel(),
         resume: Cell::new(options.resume),
         sized: Cell::new(sized),

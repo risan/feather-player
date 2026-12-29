@@ -16,10 +16,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::input::Command;
+use crate::input::{Command, SUBTITLE_STEP};
 use crate::layout::{Action, Row, SPEEDS, speed_text};
 use crate::playlist::{MUSIC, VIDEO};
 use crate::sys::Com;
+use crate::update::Version;
 
 /// The files that the user chose, or none when the dialog was cancelled.
 pub fn choose_files(window: HWND) -> Vec<PathBuf> {
@@ -167,6 +168,8 @@ pub struct MenuState {
     pub speed: f64,
     /// The rows of the tracks menu.
     pub tracks: Vec<Row>,
+    /// How many seconds later than usual the subtitles show.
+    pub delay: f64,
     /// The words of the update button, and whether it can be pressed.
     pub update: Option<(String, bool)>,
     /// No check for updates is under way.
@@ -236,13 +239,29 @@ fn add_submenu(menu: HMENU, title: &str, fill: impl FnOnce(HMENU) -> Result<()>)
     }
 }
 
+fn add_delay(items: &mut Items<Chosen>, menu: HMENU, delay: f64) -> Result<()> {
+    let shift = |seconds| Chosen::Command(Command::Shift(seconds));
+    separate(menu)?;
+    let step = SUBTITLE_STEP;
+    items.add(menu, "Earlier by 0.1 s\tG", shift(-step), true, false)?;
+    items.add(menu, "Later by 0.1 s\tH", shift(step), true, false)?;
+
+    if delay != 0.0 {
+        let text = format!("Reset the delay of {delay:+.1} s");
+        items.add(menu, &text, shift(-delay), true, false)?;
+    }
+
+    Ok(())
+}
+
 /// Adds one submenu for the sound tracks and one for the subtitles, when the file has them.
-fn add_tracks(items: &mut Items<Chosen>, menu: HMENU, tracks: &[Row]) -> Result<()> {
-    for group in tracks.split(|row| *row == Row::Separator) {
+fn add_tracks(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()> {
+    for group in state.tracks.split(|row| *row == Row::Separator) {
         let Some((Row::Heading(name), rows)) = group.split_first() else {
             continue;
         };
-        let key = if *name == "Sound" { "A" } else { "S" };
+        let subtitles = *name == "Subtitles";
+        let key = if subtitles { "S" } else { "A" };
 
         add_submenu(menu, &format!("{name}\t{key}"), |submenu| {
             for row in rows {
@@ -255,6 +274,10 @@ fn add_tracks(items: &mut Items<Chosen>, menu: HMENU, tracks: &[Row]) -> Result<
                 {
                     items.add(submenu, text, Chosen::Track(*action), *enabled, *on)?;
                 }
+            }
+
+            if subtitles {
+                add_delay(items, submenu, state.delay)?;
             }
 
             Ok(())
@@ -309,7 +332,7 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
             )
         })
     })?;
-    add_tracks(items, menu, &state.tracks)?;
+    add_tracks(items, menu, state)?;
     separate(menu)?;
     items.add(
         menu,
@@ -332,7 +355,12 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
         state.file,
         false,
     )?;
+    items.add(menu, "Keys\tF1", command(Command::Keys), true, false)?;
     separate(menu)?;
+    let version = HSTRING::from(format!("Feather Player {}", Version::current()));
+    // Only to be read.
+    // SAFETY: the menu is live and the text is copied.
+    unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &version)? };
 
     if let Some((words, usable)) = &state.update {
         items.add(menu, words, Chosen::Update, *usable, false)?;
@@ -464,6 +492,7 @@ mod tests {
                 Row::Heading("Subtitles"),
                 item("Off", Action::Subtitle(None)),
             ],
+            delay: 0.3,
             update: Some(("Update to 0.2.0".into(), true)),
             can_check: true,
             daily: true,
@@ -488,6 +517,10 @@ mod tests {
             ("1.25\u{d7}", Chosen::Command(Command::Speed(1.25))),
             ("English", Chosen::Track(Action::Sound(0))),
             ("Off", Chosen::Track(Action::Subtitle(None))),
+            (
+                "Reset the delay of +0.3 s",
+                Chosen::Command(Command::Shift(-0.3)),
+            ),
             ("Show in Explorer", Chosen::ShowInExplorer),
             ("Update to 0.2.0", Chosen::Update),
         ] {

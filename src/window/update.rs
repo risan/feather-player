@@ -13,10 +13,15 @@ use super::{App, HWND, NOTICE, SETTLE_TIMER, UPDATED};
 use crate::memory::{self, Change, Store};
 use crate::player::Session;
 use crate::shell;
+use crate::sys::{self, SECOND};
 use crate::update::{self, Answer, Version};
 
 /// How often a window that stays open looks whether the daily check is due, in milliseconds.
 const LOOK_AGAIN: u32 = 60 * 60 * 1000;
+/// How long a check may take to answer, in milliseconds. Its answer takes the place of the label.
+const LOOKING: u32 = 60 * 1000;
+/// By when a choice of the user is surely in the file, on the counter of `sys::now`.
+const WRITTEN: i64 = 5 * SECOND as i64;
 /// How long the new program may take to show its window, in milliseconds.
 const START_LIMIT: u32 = 5000;
 /// How long it must then stay, in milliseconds.
@@ -90,28 +95,55 @@ impl State {
                 }
                 (Task::Install, Answer::Current(_)) => (State::None, Some(up_to_date(own))),
                 // A check that ends while the update is under way.
-                _ => (self, None),
+                _ => (self, (task == Task::Asked).then(|| self.answer(own))),
             };
         }
 
+        let asked = task == Task::Asked;
         // A check that began before the install can answer after it, and then knows less.
         let dealt_with = self.dealt_with();
-
-        match answer {
+        let state = match answer {
+            Answer::Failed(why) => return (self, asked.then_some(why)),
             Answer::Found(version) if dealt_with.is_none_or(|known| version > known) => {
-                (State::Available(version), None)
+                State::Available(version)
             }
             // Another window has updated the program.
             Answer::Current(on_disk)
                 if on_disk > own && dealt_with.is_none_or(|known| on_disk >= known) =>
             {
-                (State::Ready(on_disk), None)
+                State::Ready(on_disk)
             }
-            Answer::Current(_) if dealt_with.is_none() => {
-                (State::None, (task == Task::Asked).then(|| up_to_date(own)))
+            Answer::Current(_) if dealt_with.is_none() => State::None,
+            // The user wants to know how it is now, whatever went wrong before.
+            Answer::Found(version) if asked && matches!(self, State::Failed(_)) => {
+                State::Available(version)
             }
-            Answer::Failed(why) => (self, (task == Task::Asked).then_some(why)),
-            _ => (self, None),
+            Answer::Current(_) if asked && !matches!(self, State::Ready(_)) => State::None,
+            _ => self,
+        };
+
+        (state, asked.then(|| state.answer(own)))
+    }
+
+    /// What a check that the user asked for says.
+    fn answer(self, own: Version) -> String {
+        match self {
+            State::None => up_to_date(own),
+            State::Updating(version, _) => format!("Updating to {version}"),
+            State::Ready(version) => format!("Restart to update to {version}"),
+            State::Available(version) | State::Failed(version) | State::NoAccess(version) => {
+                format!("Feather Player {version} is available")
+            }
+        }
+    }
+
+    /// What pressing the button does, for its tooltip.
+    pub fn hint(self) -> &'static str {
+        match self {
+            State::None | State::Updating(..) => "",
+            State::Available(_) | State::Failed(_) => "Installs while you go on",
+            State::Ready(_) => "Starts the new version at the same place",
+            State::NoAccess(_) => "Opens the download page",
         }
     }
 }
@@ -199,6 +231,7 @@ impl App {
     /// needed any more, and then again and again.
     pub(super) fn settled(&self) {
         self.set_timer(SETTLE_TIMER, LOOK_AGAIN);
+        self.read_daily();
         // What the user has just chosen here may not be written yet.
         let folder = self.folder.clone().filter(|_| self.memory.borrow().updates);
 
@@ -217,6 +250,7 @@ impl App {
     pub(super) fn check_for_updates(&self) {
         let folder = self.folder.clone();
         self.checking.set(true);
+        self.label("Looking for updates\u{2026}".into(), None, LOOKING);
         self.wait_for(Task::Asked, move |tell| {
             update::check(folder.as_deref(), tell);
         });
@@ -268,6 +302,21 @@ impl App {
     pub(super) fn toggle_daily(&self) {
         let on = !self.memory.borrow().updates;
         self.remember(Change::Updates(on));
+        self.daily_chosen.set(Some(sys::now()));
+    }
+
+    /// Takes over whether the daily check is on: another window may have changed it.
+    pub(super) fn read_daily(&self) {
+        let written = self
+            .daily_chosen
+            .get()
+            .is_none_or(|chosen| sys::now() - chosen > WRITTEN);
+
+        if let Some(folder) = self.folder.as_ref().filter(|_| written)
+            && let Ok(memory) = memory::read(folder)
+        {
+            self.memory.borrow_mut().updates = memory.updates;
+        }
     }
 
     /// Starts the new program with what plays now, and closes this window. The new one starts while
@@ -436,7 +485,10 @@ mod tests {
             after(Task::Install, Answer::NoAccess).0,
             State::NoAccess(new)
         );
-        assert_eq!(after(Task::Asked, Answer::Current(own)), (updating, None));
+        assert_eq!(
+            after(Task::Asked, Answer::Current(own)),
+            (updating, Some("Updating to 0.2.0".into()))
+        );
         assert_eq!(after(Task::Daily, Answer::Found(new)), (updating, None));
     }
 
@@ -449,18 +501,16 @@ mod tests {
             (State::Failed(new), Answer::Failed("no".into())),
             (State::NoAccess(new), Answer::NoAccess),
         ] {
-            for task in [Task::Daily, Task::Asked] {
-                for late in [Answer::Found(new), Answer::Current(own)] {
-                    // The check answers before the install does, and after it.
-                    let updating = State::Updating(new, 7);
-                    let (before, _) = updating.after(task, late.clone(), own);
-                    assert_eq!(before.after(Task::Install, answer.clone(), own).0, state);
-                    assert_eq!(state.after(task, late, own), (state, None));
-                }
-
-                let found = state.after(task, Answer::Found(newer), own);
-                assert_eq!(found, (State::Available(newer), None));
+            for late in [Answer::Found(new), Answer::Current(own)] {
+                // The check answers before the install does, and after it.
+                let updating = State::Updating(new, 7);
+                let (before, _) = updating.after(Task::Daily, late.clone(), own);
+                assert_eq!(before.after(Task::Install, answer.clone(), own).0, state);
+                assert_eq!(state.after(Task::Daily, late, own), (state, None));
             }
+
+            let found = state.after(Task::Daily, Answer::Found(newer), own);
+            assert_eq!(found, (State::Available(newer), None));
         }
 
         // Two installs, and a check from between them.
@@ -479,7 +529,42 @@ mod tests {
             (State::Updating(new, 0), Task::Install),
         ] {
             let after = state.after(task, Answer::Current(new), own);
-            assert_eq!(after, (State::Ready(new), None));
+            assert_eq!(after.0, State::Ready(new));
+        }
+    }
+
+    #[test]
+    fn a_check_from_the_menu_always_answers() {
+        let (own, new) = (version("0.1.0"), version("0.2.0"));
+        let says = |state: State, answer| {
+            let (state, text) = state.after(Task::Asked, answer, own);
+
+            (state, text.unwrap())
+        };
+        let available = "Feather Player 0.2.0 is available".to_string();
+
+        // An update that failed can be found again, and then starts afresh.
+        for before in [State::None, State::Failed(new)] {
+            let after = says(before, Answer::Found(new));
+            assert_eq!(after, (State::Available(new), available.clone()));
+        }
+
+        let after = says(State::NoAccess(new), Answer::Found(new));
+        assert_eq!(after, (State::NoAccess(new), available));
+
+        let after = says(State::Failed(new), Answer::Current(own));
+        let none = "Feather Player 0.1.0 is up to date".into();
+        assert_eq!(after, (State::None, none));
+
+        // The one that is in place already, also when the check began before it was.
+        for answer in [
+            Answer::Found(new),
+            Answer::Current(new),
+            Answer::Current(own),
+        ] {
+            let after = says(State::Ready(new), answer);
+            let restart = "Restart to update to 0.2.0".into();
+            assert_eq!(after, (State::Ready(new), restart));
         }
     }
 

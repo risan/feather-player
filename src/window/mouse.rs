@@ -85,7 +85,9 @@ impl App {
     fn hover(&self, part: Option<Part>, row: Option<usize>) {
         let changed = {
             let mut ui = self.ui.borrow_mut();
-            let changed = ui.hover != part || ui.list_hover != row;
+            // The number of the volume stays while its bar is dragged.
+            let changed = (ui.hover != part || ui.list_hover != row)
+                && !matches!(ui.grab, Some(Grab::Volume));
             ui.hover = part;
             ui.list_hover = row;
 
@@ -225,10 +227,16 @@ impl App {
         if let Some(rect) = layout.part(Part::Volume) {
             let volume = layout::fraction(Part::Volume, rect, x) as f32;
             self.set_volume(volume, false);
+            self.show_volume();
         }
     }
 
     pub(super) fn mouse_down(&self, lparam: LPARAM, double: bool) {
+        if std::mem::take(&mut self.ui.borrow_mut().keys) {
+            self.refresh();
+            return;
+        }
+
         let (x, y) = self.units(frame::point(lparam));
         let layout = self.layout();
         let in_menu = {

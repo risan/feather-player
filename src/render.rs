@@ -787,6 +787,12 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
         }
 
         let mut turn = playing.turn(&mut display, &screen.chain, target.window);
+
+        // Nobody watches a minimized video, so the screen may go off. The PC stays awake.
+        if hidden && turn.keep_awake != EXECUTION_STATE(0) {
+            turn.keep_awake = ES_SYSTEM_REQUIRED;
+        }
+
         dirty |= turn.changed;
 
         if turn.keep_awake != awake {

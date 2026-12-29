@@ -273,6 +273,13 @@ pub fn speed_text(speed: f64) -> String {
     format!("{speed}\u{d7}")
 }
 
+pub fn volume_text(volume: f32, muted: bool) -> String {
+    match muted {
+        true => "Muted".into(),
+        false => format!("Volume {:.0} %", volume * 100.0),
+    }
+}
+
 /// About the width of digits and punctuation at the size of the controls.
 fn text_width(text: &str) -> f32 {
     text.chars()
@@ -618,6 +625,13 @@ pub fn tooltip(button: Rect, stage: Rect, width: f32) -> Rect {
     let top = stage.bottom - TOOLTIP_LIFT - TOOLTIP_HEIGHT;
 
     Rect::new(left, top, width, TOOLTIP_HEIGHT)
+}
+
+/// The tooltip of a button in the title bar, below it.
+pub fn title_tooltip(button: Rect, window_width: f32, width: f32) -> Rect {
+    let left = button.left.min(window_width - width - 4.0).max(4.0);
+
+    Rect::new(left, button.bottom + 2.0, width, TOOLTIP_HEIGHT)
 }
 
 /// The whole name of a row of the list: above the row, or below it where there is no room above.

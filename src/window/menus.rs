@@ -223,6 +223,7 @@ impl App {
     /// The menu of a right click, or of the menu key. None leaves the message to Windows, which
     /// shows the window's own menu for the title bar.
     pub(super) fn context_menu(&self, lparam: LPARAM) -> Option<LRESULT> {
+        self.ui.borrow_mut().keys = false;
         let layout = self.layout();
         let mut point = frame::point(lparam);
         let under;
@@ -251,6 +252,7 @@ impl App {
         let file = kind != Kind::Empty;
         let situation = self.situation();
         let offered = self.update.get();
+        self.read_daily();
         let state = MenuState {
             file,
             playing: file && !self.is_stopped(),
@@ -262,6 +264,9 @@ impl App {
             full_screen: self.windowed.get().is_some(),
             speed: self.speed.get(),
             tracks: self.rows(),
+            delay: self
+                .with_session(|session| session.shared.state().subtitles.offset)
+                .unwrap_or(0.0),
             update: offered.button(),
             can_check: !self.checking.get(),
             daily: self.memory.borrow().updates,

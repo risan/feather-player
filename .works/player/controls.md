@@ -16,7 +16,7 @@ button that does nothing is worse than no button.
 - They stay while paused, while the mouse is over them, while dragging, while a menu is open, and while
   the keyboard focus is on a control. Leaving the window hides them at once when it plays.
 - A keyboard command does not bring all controls back. A small label in the top left says what happened
-  for 1 s: `Volume 70 %`, `Muted`, `+5 s  16:09`, `1.25x`, `Paused`, `Playing`. No label when the controls are visible
+  for 1 s, also over music when the window is too narrow for the volume bar: `Volume 70 %`, `Muted`, `+5 s  16:09`, `1.25x`, `Paused`, `Playing`. No label when the controls are visible
   and already show it.
 - Fades take 150 ms, and none when Windows has animations off. No timer runs when nothing changes.
 - Music and the empty window always show everything.
@@ -27,8 +27,8 @@ button that does nothing is worse than no button.
 | Seek bar | 24 DIP high target. Click jumps, drag follows with a jump at most every 100 ms and an exact one on release. Hover shows the time under the mouse and a lighter part. The knob shows on hover, drag and focus | |
 | Play / pause | filled glyph, shows what the click will do | `Play  Space` |
 | Previous, next | dimmed when there is nothing to go to: previous in the first 3 s of the first file, next on the last | `Next file  N` |
-| Volume | click mutes, the glyph shows muted / low / high; bar drags; wheel anywhere is 5 % | `Mute  M` |
-| Time | click changes between length and time left | |
+| Volume | click mutes, the glyph shows muted / low / high; bar drags; wheel anywhere is 5 %. The bar shows its number while it changes | `Mute  M`, `Volume 70 %  ↑ ↓` |
+| Time | click changes between length and time left | `Show the time left` |
 | Speed | menu: 0.5, 0.75, 1, 1.25, 1.5, 2 | `Speed  [ ]` |
 | Tracks (3) | one menu with Sound and Subtitles; hidden when there is no choice | |
 | Files | opens the list | `Files in this folder  L` |
@@ -44,15 +44,20 @@ button that does nothing is worse than no button.
 ## Picture
 - Click: play or pause, at once. Double click: full screen, and the first click is undone.
 - Dragging the picture moves the window. Right click opens a menu at the mouse with every command and its
-  key: Open, Play, Previous, Next, Speed, Files, Full screen, Show in Explorer.
+  key: Open, Play, Previous, Next, Speed, Files, Full screen, Show in Explorer, Keys. The subtitles
+  submenu ends with `Earlier by 0.1 s`, `Later by 0.1 s` and, when they are moved, `Reset the delay of +0.3 s`.
 
 ## Keys
-Space or K play, Left / Right 5 s, Ctrl Left / Right 60 s, Home start, Up / Down volume, M mute, F or
+Space or K play, Left / Right 5 s, Ctrl Left / Right 60 s, Home start, End
+5 s before the end, 0 to 9 that tenth of the file (without a modifier), Up / Down volume, M mute, F or
 F11 or Alt Enter full screen, Esc closes a menu, then the list, then full screen, N or Page Down next, P or
-Page Up previous, `[` `]` speed, Backspace normal speed, `,` `.` one picture back or on while paused (back may
-be left out when it needs more than a seek), L list, Ctrl O open, media keys of the keyboard. Tab and Shift
+Page Up previous, `[` `]` speed, Backspace normal speed, `,` `.` one picture back or on, which pauses a
+video that plays, L list, Ctrl O open, Ctrl W or Ctrl Q close, F1 or `?` the sheet of the keys, media keys of the keyboard. Tab and Shift
 Tab move the focus with a visible ring; Space or Enter presses it; arrows move in menus, the list and
 the bars. Without focus the arrows mean seek and volume.
+
+The sheet of the keys lies over the window in the look of the menus, in three columns. Any key or click closes
+it and does nothing else. A low window cuts its last rows, a narrow one its last columns.
 
 ## Files in the folder
 - The files of the same folder that Feather can open, sorted like Explorer (`StrCmpLogicalW`). Only names:
@@ -80,6 +85,8 @@ the bars. Without focus the arrows mean seek and volume.
 ## Empty window
 - Open file, `Ctrl O`, `or drop it here`, in the middle of the window until there are recent files to
   stand below them. Recent files (3).
+- While nothing has the focus, Enter opens the newest recent file, or asks for one when there is none, and Space
+  asks for one.
 
 ## Updates
 - Nothing shows while there is no newer version, and no dialog ever opens. A film whose controls are away
@@ -95,15 +102,21 @@ the bars. Without focus the arrows mean seek and volume.
   changed since, it does nothing.
 - A failure is said in the top left while the controls show, and the button says `Try update again`. In a
   folder that cannot be written it says `Download 0.2.0` and opens the download page in the browser.
-- The right click menu ends with what the button does, `Check for updates`, and `Check for updates daily`
-  with a check mark, which is remembered. A check from the menu answers in the top left: `Feather Player
-  0.1.0 is up to date`, `Could not reach GitHub` or `Could not read the latest release`.
+- The tooltip of the button says what a click does: `Installs while you go on`, `Starts the new version at the
+  same place` or `Opens the download page`.
+- The right click menu ends with the version of Feather, what the button does, `Check for updates`, and
+  `Check for updates daily` with a check mark, which is remembered and is the same in every open window.
+- A check from the menu says `Looking for updates…` in the top left at once, and then always answers there:
+  `Feather Player 0.1.0 is up to date`, `Feather Player 0.2.0 is available`, `Restart to update to 0.2.0`,
+  `Could not reach GitHub` or `Could not read the latest release`. After a failed update it brings back
+  `Update to 0.2.0`.
 - The daily check comes 5 s after the start, at most once a day over all windows, also after one that
   failed. A window that stays open looks every hour whether a day has passed.
 
 ## Limits
 - AC3 and AC4 stay true with all of this: 20 MB empty and with music, also with a cover, 200 ms to start.
 - Changing speed keeps the pitch. What it needs is loaded only when the speed is not 1.
+- A minimized window draws nothing. A video in it lets the screen go off, but not the PC to sleep.
 - Playing without visible controls costs no more than before. The controls never delay a picture: AC2
   holds while they fade and while the list scrolls.
 - All text and glyphs come from fonts of Windows. Segoe Fluent Icons is missing on Windows 10: use Segoe

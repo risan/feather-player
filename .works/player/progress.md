@@ -92,10 +92,15 @@
 - `native/media.c`: demux, packet queues, decode, seek, resample, speed, tags, cover. One thread owns it.
 - `src/player.rs`: the shared state and the decode thread. `src/audio.rs`: the time keeping thread
   (WASAPI, or the performance counter with no sound). `src/render.rs`: the only user of the swap chain,
-  with `src/paint.rs` (Direct2D) for everything but the picture.
-- `src/window.rs` with `window/mouse.rs` and `window/commands.rs`: the UI thread. It gives the renderer
-  a `View`. Both ask `src/layout.rs` where things are. `window/ui.rs` holds what mouse and keyboard
-  hold, and `Ui::settle` is the one place that drops it when the file, list or size changes. `frame.rs`
+  with `src/paint.rs` (Direct2D) for everything but the picture. It draws only what looks different from
+  the last time (`same_look`), and nothing while the window is minimized.
+- `src/paint/`: `controls.rs` title bar and controls, `menus.rs` menus, tooltips and the sheet of the keys,
+  `pages.rs` the empty window, music and the list, `subtitles.rs`, and `tools.rs` colours, fonts and shapes.
+- `src/window.rs`: the UI thread and its messages. It gives the renderer a `View`. Both ask `src/layout.rs`
+  where things are. `window/files.rs` opens and plays files, and recovers the graphics card,
+  `window/commands.rs` does what keys and controls say, `window/mouse.rs` the mouse, `window/menus.rs` the
+  tracks menu and the right click menus, `window/query.rs` answers `drive.ps1`. `window/ui.rs` holds what
+  mouse and keyboard hold, and `Ui::settle` is the one place that drops it when the file, list or size changes. `frame.rs`
   title bar and size, `shell.rs` dialog, drop, menu and Explorer, `playlist.rs` folder order,
   `folder.rs` the thread that reads folders, `input.rs` keys.
 - `src/subtitle.rs`: the parser of SRT, ASS, WebVTT and mov_text (our own, no FFmpeg subtitle
