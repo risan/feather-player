@@ -10,7 +10,7 @@ const LIBRARIES: [&str; 10] = [
     "swresample",
     "avutil",
     "dav1d",
-    "zs",
+    "libzs",
     "bz2",
     "lzma",
 ];

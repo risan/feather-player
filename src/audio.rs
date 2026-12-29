@@ -26,6 +26,8 @@ const DEVICE_BUFFER: i64 = 1_000_000;
 const PICTURE_WAIT: Duration = Duration::from_millis(200);
 /// How often to look for another default device.
 const DEVICE_CHECK: Duration = Duration::from_millis(500);
+/// How often a sound card asks for more, and the silence that stands for one.
+const PERIOD: Duration = Duration::from_millis(10);
 
 fn default_device() -> Result<IMMDevice> {
     // SAFETY: COM is initialized on the calling thread.
@@ -36,10 +38,8 @@ fn default_device() -> Result<IMMDevice> {
     }
 }
 
-/// A name that changes when the default device does. None when there is no device.
-fn device_name() -> Option<String> {
-    let device = default_device().ok()?;
-
+/// A name that is another for each device.
+fn name_of(device: &IMMDevice) -> Option<String> {
     // SAFETY: GetId returns a NUL terminated string that the caller frees with CoTaskMemFree.
     unsafe {
         let name = device.GetId().ok()?;
@@ -74,6 +74,11 @@ fn mix_format() -> Result<SoundFormat> {
     }
 }
 
+/// A name that changes when the default device does. None when there is no device.
+fn default_name() -> Option<String> {
+    name_of(&default_device().ok()?)
+}
+
 /// The format of the default device. COM must be initialized on the calling thread.
 pub fn default_format() -> SoundFormat {
     mix_format().unwrap_or(SoundFormat {
@@ -91,24 +96,21 @@ struct Card {
     ready: Event,
     frequency: u64,
     frames: u32,
-    rate: u32,
-    channels: usize,
+    sound: SoundFormat,
     name: Option<String>,
 }
 
 impl Card {
-    /// Windows converts from `rate` and `channels` to what the device takes, so that the device can
-    /// change while the file plays.
+    /// Windows converts from `sound` to what the device takes, so that the device can change while
+    /// the file plays.
     fn open(sound: SoundFormat) -> Result<Card> {
-        let rate = sound.rate;
-        let channels = usize::from(sound.channels);
         let block = sound.channels * 4;
         let format = WAVEFORMATEXTENSIBLE {
             Format: WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_EXTENSIBLE,
-                nChannels: channels as u16,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate * u32::from(block),
+                nChannels: sound.channels,
+                nSamplesPerSec: sound.rate,
+                nAvgBytesPerSec: sound.rate * u32::from(block),
                 nBlockAlign: block,
                 wBitsPerSample: 32,
                 cbSize: (size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16,
@@ -120,13 +122,13 @@ impl Card {
             dwChannelMask: sound.channel_mask,
             SubFormat: IEEE_FLOAT,
         };
-        let name = device_name();
+        let device = default_device()?;
         let ready = Event::new()?;
 
         // SAFETY: `format` is a complete WAVEFORMATEXTENSIBLE, and the event outlives the client,
         // which is stopped and released together with it.
         unsafe {
-            let client: IAudioClient = default_device()?.Activate(CLSCTX_ALL, None)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -150,26 +152,81 @@ impl Card {
                 ready,
                 frequency,
                 frames,
-                rate,
-                channels,
-                name,
+                sound,
+                name: name_of(&device),
             })
         }
     }
+
+    /// Frames played since the last reset, and the moment of that count.
+    fn position(&self) -> Result<(u64, i64)> {
+        let mut position = 0;
+        let mut moment = 0;
+        // SAFETY: both are writable.
+        unsafe { self.clock.GetPosition(&mut position, Some(&mut moment))? };
+        let frames =
+            u128::from(position) * u128::from(self.sound.rate) / u128::from(self.frequency);
+
+        Ok((frames as u64, moment as i64))
+    }
+
+    fn write(&self, fill: impl FnOnce(&mut [f32])) -> Result<()> {
+        // SAFETY: GetBuffer returns room for `free` frames of floats, the format given to Initialize,
+        // and it is released right after it is filled.
+        unsafe {
+            let free = self.frames - self.client.GetCurrentPadding()?;
+
+            if free > 0 {
+                let data = self.render.GetBuffer(free)?;
+                let count = free as usize * usize::from(self.sound.channels);
+                fill(std::slice::from_raw_parts_mut(data.cast(), count));
+                self.render.ReleaseBuffer(free, 0)?;
+            }
+        }
+
+        Ok(())
+    }
 }
 
-/// Where the sound goes: the sound card, or nowhere at the speed of one.
+/// Takes sound at the speed of a sound card, and drops it.
+struct Silent {
+    sound: SoundFormat,
+    written: u64,
+    /// Frames played before the latest start.
+    played: u64,
+    started: Option<i64>,
+    scrap: Vec<f32>,
+}
+
+impl Silent {
+    fn position(&self) -> (u64, i64) {
+        let now = sys::now();
+        let since = self.started.map_or(0, |start| {
+            ((now - start) as f64 / SECOND * f64::from(self.sound.rate)) as u64
+        });
+
+        ((self.played + since).min(self.written), now)
+    }
+
+    fn write(&mut self, fill: impl FnOnce(&mut [f32])) {
+        let room = u64::from(self.sound.rate) / 20;
+        let free = room.saturating_sub(self.written - self.position().0);
+        self.scrap
+            .resize(free as usize * usize::from(self.sound.channels), 0.0);
+        fill(&mut self.scrap);
+        self.written += free;
+    }
+
+    fn set_running(&mut self, running: bool) {
+        self.played = self.position().0;
+        self.started = running.then(sys::now);
+    }
+}
+
+/// Where the sound goes.
 enum Output {
     Card(Card),
-    Silent {
-        rate: u32,
-        channels: usize,
-        written: u64,
-        /// Frames played before the latest start.
-        played: u64,
-        started: Option<i64>,
-        scrap: Vec<f32>,
-    },
+    Silent(Silent),
 }
 
 impl Output {
@@ -178,133 +235,53 @@ impl Output {
     }
 
     fn silent(sound: SoundFormat) -> Output {
-        Output::Silent {
-            rate: sound.rate,
-            channels: usize::from(sound.channels),
+        Output::Silent(Silent {
+            sound,
             written: 0,
             played: 0,
             started: None,
             scrap: Vec::new(),
-        }
+        })
     }
 
     fn name(&self) -> Option<&str> {
         match self {
             Output::Card(card) => card.name.as_deref(),
-            Output::Silent { .. } => None,
-        }
-    }
-
-    /// Sleeps until there is work: room in the buffer while playing, else a command.
-    fn wait(&self, running: bool, wake: &Event) {
-        match self {
-            // The card signals each period. A command waits for the next one.
-            Output::Card(card) if running => card.ready.wait(Duration::from_millis(10)),
-            _ if running => wake.wait(Duration::from_millis(10)),
-            _ => wake.wait(Duration::from_millis(100)),
+            Output::Silent(_) => None,
         }
     }
 
     /// Passes the free part of the buffer to `fill`, which must fill all of it.
     fn write(&mut self, fill: impl FnOnce(&mut [f32])) -> Result<()> {
         match self {
-            Output::Card(card) => {
-                // SAFETY: GetBuffer returns room for `free` frames of floats, the format given to
-                // Initialize, and it is released right after it is filled.
-                unsafe {
-                    let free = card.frames - card.client.GetCurrentPadding()?;
+            Output::Card(card) => card.write(fill),
+            Output::Silent(silent) => {
+                silent.write(fill);
 
-                    if free > 0 {
-                        let data = card.render.GetBuffer(free)?;
-                        let buffer = std::slice::from_raw_parts_mut(
-                            data.cast::<f32>(),
-                            free as usize * card.channels,
-                        );
-                        fill(buffer);
-                        card.render.ReleaseBuffer(free, 0)?;
-                    }
-                }
-            }
-            Output::Silent { .. } => {
-                let (played, _) = self.position()?;
-
-                if let Output::Silent {
-                    rate,
-                    channels,
-                    written,
-                    scrap,
-                    ..
-                } = self
-                {
-                    let room = u64::from(*rate) / 20;
-                    let free = room.saturating_sub(*written - played) as usize;
-                    scrap.resize(free * *channels, 0.0);
-                    fill(scrap);
-                    *written += free as u64;
-                }
+                Ok(())
             }
         }
-
-        Ok(())
     }
 
-    fn set_running(&mut self, running: bool, was_running: bool) -> Result<()> {
-        if running == was_running {
-            return Ok(());
-        }
-
+    fn set_running(&mut self, running: bool) -> Result<()> {
         match self {
             // SAFETY: the client is initialized.
-            Output::Card(card) => unsafe {
-                if running {
-                    card.client.Start()?;
-                } else {
-                    card.client.Stop()?;
-                }
-            },
-            Output::Silent { .. } => {
-                let (position, _) = self.position()?;
+            Output::Card(card) if running => unsafe { card.client.Start() },
+            // SAFETY: as above.
+            Output::Card(card) => unsafe { card.client.Stop() },
+            Output::Silent(silent) => {
+                silent.set_running(running);
 
-                if let Output::Silent {
-                    played, started, ..
-                } = self
-                {
-                    *played = position;
-                    *started = running.then(sys::now);
-                }
+                Ok(())
             }
         }
-
-        Ok(())
     }
 
     /// Frames played since the last reset, and the moment of that count.
     fn position(&self) -> Result<(u64, i64)> {
         match self {
-            Output::Card(card) => {
-                let mut position = 0;
-                let mut moment = 0;
-                // SAFETY: both are writable.
-                unsafe { card.clock.GetPosition(&mut position, Some(&mut moment))? };
-                let frames =
-                    u128::from(position) * u128::from(card.rate) / u128::from(card.frequency);
-
-                Ok((frames as u64, moment as i64))
-            }
-            Output::Silent {
-                rate,
-                written,
-                played,
-                started,
-                ..
-            } => {
-                let now = sys::now();
-                let since = started.map_or(0, |start| {
-                    ((now - start) as f64 / SECOND * f64::from(*rate)) as u64
-                });
-
-                Ok(((played + since).min(*written), now))
-            }
+            Output::Card(card) => card.position(),
+            Output::Silent(silent) => Ok(silent.position()),
         }
     }
 
@@ -312,20 +289,13 @@ impl Output {
     fn reset(&mut self) -> Result<()> {
         match self {
             // SAFETY: the client is initialized and stopped.
-            Output::Card(card) => unsafe { card.client.Reset()? },
-            Output::Silent {
-                written,
-                played,
-                started,
-                ..
-            } => {
-                *written = 0;
-                *played = 0;
-                *started = None;
+            Output::Card(card) => unsafe { card.client.Reset() },
+            Output::Silent(silent) => {
+                *self = Output::silent(silent.sound);
+
+                Ok(())
             }
         }
-
-        Ok(())
     }
 }
 
@@ -447,9 +417,29 @@ impl Feed {
         }
     }
 
+    fn set_running(&mut self, running: bool) -> Result<()> {
+        if running != self.running {
+            self.output.set_running(running)?;
+            self.running = running;
+        }
+
+        Ok(())
+    }
+
+    /// Sleeps until there is work: room in the buffer while playing, else a command.
+    fn wait(&self, wake: &Event) {
+        match &self.output {
+            // The card signals each period, unless it is gone. A command waits for the next one.
+            Output::Card(card) if self.running => card.ready.wait(2 * PERIOD),
+            _ if self.running => wake.wait(PERIOD),
+            // The end of this wait comes without a signal.
+            _ if self.held_since.is_some() => wake.wait(PICTURE_WAIT / 4),
+            _ => wake.wait(DEVICE_CHECK),
+        }
+    }
+
     fn reset(&mut self) -> Result<()> {
-        self.output.set_running(false, self.running)?;
-        self.running = false;
+        self.set_running(false)?;
         self.output.reset()?;
         self.timeline = Timeline::default();
         self.position = 0;
@@ -471,8 +461,7 @@ impl Feed {
 
     fn step(&mut self, state: &mut State, play: bool, sound_expected: bool) -> Result<()> {
         if !play {
-            self.output.set_running(false, self.running)?;
-            self.running = false;
+            self.set_running(false)?;
 
             if state.clock.running {
                 state.clock = Clock::stopped(state.clock.at(sys::now()));
@@ -484,8 +473,7 @@ impl Feed {
         let timeline = &mut self.timeline;
         self.output
             .write(|buffer| timeline.fill(state, buffer, sound_expected))?;
-        self.output.set_running(true, self.running)?;
-        self.running = true;
+        self.set_running(true)?;
 
         let (position, moment) = self.output.position()?;
 
@@ -590,16 +578,18 @@ pub fn run(shared: &Shared) {
     let mut feed = Feed::new(card.unwrap_or_else(|| Output::silent(format)));
     let mut serial = 0;
     let mut checked = Instant::now();
+    // The signal that all is ready can have come already, and gone with the wait above.
+    shared.audio_wake.set();
 
     loop {
-        feed.output.wait(feed.running, &shared.audio_wake);
+        feed.wait(&shared.audio_wake);
         let mut broken = false;
         let mut default = None;
         let check = info.has_audio && checked.elapsed() >= DEVICE_CHECK;
 
         if check {
             checked = Instant::now();
-            default = device_name();
+            default = default_name();
         }
 
         let mut state = shared.state();
@@ -616,24 +606,25 @@ pub fn run(shared: &Shared) {
         let waiting = state.ready && info.has_video && !state.picture_visible;
         let held = feed.holds(waiting, Instant::now());
         let play = state.ready && !held && !state.paused && !state.ended;
-        let was_running = state.clock.running;
+        let before = (state.clock.running, state.ended);
         broken |= feed.step(&mut state, play, info.has_audio).is_err();
-        state.silent |= play && info.has_audio && matches!(feed.output, Output::Silent { .. });
+        state.silent |= play && info.has_audio && matches!(feed.output, Output::Silent(_));
         check_end(&mut state);
-        let changed = was_running != state.clock.running;
+        let changed = before != (state.clock.running, state.ended);
+        let low = play && state.sound_runs_low();
         drop(state);
 
         if changed {
             shared.render_wake.set();
         }
 
-        if play {
+        if low {
             shared.decode_wake.set();
         }
 
         // A broken output is replaced at once, without waiting for the next check.
         if broken && !check {
-            default = device_name();
+            default = default_name();
         }
 
         let replaced = (check || broken)
@@ -666,6 +657,8 @@ pub fn run(shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::media::Info;
 
@@ -774,5 +767,33 @@ mod tests {
 
         assert!(completed(9.99));
         assert!(!completed(3.0));
+    }
+
+    /// The decoder can be done with its start before this thread looks for the first time. Then it
+    /// sleeps, and no other signal comes.
+    #[test]
+    fn a_file_that_is_ready_already_starts_at_once() {
+        let mut state = State::for_tests();
+        // Without sound, no sound card is needed.
+        state.info = Some(Info {
+            duration: Some(10.0),
+            frame_duration: 0.0,
+            has_video: false,
+            has_audio: false,
+            size: (0, 0),
+        });
+        state.end_time = 10.0;
+        state.ready = true;
+        let shared = Shared::new(state, Arc::new(Event::new().unwrap())).unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| run(&shared));
+            std::thread::sleep(DEVICE_CHECK / 2);
+            let running = shared.state().clock.running;
+            shared.state().quit = true;
+            shared.audio_wake.set();
+
+            assert!(running);
+        });
     }
 }

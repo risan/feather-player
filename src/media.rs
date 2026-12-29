@@ -1,7 +1,6 @@
 //! Safe wrapper of `native/media.c`.
 
 use std::ffi::{CString, c_char, c_void};
-use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -26,9 +25,6 @@ mod ffi {
         pub has_audio: i32,
         pub width: i32,
         pub height: i32,
-        pub codec: *const c_char,
-        pub sample_rate: i32,
-        pub bits: i32,
     }
 
     #[repr(C)]
@@ -158,7 +154,7 @@ pub struct Tags {
     pub title: String,
     pub artist: String,
     pub album: String,
-    /// Such as "FLAC · 44.1 kHz · 16-bit".
+    /// `Track::format` of the sound that plays, which the file's tags do not say.
     pub format: String,
 }
 
@@ -181,8 +177,10 @@ fn format_text(codec: &str, sample_rate: i32, bits: i32) -> String {
     text
 }
 
-/// A tag is text from the file: it is cut short, and shown on one line.
+/// A tag is text from the file, here up to a NUL: it is cut short, and shown on one line.
 fn one_line(text: &[u8]) -> String {
+    let text = text.split(|byte| *byte == 0).next().unwrap_or_default();
+
     String::from_utf8_lossy(text)
         .chars()
         .filter(|c| *c != '\u{fffd}')
@@ -312,8 +310,6 @@ extern "C" fn check(flags: *const c_void) -> i32 {
 
 pub struct Media {
     raw: NonNull<ffi::FeatherMedia>,
-    /// Codec, sample rate and bits of the sound, for `tags`.
-    sound: (String, i32, i32),
     /// C holds a pointer to its flags.
     _stop: Stop,
 }
@@ -324,7 +320,7 @@ impl Media {
             .to_str()
             .and_then(|path| CString::new(path).ok())
             .ok_or("The file name cannot be read")?;
-        // SAFETY: FeatherInfo holds only numbers and a pointer, for which zero is a valid value.
+        // SAFETY: FeatherInfo holds only numbers, for which zero is a valid value.
         let mut info: ffi::FeatherInfo = unsafe { std::mem::zeroed() };
         let mut error = [0 as c_char; 256];
         // SAFETY: `path` is NUL terminated, and `info` and `error` are writable for the given size.
@@ -344,13 +340,6 @@ impl Media {
             let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
             return Err(error.to_string_lossy().into_owned());
         };
-        // SAFETY: feather_open sets `codec` to a static NUL terminated string.
-        let codec = unsafe { std::ffi::CStr::from_ptr(info.codec) };
-        let sound = (
-            codec.to_string_lossy().into_owned(),
-            info.sample_rate,
-            info.bits,
-        );
         let info = Info {
             duration: (info.duration > 0.0).then_some(info.duration),
             frame_duration: info.frame_duration,
@@ -361,7 +350,6 @@ impl Media {
 
         let media = Media {
             raw,
-            sound,
             _stop: stop.clone(),
         };
 
@@ -405,19 +393,17 @@ impl Media {
                 text.len() as i32,
             )
         };
-        let length = text.iter().position(|byte| *byte == 0).unwrap_or(0);
 
-        one_line(&text[..length])
+        one_line(&text)
     }
 
+    /// Without `Tags::format`.
     pub fn tags(&self) -> Tags {
-        let (codec, sample_rate, bits) = &self.sound;
-
         Tags {
             title: self.tag(c"title"),
             artist: self.tag(c"artist"),
             album: self.tag(c"album"),
-            format: format_text(codec, *sample_rate, *bits),
+            format: String::new(),
         }
     }
 
@@ -441,16 +427,14 @@ impl Media {
             let codec = unsafe { std::ffi::CStr::from_ptr(stream.codec) }
                 .to_string_lossy()
                 .into_owned();
-            let text =
-                |bytes: &[u8]| one_line(bytes.split(|byte| *byte == 0).next().unwrap_or_default());
 
             tracks.push(Track {
                 stream: index,
                 sound: stream.kind == ffi::SOUND,
                 text: stream.text != 0,
                 flagged: stream.forced != 0 || stream.is_default != 0,
-                language: text(&stream.language),
-                title: text(&stream.title),
+                language: one_line(&stream.language),
+                title: one_line(&stream.title),
                 channels: stream.channels,
                 format: format_text(&codec, stream.sample_rate, stream.bits),
                 codec,
@@ -573,7 +557,6 @@ impl Media {
             // SAFETY: on success `samples` holds `count` floats until the next call on this media,
             // which the borrow of `self` forbids while the slice lives.
             samples: unsafe { std::slice::from_raw_parts(sound.samples, sound.count as usize) },
-            _media: PhantomData,
         })
     }
 
@@ -607,7 +590,6 @@ unsafe impl Send for Media {}
 pub struct Sound<'a> {
     pub time: f64,
     pub samples: &'a [f32],
-    _media: PhantomData<&'a Media>,
 }
 
 /// Where the pixels of a picture are.
@@ -730,7 +712,7 @@ mod tests {
 
     #[test]
     fn a_tag_is_one_short_line() {
-        assert_eq!(one_line(b" A\r\nB\t\xff "), "A  B");
+        assert_eq!(one_line(b" A\r\nB\t\xff \0C"), "A  B");
         assert_eq!(one_line(&[b'x'; 300]).len(), 200);
     }
 }

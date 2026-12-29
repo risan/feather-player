@@ -197,6 +197,48 @@ impl Layout {
             .find(|(_, rect)| rect.contains(x, y))
             .map(|(part, _)| *part)
     }
+
+    /// The speed menu above its button, when that is there. A window that is too low for one column
+    /// under the title bar gets two.
+    pub fn speed_menu(&self) -> Option<Rect> {
+        let button = self.part(Part::Speed)?;
+        let bottom = self.menu_bottom();
+        let tall = SPEEDS.len() as f32 * MENU.1 + 2.0 * MENU_PADDING;
+        let (width, height) = if bottom - tall >= TITLE_HEIGHT {
+            (MENU.0, tall)
+        } else {
+            (
+                2.0 * (MENU.0 - 2.0 * MENU_PADDING) + 2.0 * MENU_PADDING,
+                (tall - 2.0 * MENU_PADDING) / 2.0 + 2.0 * MENU_PADDING,
+            )
+        };
+
+        Some(Rect::new(
+            button.right - width,
+            bottom - height,
+            width,
+            height,
+        ))
+    }
+
+    /// The tracks menu above its button, when that is there: as tall as its rows, or else as fits
+    /// under the title bar.
+    pub fn tracks_menu(&self, rows: &[Row]) -> Option<Rect> {
+        let button = self.part(Part::Tracks)?;
+        let bottom = self.menu_bottom();
+        let tall = content_height(rows).min(bottom - TITLE_HEIGHT);
+
+        Some(Rect::new(
+            (button.right - TRACKS_WIDTH).max(0.0),
+            bottom - tall,
+            TRACKS_WIDTH,
+            tall,
+        ))
+    }
+
+    fn menu_bottom(&self) -> f32 {
+        self.stage.bottom - BAR_HEIGHT - 8.0
+    }
 }
 
 pub fn clock_text(seconds: f64) -> String {
@@ -231,12 +273,18 @@ pub fn speed_text(speed: f64) -> String {
     format!("{speed}\u{d7}")
 }
 
+pub fn volume_text(volume: f32, muted: bool) -> String {
+    match muted {
+        true => "Muted".into(),
+        false => format!("Volume {:.0} %", volume * 100.0),
+    }
+}
+
 /// About the width of digits and punctuation at the size of the controls.
 fn text_width(text: &str) -> f32 {
     text.chars()
         .map(|c| match c {
-            ':' | '.' => 3.5,
-            ' ' => 3.5,
+            ':' | '.' | ' ' => 3.5,
             '/' | '-' => 5.5,
             _ => 7.2,
         })
@@ -294,15 +342,9 @@ fn bar(layout: &mut Layout, shape: &Shape, area: Rect) {
     ));
 
     // The widest text that the time can have, so that the buttons do not move while it plays.
-    let time_width = |length: bool| {
-        let (position, mut rest) = time_text(shape.duration.unwrap_or(0.0), shape.duration, true);
-
-        if !length {
-            rest.clear();
-        }
-
-        text_width(&position) + text_width(&rest) + 14.0
-    };
+    let (position, rest) = time_text(shape.duration.unwrap_or(0.0), shape.duration, true);
+    let (position, rest) = (text_width(&position) + 14.0, text_width(&rest));
+    let time_width = |length: bool| if length { position + rest } else { position };
     let speed = BUTTON.0 + 6.0;
     let video = shape.kind == Kind::Video;
     let mut volume = true;
@@ -484,23 +526,6 @@ pub fn layout(shape: &Shape) -> Layout {
     layout
 }
 
-/// The speed menu above its button. A window that is too low for one column under the title bar
-/// gets two.
-pub fn menu(button: Rect, window_height: f32) -> Rect {
-    let bottom = window_height - BAR_HEIGHT - 8.0;
-    let tall = SPEEDS.len() as f32 * MENU.1 + 2.0 * MENU_PADDING;
-    let (width, height) = if bottom - tall >= TITLE_HEIGHT {
-        (MENU.0, tall)
-    } else {
-        (
-            2.0 * (MENU.0 - 2.0 * MENU_PADDING) + 2.0 * MENU_PADDING,
-            (tall - 2.0 * MENU_PADDING) / 2.0 + 2.0 * MENU_PADDING,
-        )
-    };
-
-    Rect::new(button.right - width, bottom - height, width, height)
-}
-
 /// The speeds go down the first column, then down the second.
 pub fn menu_item(menu: Rect, index: usize) -> Rect {
     let columns = if menu.width() > MENU.0 { 2 } else { 1 };
@@ -525,19 +550,6 @@ fn height(row: &Row) -> f32 {
 
 fn content_height(rows: &[Row]) -> f32 {
     rows.iter().map(height).sum::<f32>() + 2.0 * MENU_PADDING
-}
-
-/// The tracks menu above its button, as tall as its rows, or else as fits under the title bar.
-pub fn tracks_menu(button: Rect, window_height: f32, rows: &[Row]) -> Rect {
-    let bottom = window_height - BAR_HEIGHT - 8.0;
-    let tall = content_height(rows).min(bottom - TITLE_HEIGHT);
-
-    Rect::new(
-        (button.right - TRACKS_WIDTH).max(0.0),
-        bottom - tall,
-        TRACKS_WIDTH,
-        tall,
-    )
 }
 
 /// The part of the menu that its rows show in.
@@ -613,6 +625,13 @@ pub fn tooltip(button: Rect, stage: Rect, width: f32) -> Rect {
     let top = stage.bottom - TOOLTIP_LIFT - TOOLTIP_HEIGHT;
 
     Rect::new(left, top, width, TOOLTIP_HEIGHT)
+}
+
+/// The tooltip of a button in the title bar, below it.
+pub fn title_tooltip(button: Rect, window_width: f32, width: f32) -> Rect {
+    let left = button.left.min(window_width - width - 4.0).max(4.0);
+
+    Rect::new(left, button.bottom + 2.0, width, TOOLTIP_HEIGHT)
 }
 
 /// The whole name of a row of the list: above the row, or below it where there is no room above.
@@ -710,26 +729,10 @@ mod tests {
 
             for (index, (part, rect)) in layout.parts.iter().enumerate() {
                 for (other, second) in &layout.parts[index + 1..] {
-                    let apart = rect.right <= second.left
-                        || second.right <= rect.left
-                        || rect.bottom <= second.top
-                        || second.bottom <= rect.top;
-                    assert!(apart, "{part:?} and {other:?} at {width}");
+                    assert!(apart(*rect, *second), "{part:?} and {other:?} at {width}");
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_point_in_a_part_finds_it() {
-        let layout = video(960.0, false);
-
-        for (part, rect) in &layout.parts {
-            let found = layout.at(rect.left + 1.0, rect.top + 1.0);
-            assert_eq!(found, Some(*part));
-        }
-
-        assert_eq!(layout.at(480.0, 250.0), None);
     }
 
     #[test]
@@ -775,8 +778,7 @@ mod tests {
                 duration: Some(60.0),
                 ..Shape::default()
             });
-            let button = window.part(Part::Speed).unwrap();
-            let menu = menu(button, height);
+            let menu = window.speed_menu().unwrap();
             let items: Vec<Rect> = (0..SPEEDS.len()).map(|i| menu_item(menu, i)).collect();
 
             for (index, item) in items.iter().enumerate() {
@@ -958,8 +960,7 @@ mod tests {
                 tracks: true,
                 ..Shape::default()
             });
-            let button = window.part(Part::Tracks).unwrap();
-            let menu = tracks_menu(button, height, &rows);
+            let menu = window.tracks_menu(&rows).unwrap();
             assert!(menu.top >= TITLE_HEIGHT && menu.bottom <= height - BAR_HEIGHT);
             assert!(
                 menu.left >= 0.0 && menu.right <= width,

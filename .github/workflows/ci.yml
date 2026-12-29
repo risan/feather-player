@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   check:
-    # dav1d 1.5.4 does not build with the compiler of Visual Studio 2026.
+    # It has Visual Studio 2022, whose compiler makes the released program. That of 2026 did not build
+    # dav1d 1.5.4, and has not been tried with a newer one.
     runs-on: windows-2022
     timeout-minutes: 60
     defaults:

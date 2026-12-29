@@ -1,8 +1,10 @@
 //! What the mouse and the keyboard hold in the window, and how it is kept in line with what is
 //! there.
 
+use std::sync::Arc;
+
 use super::update::State;
-use crate::layout::{self, Action, Kind, Layout, MenuKind, Part, Row, Situation};
+use crate::layout::{self, Action, Kind, Layout, MenuKind, Part, Row, SPEEDS, Situation};
 
 /// The shortest time between two jumps while the seek bar is dragged, in milliseconds.
 const DRAG: i64 = 100;
@@ -96,9 +98,13 @@ pub struct Ui {
     /// down on. Rows can come while the menu is open, so their numbers do not hold.
     pub menu_on: Option<Action>,
     pub menu_held: Option<Action>,
-    /// How far the tracks menu is scrolled, and how many rows it had when last looked.
     pub menu_scroll: f32,
-    pub menu_rows: usize,
+    /// What the keys do is shown, until any key or click.
+    pub keys: bool,
+    /// The key that closed it may still be held, and what it types is not a command.
+    pub keys_closed: bool,
+    /// The rows of the tracks menu as it was last drawn. None while it is closed.
+    pub rows: Arc<Vec<Row>>,
     pub tooltip: Option<Part>,
     pub clicked: Option<FirstClick>,
     /// A label, and the control that says the same when it is there.
@@ -163,6 +169,10 @@ impl Ui {
             self.grab = self.grab.filter(|_| !gone);
         }
 
+        if !self.in_tracks() && !self.rows.is_empty() {
+            self.rows = Arc::default();
+        }
+
         let Some(list) = layout.list else {
             self.revealed = (None, 0);
             return;
@@ -177,29 +187,105 @@ impl Ui {
         self.scroll = layout::clamp_scroll(list, self.scroll, count);
     }
 
-    /// Puts the highlight of the tracks menu on this row.
-    pub fn highlight(&mut self, rows: &[Row], index: usize) {
-        self.menu = Some((MenuKind::Tracks, index));
-        self.menu_on = action_of(rows, index);
+    /// Whether the tracks menu is open.
+    pub fn in_tracks(&self) -> bool {
+        matches!(self.menu, Some((MenuKind::Tracks, _)))
     }
 
-    /// Takes the highlight of the tracks menu along with what it was on, when rows came.
-    pub fn keep_highlight(&mut self, rows: &[Row]) {
+    /// What a row of the tracks menu does.
+    pub fn action(&self, index: usize) -> Option<Action> {
+        match self.rows.get(index) {
+            Some(Row::Item { action, .. }) => Some(*action),
+            _ => None,
+        }
+    }
+
+    /// Opens the tracks menu on the last row that is on.
+    pub fn open_tracks(&mut self, layout: &Layout, rows: Vec<Row>) {
+        let on = |row: &Row| matches!(row, Row::Item { on: true, .. });
+        let at = rows.iter().rposition(on).unwrap_or(0);
+        let at = layout::next_choice(&rows, at, 0);
+        self.rows = Arc::new(rows);
+        self.menu_scroll = 0.0;
+        self.highlight(MenuKind::Tracks, at);
+        self.reveal_highlight(layout);
+    }
+
+    /// Puts the highlight of a menu, which is then open, on this choice.
+    pub fn highlight(&mut self, kind: MenuKind, index: usize) {
+        self.menu = Some((kind, index));
+        self.menu_on = self.action(index);
+    }
+
+    /// Scrolls the tracks menu so that its highlight is seen.
+    pub fn reveal_highlight(&mut self, layout: &Layout) {
+        if let (Some((_, at)), Some(menu)) = (self.menu, layout.tracks_menu(&self.rows)) {
+            self.menu_scroll = layout::reveal_row(menu, &self.rows, at, self.menu_scroll);
+        }
+    }
+
+    /// Takes the rows of the open tracks menu as they are now. The highlight goes along with what it
+    /// was on, and stays in view.
+    pub fn take_rows(&mut self, layout: &Layout, rows: Vec<Row>) {
         let Some((MenuKind::Tracks, at)) = self.menu else {
             return;
         };
-        let at = (0..rows.len())
-            .find(|index| self.menu_on.is_some() && action_of(rows, *index) == self.menu_on)
+        let changed = self.rows.len() != rows.len();
+
+        if *self.rows != rows {
+            self.rows = Arc::new(rows);
+        }
+
+        let at = (0..self.rows.len())
+            .find(|index| self.menu_on.is_some() && self.action(*index) == self.menu_on)
             .unwrap_or(at);
-        self.highlight(rows, layout::next_choice(rows, at, 0));
+        self.highlight(MenuKind::Tracks, layout::next_choice(&self.rows, at, 0));
+
+        if changed {
+            // What the mouse held may be another row now.
+            self.hover = self.hover.filter(|part| !matches!(part, Part::Choice(_)));
+            self.pressed = self.pressed.filter(|part| !matches!(part, Part::Choice(_)));
+            self.reveal_highlight(layout);
+        }
+
+        self.scroll_menu(layout, 0.0);
+    }
+
+    /// Scrolls the tracks menu on by `distance`, no further than its ends.
+    pub fn scroll_menu(&mut self, layout: &Layout, distance: f32) {
+        if let Some(menu) = layout.tracks_menu(&self.rows) {
+            let scroll = self.menu_scroll + distance;
+            self.menu_scroll = layout::clamp_menu_scroll(menu, &self.rows, scroll);
+        }
     }
 
     /// Whether letting go on this row of the tracks menu chooses it: it does what the row did that
     /// the mouse went down on.
-    pub fn released_on(&mut self, rows: &[Row], index: usize) -> bool {
+    pub fn released_on(&mut self, index: usize) -> bool {
         self.menu_held
             .take()
-            .is_some_and(|held| action_of(rows, index) == Some(held))
+            .is_some_and(|held| self.action(index) == Some(held))
+    }
+
+    /// Whether a point is in the open menu, and the choice of it there. None without a menu.
+    pub fn choice(&self, layout: &Layout, x: f32, y: f32) -> Option<(bool, Option<usize>)> {
+        let (kind, _) = self.menu?;
+        let (menu, index) = match kind {
+            MenuKind::Speed => {
+                let menu = layout.speed_menu()?;
+                let at = |index: &usize| layout::menu_item(menu, *index).contains(x, y);
+
+                (menu, (0..SPEEDS.len()).find(at))
+            }
+            MenuKind::Tracks => {
+                let menu = layout.tracks_menu(&self.rows)?;
+                let index = layout::tracks_item_at(menu, &self.rows, x, y, self.menu_scroll);
+
+                (menu, index)
+            }
+        };
+
+        Some((menu.contains(x, y), index))
     }
 
     /// Whether the controls are to be seen. They leave only a video that plays with nothing held.
@@ -212,6 +298,7 @@ impl Ui {
             || self.grab.is_some()
             || self.context
             || self.menu.is_some()
+            || self.keys
             || self.focus.is_some()
     }
 
@@ -219,14 +306,6 @@ impl Ui {
     pub fn drop_label_that_shows(&mut self, layout: &Layout) {
         self.label
             .take_if(|(_, part)| part.is_some_and(|part| layout.part(part).is_some()));
-    }
-}
-
-/// What a row of the tracks menu does.
-pub fn action_of(rows: &[Row], index: usize) -> Option<Action> {
-    match rows.get(index) {
-        Some(Row::Item { action, .. }) => Some(*action),
-        _ => None,
     }
 }
 
@@ -265,19 +344,21 @@ mod tests {
         };
         let off = Action::Subtitle(None);
         let found = Action::Subtitle(Some(0));
-        let before = [item(off), item(Action::OpenSubtitle)];
-        let after = [item(off), item(found), item(Action::OpenSubtitle)];
+        let layout = window(Kind::Video, 960.0, 500.0, false);
         let mut ui = Ui::default();
-        ui.highlight(&before, 1);
+        ui.open_tracks(&layout, vec![item(off), item(Action::OpenSubtitle)]);
+        ui.highlight(MenuKind::Tracks, 1);
+        let held = ui.action(1);
 
         // A file beside the video is found while the menu is open.
-        ui.keep_highlight(&after);
+        let after = vec![item(off), item(found), item(Action::OpenSubtitle)];
+        ui.take_rows(&layout, after);
 
         assert_eq!(ui.menu, Some((MenuKind::Tracks, 2)));
-        ui.menu_held = action_of(&before, 1);
-        assert!(!ui.released_on(&after, 1));
-        ui.menu_held = action_of(&before, 1);
-        assert!(ui.released_on(&after, 2));
+        ui.menu_held = held;
+        assert!(!ui.released_on(1));
+        ui.menu_held = held;
+        assert!(ui.released_on(2));
     }
 
     #[test]

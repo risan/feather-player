@@ -1,9 +1,9 @@
 //! What keys mean, and the order in which Tab moves through the controls.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
-    VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F11, VK_HOME, VK_LEFT,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 use crate::layout::{self, Layout, Part, Situation};
@@ -12,13 +12,17 @@ pub const SEEK_STEP: f64 = 5.0;
 pub const LONG_SEEK_STEP: f64 = 60.0;
 pub const VOLUME_STEP: f32 = 0.05;
 /// Seconds that one press moves the subtitles.
-const SUBTITLE_STEP: f64 = 0.1;
+pub const SUBTITLE_STEP: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     TogglePlay,
     Seek(f64),
     Start,
+    /// A little before the end, which would go on to the next song.
+    End,
+    /// To this part of the file, from 0 to 1.
+    Part(f64),
     Volume(f32),
     Mute,
     FullScreen,
@@ -29,10 +33,15 @@ pub enum Command {
     /// One speed slower or faster.
     Faster(i32),
     Speed(f64),
-    /// One picture on, or back, while paused.
+    /// One picture on, or back. It pauses first.
     Step(bool),
     List,
     Open,
+    /// Opens the newest recent file, or asks for one when there is none.
+    OpenRecent,
+    Close,
+    /// Shows what the keys do.
+    Keys,
     /// Moves the focus to the next control, or back.
     Focus(bool),
     /// Uses the control that has the focus.
@@ -71,13 +80,14 @@ fn arrow(key: VIRTUAL_KEY, control: bool, arrows: Arrows) -> Command {
     }
 }
 
-/// What a key does. `repeated` is true while it is held down.
+/// What a key does. `repeated` is true while it is held down, `empty` while there is no file.
 pub fn command(
     key: VIRTUAL_KEY,
     control: bool,
     shift: bool,
     repeated: bool,
     focused: bool,
+    empty: bool,
     arrows: Arrows,
 ) -> Option<Command> {
     let letter = |letter: u8| VIRTUAL_KEY(u16::from(letter));
@@ -102,7 +112,10 @@ pub fn command(
         VK_MEDIA_NEXT_TRACK => Command::Next,
         VK_MEDIA_PREV_TRACK => Command::Previous,
         VK_SPACE | VK_RETURN if focused => Command::Press,
+        VK_SPACE if empty => Command::Open,
+        VK_RETURN if empty => Command::OpenRecent,
         VK_SPACE => Command::TogglePlay,
+        VK_F1 => Command::Keys,
         VK_HOME => Command::Start,
         VK_ESCAPE => Command::Escape,
         VK_F11 => Command::FullScreen,
@@ -110,7 +123,10 @@ pub fn command(
         VK_PRIOR => Command::Previous,
         VK_BACK => Command::Speed(1.0),
         key if key == letter(b'O') && control => Command::Open,
+        key if (key == letter(b'W') || key == letter(b'Q')) && control => Command::Close,
         _ if control => return None,
+        VK_END if !shift => Command::End,
+        VIRTUAL_KEY(digit @ 0x30..=0x39) if !shift => Command::Part(f64::from(digit - 0x30) / 10.0),
         key if key == letter(b'K') => Command::TogglePlay,
         key if key == letter(b'M') => Command::Mute,
         key if key == letter(b'F') => Command::FullScreen,
@@ -131,6 +147,7 @@ pub fn character(character: char) -> Option<Command> {
         ']' => Some(Command::Faster(1)),
         ',' => Some(Command::Step(false)),
         '.' => Some(Command::Step(true)),
+        '?' => Some(Command::Keys),
         _ => None,
     }
 }
@@ -199,6 +216,7 @@ mod tests {
             false,
             false,
             arrows != Arrows::Playback,
+            false,
             arrows,
         )
     }
@@ -218,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_held_key_repeats_only_what_moves() {
-        let held = |key| command(key, false, false, true, false, Arrows::Playback);
+        let held = |key| command(key, false, false, true, false, false, Arrows::Playback);
 
         assert_eq!(held(VK_SPACE), None);
         assert_eq!(held(VK_RIGHT), Some(Command::Seek(5.0)));
@@ -227,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_media_key_of_the_keyboard_acts_once_for_each_press() {
-        let press = |key| command(key, false, false, false, false, Arrows::Playback);
+        let press = |key| command(key, false, false, false, false, false, Arrows::Playback);
 
         assert_eq!(press(VK_MEDIA_PLAY_PAUSE), Some(Command::TogglePlay));
         assert_eq!(press(VK_MEDIA_NEXT_TRACK), Some(Command::Next));
@@ -238,6 +256,7 @@ mod tests {
                 false,
                 false,
                 true,
+                false,
                 false,
                 Arrows::Playback
             ),
@@ -260,6 +279,34 @@ mod tests {
             key(VIRTUAL_KEY(u16::from(b'M')), true, Arrows::Playback),
             None
         );
+    }
+
+    #[test]
+    fn a_digit_goes_to_its_tenth_but_not_with_a_modifier() {
+        let press = |key: u8, control, shift| {
+            let key = VIRTUAL_KEY(u16::from(key));
+
+            command(key, control, shift, false, false, false, Arrows::Playback)
+        };
+
+        assert_eq!(press(b'0', false, false), Some(Command::Part(0.0)));
+        assert_eq!(press(b'7', false, false), Some(Command::Part(0.7)));
+        // A German keyboard types `[` and `]` so, and a French one the digits with Shift.
+        assert_eq!(press(b'8', true, false), None);
+        assert_eq!(press(b'8', false, true), None);
+        assert_eq!(press(b'W', true, false), Some(Command::Close));
+        assert_eq!(press(b'W', false, false), None);
+    }
+
+    #[test]
+    fn space_and_enter_open_something_only_in_an_empty_window_without_focus() {
+        let press =
+            |key, focused| command(key, false, false, false, focused, true, Arrows::Playback);
+
+        assert_eq!(press(VK_SPACE, false), Some(Command::Open));
+        assert_eq!(press(VK_RETURN, false), Some(Command::OpenRecent));
+        assert_eq!(press(VK_RETURN, true), Some(Command::Press));
+        assert_eq!(key(VK_RETURN, false, Arrows::Playback), None);
     }
 
     #[test]

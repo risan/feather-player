@@ -30,24 +30,29 @@ function Get-Checked([string] $address, [string] $file, [string] $hash) {
     }
 }
 
-if (Test-Path $build) {
-    Remove-Item $build -Recurse -Force
+# The prefix lets it reach names of more than 260 characters, which a checkout deep in other folders has.
+function Remove-Build {
+    if (Test-Path $build) {
+        Remove-Item -LiteralPath "\\?\$build" -Recurse -Force
+    }
 }
+
+Remove-Build
 
 $vcpkg = Join-Path $build 'vcpkg'
 New-Item -ItemType Directory $vcpkg, "$build\settings" | Out-Null
 
 # vcpkg checks everything that it downloads against the checksums in this archive and in our port.
-Get-Checked 'https://github.com/microsoft/vcpkg/archive/refs/tags/2026.10.16.tar.gz' "$build\vcpkg.tar.gz" `
-    'c905d9c28dc6792c446647081bda071780aefce91cbdebf8eccd619f7fde8541'
+Get-Checked 'https://github.com/microsoft/vcpkg/archive/2d936b0c73f29bed136514e801335c74c2779203.tar.gz' "$build\vcpkg.tar.gz" `
+    '28a8cfce55cd8c211de3c0a6b2adfd098d04d621c10d198201200656955a84c1'
 & "$env:SystemRoot\System32\tar.exe" -xzf "$build\vcpkg.tar.gz" -C $vcpkg --strip-components 1
 
 if ($LASTEXITCODE -ne 0) {
     throw 'The archive of vcpkg cannot be unpacked'
 }
 
-Get-Checked 'https://github.com/microsoft/vcpkg-tool/releases/download/2026-09-26/vcpkg.exe' "$vcpkg\vcpkg.exe" `
-    '2a4ae1467b9e797964c60c919d057b9e5dc1ec03f4b9632c1150026db25201f2'
+Get-Checked 'https://github.com/microsoft/vcpkg-tool/releases/download/2026-11-30/vcpkg.exe' "$vcpkg\vcpkg.exe" `
+    '7c4019759e715731e068fe689b91e3c95c0dd2d3e64da80300c0e90cc3ca565b'
 
 # vcpkg would keep its settings in the user's profile, and use the vcpkg of that user.
 $own = @{
@@ -94,5 +99,5 @@ foreach ($library in 'ffmpeg', 'dav1d', 'zlib', 'bzip2', 'liblzma') {
 Set-Content $stampFile $stamp -Encoding Ascii
 
 # Half a gigabyte of sources, tools and objects that nothing needs any more.
-Remove-Item $build -Recurse -Force
+Remove-Build
 Write-Host "FFmpeg is in $target"

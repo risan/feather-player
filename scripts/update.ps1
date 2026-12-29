@@ -102,13 +102,22 @@ try {
             FEATHER_TEST_RELEASES = "http://127.0.0.1:$port"
             FEATHER_TEST_KEY = @(Get-Content "$work\test.pub")[-1]
             FEATHER_TEST_VERSION = $version
+            # Whether an update works does not hang on these, and without them the builds take less time.
+            CARGO_PROFILE_RELEASE_LTO = 'off'
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
         }
-        foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $names[$name]) }
+        $before = @{}
+        foreach ($name in $names.Keys) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
         # Cargo reports its progress as errors, which must not end this script.
         $ErrorActionPreference = 'Continue'
-        cargo build --release --locked --features test-update --target-dir "$root\target\update-build" 2>&1 |
-            ForEach-Object { "$_" } | Out-File "$work\build.txt"
-        foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+        try {
+            foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $names[$name]) }
+            cargo build --release --locked --features test-update --target-dir "$root\target\update-build" 2>&1 |
+                ForEach-Object { "$_" } | Out-File "$work\build.txt"
+        }
+        finally {
+            foreach ($name in $names.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+        }
         if ($LASTEXITCODE -ne 0) { throw "the build failed, see $work\build.txt" }
         Copy-Item "$root\target\update-build\release\feather-player.exe" "$work\$version.exe" -Force -ErrorAction Stop
     }
@@ -157,7 +166,7 @@ try {
         $middle = Center
         Right-Click $middle.x $middle.y
         Menu-Keys (@('Up') * $place + 'Return')
-        $null = Wait-For { $w.Find('#32768') -eq [IntPtr]::Zero }
+        $null = Wait-For { -not (Menu-Up) }
     }
     function Update-Is([string] $words) { (Update-Text) -eq $words }
     # How often a program was asked for, and not only a signature.
@@ -168,10 +177,8 @@ try {
     # The label can be there for a moment only, and long after the click.
     function Label-Is([string] $words) { Wait-For { (Label-Text) -eq $words } 10 }
 
-    Write-Host 'The daily check while a film plays'
     Install-Old
-    $w = Start-Feather "`"$film`""
-    try {
+    With-Feather 'The daily check while a film plays' "`"$film`"" {
         Check 'the film plays' (Wait-For { Plays 'Hill walk 1.mkv' } 8)
         Hide-Controls
         Check 'its controls are away before the check' ((Alpha) -eq 0 -and -not (Test-Path $record))
@@ -195,6 +202,9 @@ try {
         Check 'the process that asked is gone' (Wait-For { (Processes).Count -eq 1 }) (Processes).Count
         Show-Controls
         Check 'the title bar has the button' (Wait-For { Update-Is 'Update to 0.2.0' }) (Update-Text)
+        $button = Get-Part Update
+        Move-Mouse ([int]($button.x + $button.width / 2)) ([int]($button.y + $button.height * 0.6))
+        Check 'its tooltip says what it does' (Wait-For { (Tip-Text) -eq 'Installs while you go on' } 2) (Tip-Text)
         Shot 'update-available'
         # Paused, the controls stay.
         Key Space
@@ -217,6 +227,9 @@ try {
         Check 'it is refused' (Label-Is 'The download was not signed by Feather Player') (Label-Text)
         Check 'the button offers to try again' (Update-Is 'Try update again') (Update-Text)
         Shot 'update-failed'
+        Choose-Last 2
+        Check 'a check after a failure answers' (Label-Is 'Feather Player 0.2.0 is available') (Label-Text)
+        Check 'and brings the update back' (Update-Is 'Update to 0.2.0') (Update-Text)
         Check 'the program is the old one, and alone' ((Is-Version '0.1.0') -and -not (Beside)) "$(Beside)"
 
         Write-Host 'The update'
@@ -242,6 +255,9 @@ try {
         Shot 'update-ready'
         Check 'the new program is in place' (Is-Version '0.2.0')
         Check 'the old one is kept for now' ("$(Beside)" -eq "My pl$([char]0xE4)yer.feather-update-0.1.0.old.exe") "$(Beside)"
+        Choose-Last 2
+        Check 'a check now says to restart' (Label-Is 'Restart to update to 0.2.0') (Label-Text)
+        Check 'and the button stays' (Update-Is 'Restart to update') (Update-Text)
 
         Write-Host 'The restart'
         # This film is too short for its place to be remembered.
@@ -296,12 +312,10 @@ try {
         Close-Feather
         $before = [Releases]::Asked().Count
         $w = Start-Feather '' -Keep
-        Start-Sleep -Seconds 8
+        # The daily check would come after 5 s.
+        Start-Sleep -Seconds 7
         Check 'and stays off' ([Releases]::Asked().Count -eq $before -and -not (Test-Path $record))
         Close-Feather
-    }
-    finally {
-        $w.Dispose()
     }
 
     Write-Host 'A window that stays open'
@@ -323,9 +337,9 @@ try {
         Pass-A-Day
         Pass-An-Hour
         Check 'the next day it asks again' (Wait-For { Update-Is 'Update to 0.3.0' } 15) (Update-Text)
-        Check 'the menu is still open' ($w.Find('#32768') -ne [IntPtr]::Zero)
+        Check 'the menu is still open' (Menu-Up)
         Menu-Keys Up, Up, Up, Return
-        $null = Wait-For { $w.Find('#32768') -eq [IntPtr]::Zero }
+        $null = Wait-For { -not (Menu-Up) }
         Start-Sleep -Seconds 1
         Check 'an update that the menu did not offer is not installed' ((Update-Is 'Update to 0.3.0') -and (Downloads) -eq $downloads) (Update-Text)
         $middle = Center
@@ -341,7 +355,7 @@ try {
         $before = [Releases]::Asked().Count
         Pass-A-Day
         Pass-An-Hour
-        Start-Sleep -Seconds 3
+        Start-Sleep -Seconds 2
         Check 'and this one does not ask any more' ([Releases]::Asked().Count -eq $before)
         Close-Feather
     }
@@ -349,14 +363,12 @@ try {
         foreach ($one in $first, $second) { if ($one) { $one.Dispose() } }
     }
 
-    Write-Host 'A new program that ends at once'
     Install-Old
     $ends = Join-Path $work 'ends.exe'
     Add-Type -TypeDefinition 'public static class Ends { public static int Main() { return 3; } }' -OutputAssembly $ends -OutputType WindowsApplication
     [Releases]::Program = [IO.File]::ReadAllBytes($ends)
     [Releases]::Signature = Sign $ends '0.2.0'
-    $w = Start-Feather "`"$film`""
-    try {
+    With-Feather 'A new program that ends at once' "`"$film`"" {
         Check 'the film plays' (Wait-For { Plays 'Hill walk 1.mkv' } 8)
         Check 'the update is found' (Wait-For { Show-Controls; Update-Is 'Update to 0.2.0' } 15) (Update-Text)
         Click-Part Update
@@ -367,14 +379,9 @@ try {
         Check 'it is still there, and the film goes on' (Wait-For { -not $w.HasExited() -and -not (Paused) -and (Plays 'Hill walk 1.mkv') -and (Position) -gt $at + 1 }) "$at, $(Position)"
         Close-Feather
     }
-    finally {
-        $w.Dispose()
-    }
 
-    Write-Host 'Memory of an empty window'
     Install-Old
-    $w = Start-Feather ''
-    try {
+    With-Feather 'Memory of an empty window' '' {
         Start-Sleep -Seconds 4
         $before = $w.PrivateMegabytes()
         Check 'the check runs' (Wait-For { Update-Is 'Update to 0.2.0' } 15)
@@ -383,7 +390,7 @@ try {
         $checked = $w.PrivateMegabytes()
         Key Tab
         Key Tab
-        Check 'Tab reaches the button' ($w.Query(8, 0) -eq 17) ($w.Query(8, 0))
+        Check 'Tab reaches the button' ((Focus) -eq $parts.Update) (Focus)
         Shot 'update-focus'
         Key Return
         Check 'and Enter presses it' (Wait-For { Update-Is 'Restart to update' } 15) (Update-Text)
@@ -396,24 +403,16 @@ try {
         # Closed without a restart, the next start is the new version anyway.
         Close-Feather
     }
-    finally {
-        $w.Dispose()
-    }
 
-    Write-Host 'A window that is closed while it downloads'
     Install-Old
     [Releases]::Slowness = 100
-    $w = Start-Feather ''
-    try {
+    With-Feather 'A window that is closed while it downloads' '' {
         Check 'the update is found' (Wait-For { Update-Is 'Update to 0.2.0' } 15) (Update-Text)
         Click-Part Update
         Check 'the download is under way, in a process of its own' (Wait-For { (Update-Text) -match '^Updating [1-9]' -and (Processes).Count -eq 2 }) (Update-Text)
         Close-Feather
         Check 'takes its download with it' (Wait-For { (Processes).Count -eq 0 } 2) (Processes).Count
         Check 'and leaves the program as it was' ((Is-Version '0.1.0') -and -not (Beside)) "$(Beside)"
-    }
-    finally {
-        $w.Dispose()
     }
 
     Write-Host 'Two windows'
@@ -456,24 +455,23 @@ try {
         foreach ($one in $w, $first, $second) { if ($one) { $one.Dispose() } }
     }
 
-    Write-Host 'A folder that cannot be written'
     Install-Old
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     icacls $folder /deny "${user}:(WD,AD)" | Out-Null
-    $w = Start-Feather ''
     try {
-        Check 'the update is found' (Wait-For { Update-Is 'Update to 0.2.0' } 15) (Update-Text)
-        $before = [Releases]::Asked().Count
-        Click-Part Update
-        Check 'is said so' (Label-Is 'Feather Player cannot write to its folder') (Label-Text)
-        # A click would open the user's browser.
-        Check 'the button leads to the download' (Update-Is 'Download 0.2.0') (Update-Text)
-        Check 'and nothing was downloaded' ([Releases]::Asked().Count -eq $before)
-        Shot 'update-no-access'
-        Close-Feather
+        With-Feather 'A folder that cannot be written' '' {
+            Check 'the update is found' (Wait-For { Update-Is 'Update to 0.2.0' } 15) (Update-Text)
+            $before = [Releases]::Asked().Count
+            Click-Part Update
+            Check 'is said so' (Label-Is 'Feather Player cannot write to its folder') (Label-Text)
+            # A click would open the user's browser.
+            Check 'the button leads to the download' (Update-Is 'Download 0.2.0') (Update-Text)
+            Check 'and nothing was downloaded' ([Releases]::Asked().Count -eq $before)
+            Shot 'update-no-access'
+            Close-Feather
+        }
     }
     finally {
-        $w.Dispose()
         icacls $folder /remove:d $user | Out-Null
     }
 

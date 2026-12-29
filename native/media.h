@@ -48,10 +48,6 @@ typedef struct {
     // The size to show the picture at, with its pixel shape. 0 without one.
     int32_t width;
     int32_t height;
-    // Of the sound. `bits` is 0 for a codec that loses information. `codec` is a static string.
-    const char *codec;
-    int32_t sample_rate;
-    int32_t bits;
 } FeatherInfo;
 
 typedef struct {
@@ -113,6 +109,7 @@ typedef struct {
     int32_t is_default;
     int32_t channels;
     int32_t sample_rate;
+    // 0 for a codec that loses information.
     int32_t bits;
     // A static string.
     const char *codec;

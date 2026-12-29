@@ -19,12 +19,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use minisign_verify::{PublicKey, Signature};
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_WRITE};
+use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use crate::http;
+use crate::{http, sys};
 
 /// Where releases come from, the key that they must be signed with, and the version of this
 /// program.
@@ -199,7 +199,7 @@ impl Source {
     fn install(&self, exe: &Path, current: Version, mut say: impl FnMut(Answer)) -> Answer {
         let _alone = match lock(exe) {
             Ok(file) => file,
-            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {
+            Err(error) if sys::in_use(&error) => {
                 return Answer::Failed("Another window is updating".into());
             }
             Err(_) => return Answer::NoAccess,
@@ -746,17 +746,24 @@ R65vsx001xvk3J6t0WKzhZ1svoXb9eYmc0ogEhNwOPuv0C5UkOHoVTQBYJPeiDicO7uDA5VbiWndWt3R
         assert!(origin::RELEASES.starts_with("https://"));
     }
 
+    /// Word by word, because 0.1.0 is one end of it on the PCs of users.
     #[test]
     fn what_the_process_says_is_understood() {
-        for answer in [
-            Answer::Percent(42),
-            Answer::Found(V99),
-            Answer::Current(V1),
-            Answer::Installed(V99),
-            Answer::NoAccess,
-            failed("Could not reach GitHub"),
+        let version = Version::parse("0.2.0").unwrap();
+
+        for (line, answer) in [
+            ("percent 42", Answer::Percent(42)),
+            ("found 0.2.0", Answer::Found(version)),
+            ("current 0.2.0", Answer::Current(version)),
+            ("installed 0.2.0", Answer::Installed(version)),
+            ("no-access", Answer::NoAccess),
+            (
+                "failed Could not reach GitHub",
+                failed("Could not reach GitHub"),
+            ),
         ] {
-            assert_eq!(Answer::parse(&answer.to_string()), Some(answer));
+            assert_eq!(answer.to_string(), line);
+            assert_eq!(Answer::parse(line), Some(answer));
         }
 
         for bad in ["", "percent 101", "found 1.2", "hello 1.2.3"] {

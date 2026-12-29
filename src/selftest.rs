@@ -361,12 +361,9 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_run_passes() {
-        assert!(faults(&good()).is_empty());
-    }
-
-    #[test]
     fn a_run_that_proves_too_little_fails() {
+        assert!(faults(&good()).is_empty());
+
         type Change = fn(&mut Results);
         let cases: [(Change, &str); 9] = [
             (|r| r.video = false, "no-picture"),

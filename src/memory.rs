@@ -7,10 +7,10 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::playlist::same_path;
+use crate::sys;
 
 /// The newest files that are remembered.
 pub const FILES: usize = 50;
@@ -314,7 +314,9 @@ fn lock(folder: &Path) -> io::Result<File> {
             .open(folder.join("memory.lock"));
 
         match opened {
-            Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) if sys::in_use(&error) && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             opened => return opened,
         }
     }
@@ -370,7 +372,8 @@ fn run(folder: &Path, changes: &Receiver<Change>) {
 /// The thread that writes the file. Dropping it writes what is left.
 pub struct Store {
     changes: Option<Sender<Change>>,
-    thread: Option<JoinHandle<()>>,
+    /// Its other end goes with the thread.
+    thread: Receiver<()>,
 }
 
 impl Store {
@@ -379,10 +382,14 @@ impl Store {
         // Without it this run starts fresh, and each write reads the file again.
         let memory = read(&folder).unwrap_or_default();
         let (send, receive) = channel();
-        let thread = std::thread::spawn(move || run(&folder, &receive));
+        let (alive, thread) = channel();
+        std::thread::spawn(move || {
+            run(&folder, &receive);
+            drop(alive);
+        });
         let store = Store {
             changes: Some(send),
-            thread: Some(thread),
+            thread,
         };
 
         (store, memory)
@@ -399,13 +406,7 @@ impl Store {
 impl Drop for Store {
     fn drop(&mut self) {
         self.changes.take();
-        let end = Instant::now() + CLOSE_LIMIT;
-
-        if let Some(thread) = self.thread.take() {
-            while !thread.is_finished() && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+        self.thread.recv_timeout(CLOSE_LIMIT).ok();
     }
 }
 
@@ -628,6 +629,17 @@ mod tests {
             read(&folder.0).unwrap().files,
             [entry(r"C:\mine.mkv"), entry(r"C:\another window.mkv")]
         );
+    }
+
+    #[test]
+    fn a_folder_that_refuses_the_lock_does_not_hold_up_closing() {
+        let folder = Folder::new("refused");
+        // Windows does not open a folder as a file.
+        fs::create_dir_all(folder.0.join("memory.lock")).unwrap();
+        let start = Instant::now();
+
+        assert!(write(&folder.0, &[Change::Clear]).is_err());
+        assert!(start.elapsed() < LOCK_LIMIT / 2);
     }
 
     #[test]

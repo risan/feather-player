@@ -24,6 +24,11 @@ make() {
     fi
 }
 
+# join <name> <part> <part>...
+join() {
+    [[ -s $1 ]] || { cat "${@:2}" > "part-$1" && mv "part-$1" "$1"; }
+}
+
 picture() {
     echo "testsrc2=size=$1:rate=$2"
 }
@@ -138,12 +143,12 @@ text names_concat.mkv 'ffconcat version 1.0' 'file second.ts'
 MID=(-f lavfi -i "$(picture 640x360 30)" -t 3 -c:v libx264 -preset veryfast)
 make format_8.ts "${MID[@]}" -pix_fmt yuv420p
 make format_10.ts "${MID[@]}" -pix_fmt yuv420p10le -output_ts_offset 3
-[[ -s format_change.ts ]] || { cat format_8.ts format_10.ts > part-format_change.ts && mv part-format_change.ts format_change.ts; }
+join format_change.ts format_8.ts format_10.ts
 
 # The same for sound: 48 kHz, then 44.1 kHz.
 make rate_48.ac3 "${TONE[@]}" -t 2 -ac 2 -ar 48000 -c:a ac3
 make rate_44.ac3 "${TONE[@]}" -t 2 -ac 2 -ar 44100 -c:a ac3
-[[ -s rate_change.ac3 ]] || { cat rate_48.ac3 rate_44.ac3 > part-rate_change.ac3 && mv part-rate_change.ac3 rate_change.ac3; }
+join rate_change.ac3 rate_48.ac3 rate_44.ac3
 
 # Sound that is nothing but noise after 1 s, far more of it than the player queues.
 NOISE="aevalsrc=random(0)|random(1)|random(2)|random(3)|random(4)|random(5)|random(6)|random(7):sample_rate=192000"
@@ -250,10 +255,6 @@ make interlaced.mkv -f lavfi -i "color=c=black:size=720x576:rate=50,format=gray,
 JOINED=(-f lavfi -i "$(picture 320x180 30)" "${STEREO[@]}" -t 6 -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac)
 make jump_0.ts "${JOINED[@]}"
 make jump_100.ts "${JOINED[@]}" -output_ts_offset 100
-# join <name> <part> <part>...
-join() {
-    [[ -s $1 ]] || { cat "${@:2}" > "part-$1" && mv "part-$1" "$1"; }
-}
 join jump_forward.ts jump_0.ts jump_100.ts
 join jump_back.ts jump_100.ts jump_0.ts
 # Three parts with a key picture each second, for seeks that pass two joins.

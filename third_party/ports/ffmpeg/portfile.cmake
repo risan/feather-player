@@ -1,9 +1,9 @@
-# The release branch of FFmpeg 9.1, 60 fixes after the release.
+# The release branch of FFmpeg 9.1, 69 fixes after the release.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO FFmpeg/FFmpeg
-    REF 6e8d12083321657c87c12cb0312bc865005d3683
-    SHA512 a922595f2eca101a41956e477a657f3a2d13e5512fc1ff231f4da86718d5c9b4ce7e3b4a8a9201b7c579b4595948c686d2397185e5afc82aa69dbdf2e6757e03
+    REF 8cae55430ea92043a11c43772bb6b8c47d2a6fde
+    SHA512 9e4b5661731b970335079b8a3b1c980681786bd66d655b6460319dfc527afbcb86d262f990ec78bb7e737057b6bc6a7c1b0abda07bf30095c66b1b0f52e5719d
 )
 
 vcpkg_find_acquire_program(NASM)
