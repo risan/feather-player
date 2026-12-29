@@ -37,6 +37,8 @@ pub enum Command {
     Speed(f64),
     /// One picture on, or back. It pauses first.
     Step(bool),
+    /// Plays the link on the clipboard.
+    Paste,
     List,
     Open,
     /// Opens the newest recent file, or asks for one when there is none.
@@ -132,6 +134,7 @@ pub fn command(
         VK_BACK => Command::Speed(1.0),
         key if key == letter(b'O') && control => Command::Open,
         key if (key == letter(b'W') || key == letter(b'Q')) && control => Command::Close,
+        key if key == letter(b'V') && control => Command::Paste,
         key if key == letter(b'T') && control => Command::OnTop,
         _ if control => return None,
         VK_END if !shift => Command::End,

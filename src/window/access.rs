@@ -393,12 +393,7 @@ impl App {
 
     /// What plays: the title and the artist of music, or the name of the file, and what is wrong.
     fn playing_text(&self) -> String {
-        let name = self
-            .playlist
-            .borrow()
-            .current()
-            .map(playlist::name)
-            .unwrap_or_default();
+        let name = self.playlist.borrow().title();
 
         self.with_session(|session| {
             let state = session.shared.state();

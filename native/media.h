@@ -136,13 +136,27 @@ enum {
     FEATHER_SKIP_MOST = 2,
 };
 
-// Opens the one file at `path`. Nothing in that file can make another one be opened.
-FeatherMedia *feather_open(const char *path, FeatherCheck check, const void *opaque, FeatherInfo *info, char *error,
-                     int32_t error_size);
+// Something that is read by the caller's own functions, such as a file on a web server.
+typedef struct {
+    const void *source;
+    // Fills the start of `data`, and waits for some. Returns the number of bytes, 0 at the end, or -1.
+    int32_t (*read)(const void *source, uint8_t *data, int32_t size);
+    // The next read begins at this byte.
+    void (*jump)(const void *source, int64_t to);
+    // The number of bytes, or -1.
+    int64_t size;
+    // It can jump to any place, and not only to its start.
+    int32_t jumps;
+} FeatherReader;
+
+// Opens the one file at `path`, or with `path` NULL what the `count` readers read: one, or two when the
+// sound of the first is a file of its own. Nothing in a file can make another one be opened.
+FeatherMedia *feather_open(const char *path, const FeatherReader *readers, int32_t count, FeatherCheck check,
+                     const void *opaque, FeatherInfo *info, char *error, int32_t error_size);
 void feather_close(FeatherMedia *media);
 
-// Describes stream `index`. Returns 0 past the last stream, and 1 otherwise, with `kind` 0 for a
-// stream that is neither sound nor subtitles.
+// Describes stream `index`. Those of a separate sound file come last. Returns 0 past the last stream,
+// and 1 otherwise, with `kind` 0 for a stream that is neither sound nor subtitles.
 int32_t feather_stream(const FeatherMedia *media, int32_t index, FeatherStream *stream);
 // The stream that the sound comes from, or a negative number.
 int32_t feather_sound_stream(const FeatherMedia *media);

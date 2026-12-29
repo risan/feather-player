@@ -13,9 +13,11 @@ use crate::audio;
 use crate::media::{Info, Media, Next, Picture, Skip, Sought, SoundFormat, Stop, Tags, Track};
 use crate::memory::{self, Choice};
 use crate::playlist::same_path;
+use crate::plugin;
 use crate::subtitle::{self, Cues, Text};
 use crate::sys::{self, Com, Event, SECOND};
 use crate::tracks::{self, Described, Sound, Sounds, Source, Subtitle, Subtitles};
+use crate::web::{self, Stream};
 
 /// Decoded pictures that wait for their time.
 const PICTURES: usize = 3;
@@ -329,6 +331,10 @@ pub struct State {
     pub missing: bool,
     /// The file has a picture, and there was no graphics card for one. It has to be opened again.
     pub needs_card: bool,
+    /// The name of what a link leads to.
+    pub title: Option<String>,
+    /// The connection to the server was lost. Going to any place tries again.
+    pub lost: bool,
 }
 
 impl State {
@@ -385,6 +391,8 @@ impl State {
             resumed: None,
             missing: false,
             needs_card: false,
+            title: None,
+            lost: false,
         }
     }
 
@@ -453,6 +461,13 @@ impl State {
         self.audio_blocked = false;
     }
 
+    /// Nothing more comes from the server.
+    fn lose(&mut self, message: String) {
+        self.lost = true;
+        self.stream_failed = true;
+        self.message = Some(message);
+    }
+
     fn fail_stream(&mut self, message: &str) {
         self.stream_failed = true;
         self.message = Some(message.into());
@@ -494,6 +509,11 @@ impl State {
         self.picture_visible = false;
         self.ready = false;
         self.ended = false;
+
+        if std::mem::take(&mut self.lost) {
+            self.stream_failed = false;
+            self.message = None;
+        }
     }
 
     /// The file could not go where it was asked to, and is read from its start again. Playback
@@ -511,9 +531,9 @@ impl State {
     }
 
     pub fn toggle_pause(&mut self) {
-        // At the end, play means play again.
+        // At the end, play means play again, and after a lost connection it means go on.
         if self.ended {
-            self.seek_to(0.0);
+            self.seek_to(if self.lost { self.position() } else { 0.0 });
             self.paused = false;
             return;
         }
@@ -672,6 +692,8 @@ pub struct Settings {
     pub resume: Option<f64>,
     pub sound: Option<i32>,
     pub subtitle: Option<Choice>,
+    /// Where the plugins are, for a link.
+    pub folder: Option<PathBuf>,
     /// Makes the picture decoder this much slower, for the self test.
     pub slow: Duration,
 }
@@ -688,6 +710,7 @@ impl Settings {
             resume: None,
             sound: None,
             subtitle: None,
+            folder: None,
             slow: Duration::ZERO,
         }
     }
@@ -1110,15 +1133,39 @@ struct Opened {
     tracks: Vec<Track>,
 }
 
+/// Finds out what the link leads to, and opens that.
+fn open_link(
+    shared: &Shared,
+    link: &str,
+    stop: &Stop,
+    folder: Option<&Path>,
+) -> Result<(Media, Info), String> {
+    let source = plugin::find(folder, link, || stop.is_quit())?;
+    let mut state = shared.state();
+    state.title = source.title;
+    state.changes += 1;
+    drop(state);
+    shared.wake_all();
+    // Both ask their servers at the same time.
+    let mut streams = vec![Stream::new(&source.main, false)];
+    streams.extend(source.sound.map(|sound| Stream::new(&sound, true)));
+
+    Media::open_web(streams, stop)
+}
+
 /// Opens the file and the decoders that it needs. A stream that cannot be decoded is left out.
 /// Returns None when the file has a picture and there is no device for it.
 fn open(
+    shared: &Shared,
     path: &Path,
     device: Option<&ID3D11Device>,
     stop: &Stop,
-    sound: Option<i32>,
+    settings: &Settings,
 ) -> Result<Option<Opened>, String> {
-    let (mut media, mut info) = Media::open(path, stop)?;
+    let (mut media, mut info) = match path.to_str().filter(|_| web::is_link(path)) {
+        Some(link) => open_link(shared, link, stop, settings.folder.as_deref())?,
+        None => Media::open(path, stop)?,
+    };
 
     if info.has_video && device.is_none() {
         return Ok(None);
@@ -1129,7 +1176,7 @@ fn open(
     let mut message = None;
     let tracks = media.tracks();
 
-    if let Some(stream) = sound.filter(|_| info.has_audio) {
+    if let Some(stream) = settings.sound.filter(|_| info.has_audio) {
         media.select_sound(stream);
     }
 
@@ -1251,7 +1298,7 @@ fn decode_file(
     // The sound format is asked through COM. Declared first, so that it is left last.
     let _com = Com::new();
 
-    let mut opened = match open(path, device.as_ref(), stop, settings.sound) {
+    let mut opened = match open(shared, path, device.as_ref(), stop, settings) {
         Ok(Some(opened)) => opened,
         Ok(None) => {
             let mut state = shared.state();
@@ -1262,7 +1309,7 @@ fn decode_file(
             return shared.wake_all();
         }
         Err(message) => {
-            if matches!(path.try_exists(), Ok(false)) {
+            if !web::is_link(path) && matches!(path.try_exists(), Ok(false)) {
                 shared.state().missing = true;
             }
 
@@ -1276,7 +1323,10 @@ fn decode_file(
     publish(shared, &mut opened, settings);
     shared.wake_all();
 
-    if opened.info.has_video {
+    if web::is_link(path) {
+        // It has no folder to look for more of them.
+        shared.state().subtitles.start(true);
+    } else if opened.info.has_video {
         let reads = shared.reads.clone();
         let shared = Arc::downgrade(shared);
         let video = path.to_path_buf();
@@ -1411,6 +1461,17 @@ impl Decoder<'_> {
         }
 
         if sought == Sought::Lost {
+            if let Some(why) = self.media.lost() {
+                state.lose(why);
+                state.end_sound();
+                state.end_pictures();
+                state.ended = true;
+                drop(state);
+                self.shared.wake_all();
+
+                return true;
+            }
+
             drop(state);
             fail(self.shared, "The file cannot be read".into());
 
@@ -1460,7 +1521,13 @@ impl Decoder<'_> {
                 state.video_blocked = false;
             }
             Next::Blocked => state.audio_blocked = true,
-            Next::End => state.end_sound(),
+            Next::End => {
+                state.end_sound();
+
+                if let Some(why) = self.media.lost() {
+                    state.lose(why);
+                }
+            }
             Next::Failed => {
                 state.end_sound();
                 state.fail_stream(SOUND_FAILED);
@@ -1517,6 +1584,10 @@ impl Decoder<'_> {
             Next::End => {
                 state.end_pictures();
                 self.preroll.flush(&mut state.pictures);
+
+                if let Some(why) = self.media.lost() {
+                    state.lose(why);
+                }
             }
             Next::Failed => {
                 state.end_pictures();
@@ -1553,7 +1624,11 @@ impl Decoder<'_> {
     /// Passes on what the file said besides sound and pictures. Returns whether more subtitles wait.
     fn tell(&mut self) -> bool {
         let (cues, more) = heard(&mut self.media, &self.tracks);
-        let duration = self.media.duration();
+        // One that is closed for now says nothing.
+        let duration = match self.media.lost() {
+            Some(_) => self.info.duration,
+            None => self.media.duration(),
+        };
         let damaged = !self.damaged && self.media.damage() > 0;
 
         if cues.is_empty() && !damaged && duration == self.info.duration {
@@ -1569,7 +1644,11 @@ impl Decoder<'_> {
 
         if damaged {
             self.damaged = true;
-            state.message.get_or_insert_with(|| DAMAGED.into());
+
+            // A lost connection has its own message.
+            if self.media.lost().is_none() {
+                state.message.get_or_insert_with(|| DAMAGED.into());
+            }
         }
 
         self.info.duration = duration;
@@ -1593,9 +1672,12 @@ mod pipe;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::pipe::{AT_ONCE, Flow, Pipe};
     use super::*;
     use crate::video::Gpu;
+    use crate::web::server::{Rules, Server};
 
     fn ring(rate: u32, channels: u16) -> SoundRing {
         SoundRing::new(SoundFormat {
@@ -2020,5 +2102,101 @@ mod tests {
 
             close_in_time(session);
         }
+    }
+
+    fn served(name: &str) -> Server {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("media")
+            .join(name);
+
+        Server::start(std::fs::read(path).unwrap(), Rules::default())
+    }
+
+    #[test]
+    fn a_separate_sound_file_plays_and_jumps_with_the_picture() {
+        let (film, song) = (served("h264_1080p.mkv"), served("music.flac"));
+        let streams = vec![
+            Stream::new(&film.address, false),
+            Stream::new(&song.address, true),
+        ];
+        let (mut media, info) = Media::open_web(streams, &Stop::default()).unwrap();
+        assert!(info.has_video && info.has_audio);
+
+        // The sound of the film itself is left out.
+        let tracks = media.tracks();
+        let playing = media.sound_stream().unwrap();
+        let track = tracks.iter().find(|track| track.stream == playing).unwrap();
+        assert_eq!(track.codec, "flac");
+        assert!(media.select_sound(playing));
+        assert!(!media.select_sound(playing - 1));
+
+        assert!(media.open_audio(audio::default_format()));
+        assert!(media.open_video(None).is_some());
+
+        for target in [0.0, 6.0, 2.0] {
+            assert_eq!(media.seek(target), Sought::There);
+            let Next::Data(sound) = media.next_sound() else {
+                panic!("no sound at {target}");
+            };
+            assert!(
+                (sound.time - target).abs() < 0.5,
+                "{} at {target}",
+                sound.time
+            );
+            let Next::Data(picture) = media.next_picture() else {
+                panic!("no picture at {target}");
+            };
+            assert!(
+                picture.time() <= target + 0.05,
+                "{} at {target}",
+                picture.time()
+            );
+        }
+    }
+
+    #[test]
+    fn playback_goes_on_after_a_lost_connection() {
+        // More than the memory for a file holds.
+        let film = served("h264_1080p.mkv");
+        let (session, _gpu) = start(Path::new(&film.address), true);
+        wait_until(&session, |state| state.ready);
+
+        film.rules.down.store(true, Ordering::Relaxed);
+        session.seek_to(9.0);
+        wait_until(&session, |state| state.ended);
+        {
+            let state = session.shared.state();
+            assert_eq!(state.message.as_deref(), Some("The connection was lost"));
+            assert!(!state.completed());
+        }
+
+        film.rules.down.store(false, Ordering::Relaxed);
+        session.toggle_pause();
+        wait_until(&session, |state| state.ready);
+        let state = session.shared.state();
+        assert_eq!(state.message, None);
+        assert!(
+            (state.target - 9.0).abs() < 1.0,
+            "it is at {}",
+            state.target
+        );
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_says_why() {
+        let gone = Server::start(
+            Vec::new(),
+            Rules {
+                status: Some(404),
+                ..Rules::default()
+            },
+        );
+        let (session, _gpu) = start(Path::new(&gone.address), true);
+        wait_until(&session, |state| state.failed);
+
+        assert_eq!(
+            session.shared.state().message.as_deref(),
+            Some("The server does not have this file")
+        );
     }
 }

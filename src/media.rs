@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::core::Interface;
 
+use crate::web::Stream;
+
 mod ffi {
     use std::ffi::{c_char, c_void};
 
@@ -89,9 +91,20 @@ mod ffi {
     pub const QUIT: i32 = 1;
     pub const SEEK: i32 = 2;
 
+    #[repr(C)]
+    pub struct FeatherReader {
+        pub source: *const c_void,
+        pub read: extern "C" fn(*const c_void, *mut u8, i32) -> i32,
+        pub jump: extern "C" fn(*const c_void, i64),
+        pub size: i64,
+        pub jumps: i32,
+    }
+
     unsafe extern "C" {
         pub fn feather_open(
             path: *const c_char,
+            readers: *const FeatherReader,
+            count: i32,
             check: extern "C" fn(*const c_void) -> i32,
             opaque: *const c_void,
             info: *mut FeatherInfo,
@@ -286,6 +299,10 @@ impl Stop {
         self.0.quit.store(true, Ordering::Release);
     }
 
+    pub fn is_quit(&self) -> bool {
+        self.0.quit.load(Ordering::Acquire)
+    }
+
     /// While set, decoding for the old position returns `Next::Interrupted`.
     pub fn set_seek_pending(&self, pending: bool) {
         self.0.seek.store(pending, Ordering::Release);
@@ -308,8 +325,38 @@ extern "C" fn check(flags: *const c_void) -> i32 {
     reasons
 }
 
+/// A file on the web that C reads through the two functions below.
+struct Remote {
+    stream: Stream,
+    stop: Stop,
+}
+
+extern "C" fn read(remote: *const c_void, data: *mut u8, size: i32) -> i32 {
+    // SAFETY: `remote` is one that the Media which calls this keeps alive, and `data` is writable for
+    // `size` bytes.
+    let (remote, bytes) = unsafe {
+        (
+            &*remote.cast::<Remote>(),
+            std::slice::from_raw_parts_mut(data, size as usize),
+        )
+    };
+
+    remote
+        .stream
+        .read(bytes, || remote.stop.is_quit())
+        .map_or(-1, |count| count as i32)
+}
+
+extern "C" fn jump(remote: *const c_void, to: i64) {
+    // SAFETY: as in `read`.
+    let remote = unsafe { &*remote.cast::<Remote>() };
+    remote.stream.jump(to as u64);
+}
+
 pub struct Media {
     raw: NonNull<ffi::FeatherMedia>,
+    /// C holds pointers to them, so none is added or taken away.
+    remotes: Vec<Remote>,
     /// C holds a pointer to its flags.
     _stop: Stop,
 }
@@ -320,14 +367,51 @@ impl Media {
             .to_str()
             .and_then(|path| CString::new(path).ok())
             .ok_or("The file name cannot be read")?;
+
+        Media::open_any(Some(&path), Vec::new(), stop)
+    }
+
+    /// Opens a file on the web, or two when the sound of the first is separate.
+    pub fn open_web(streams: Vec<Stream>, stop: &Stop) -> Result<(Media, Info), String> {
+        let mut remotes = Vec::new();
+
+        for stream in streams {
+            stream.open(|| stop.is_quit())?;
+            remotes.push(Remote {
+                stream,
+                stop: stop.clone(),
+            });
+        }
+
+        Media::open_any(None, remotes, stop)
+    }
+
+    fn open_any(
+        path: Option<&CString>,
+        remotes: Vec<Remote>,
+        stop: &Stop,
+    ) -> Result<(Media, Info), String> {
+        let readers: Vec<ffi::FeatherReader> = remotes
+            .iter()
+            .map(|remote| ffi::FeatherReader {
+                source: (&raw const *remote).cast(),
+                read,
+                jump,
+                size: remote.stream.size().map_or(-1, |size| size as i64),
+                jumps: remote.stream.jumps().into(),
+            })
+            .collect();
         // SAFETY: FeatherInfo holds only numbers, for which zero is a valid value.
         let mut info: ffi::FeatherInfo = unsafe { std::mem::zeroed() };
         let mut error = [0 as c_char; 256];
-        // SAFETY: `path` is NUL terminated, and `info` and `error` are writable for the given size.
+        // SAFETY: `path` is null or NUL terminated, C copies the readers, whose sources live as long as
+        // the Media, and `info` and `error` are writable for the given size.
         // The flags live as long as the Media, which keeps a clone of `stop`.
         let raw = unsafe {
             ffi::feather_open(
-                path.as_ptr(),
+                path.map_or(std::ptr::null(), |path| path.as_ptr()),
+                readers.as_ptr(),
+                readers.len() as i32,
                 check,
                 Arc::as_ptr(&stop.0).cast(),
                 &mut info,
@@ -338,7 +422,9 @@ impl Media {
         let Some(raw) = NonNull::new(raw) else {
             // SAFETY: feather_open writes a NUL terminated text into `error` when it returns NULL.
             let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
-            return Err(error.to_string_lossy().into_owned());
+            let lost = remotes.iter().find_map(|remote| remote.stream.failed());
+
+            return Err(lost.unwrap_or_else(|| error.to_string_lossy().into_owned()));
         };
         let info = Info {
             duration: (info.duration > 0.0).then_some(info.duration),
@@ -350,10 +436,18 @@ impl Media {
 
         let media = Media {
             raw,
+            remotes,
             _stop: stop.clone(),
         };
 
         Ok((media, info))
+    }
+
+    /// Why nothing more comes from the web.
+    pub fn lost(&self) -> Option<String> {
+        self.remotes
+            .iter()
+            .find_map(|remote| remote.stream.failed())
     }
 
     /// Returns whether the graphics card decodes, or None when nothing can decode the picture.

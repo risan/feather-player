@@ -13,9 +13,14 @@ use crate::memory::Change;
 use crate::player::{Session, Settings};
 use crate::playlist::{self, Playlist};
 use crate::render::{Renderer, kind};
+use crate::shell;
 use crate::sys::{self, SECOND};
 use crate::tracks;
 use crate::video::Gpu;
+use crate::web;
+
+/// How long the label of a link that opens may stay, in milliseconds: as long as that may take.
+const LINK_NOTICE: u32 = 60_000;
 
 impl App {
     /// Starts the graphics device and the render thread, unless the ones that run are of the right
@@ -79,6 +84,7 @@ impl App {
                 resume: remembered.position,
                 sound: remembered.sound,
                 subtitle: remembered.subtitle,
+                folder: self.folder.clone(),
                 slow: self.slow,
             };
             let device = video.then_some(&gpu.device);
@@ -96,11 +102,16 @@ impl App {
         let first = self.fresh.replace(false);
         self.sizing.set(first.then(|| self.sessions.get()));
 
-        let title = HSTRING::from(format!("{} - Feather Player", playlist::name(path)));
-        // SAFETY: the window is live and the text outlives the call.
-        unsafe { SetWindowTextW(self.window, &title).ok() };
+        self.show_name(&playlist::name(path));
 
         Ok(())
+    }
+
+    /// Names the window after what plays.
+    fn show_name(&self, name: &str) {
+        let title = HSTRING::from(format!("{name} - Feather Player"));
+        // SAFETY: the window is live and the text outlives the call.
+        unsafe { SetWindowTextW(self.window, &title).ok() };
     }
 
     /// Plays one file, without touching the playlist. `video` says whether it may have a picture.
@@ -143,7 +154,14 @@ impl App {
 
         if let Some(path) = path {
             self.play(&path, !playlist::is_music(&path));
+            // Takes the label of the last file away.
             self.refresh();
+
+            if web::is_link(&path) {
+                self.opening.set(true);
+                self.label("Opening the link\u{2026}".into(), None, LINK_NOTICE);
+                self.refresh();
+            }
         }
     }
 
@@ -160,6 +178,11 @@ impl App {
         {
             let path = std::path::absolute(only).unwrap_or(only.clone());
             self.with_session(|session| session.open_subtitle(path));
+            return;
+        }
+
+        if let Some(link) = paths.iter().find(|path| web::is_link(path)) {
+            self.play_list(vec![link.clone()]);
             return;
         }
 
@@ -181,7 +204,7 @@ impl App {
     /// Plays `files` from the first. The folder of a single one is read, for next and previous.
     pub(super) fn play_list(&self, files: Vec<PathBuf>) {
         let only = match files.as_slice() {
-            [only] => Some(only.clone()),
+            [only] if !web::is_link(only) => Some(only.clone()),
             _ => None,
         };
         *self.playlist.borrow_mut() = Playlist::new(files);
@@ -265,11 +288,47 @@ impl App {
         }
     }
 
+    /// Shows what a link turned out to be called, and takes the label away when it plays.
+    fn link_opened(&self) {
+        let found = self.with_session(|session| {
+            let state = session.shared.state();
+
+            web::is_link(&session.path)
+                .then(|| (state.title.clone(), state.info.is_some() || state.failed))
+        });
+        let Some((title, opened)) = found.flatten() else {
+            return;
+        };
+
+        if title.is_some() && self.playlist.borrow().title != title {
+            self.show_name(title.as_deref().unwrap_or_default());
+            self.playlist.borrow_mut().title = title;
+        }
+
+        if opened && self.opening.replace(false) {
+            self.ui.borrow_mut().label = None;
+        }
+    }
+
+    /// Plays the link that was copied.
+    pub(super) fn paste(&self) {
+        let copied = shell::copied_text(self.window).unwrap_or_default();
+        let link = PathBuf::from(copied.trim());
+
+        if web::is_link(&link) {
+            self.open(vec![link]);
+        } else {
+            self.label("Copy a link first".into(), None, NOTICE);
+        }
+    }
+
     /// Reacts to what the player found out: the kind of the file, its end or its failure.
     pub(super) fn state_changed(&self) {
         if self.give_card() {
             return;
         }
+
+        self.link_opened();
 
         let found = self.with_session(|session| {
             let mut state = session.shared.state();

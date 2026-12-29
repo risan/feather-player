@@ -531,8 +531,21 @@ fn check_end(state: &mut State) {
         || (info.has_audio && !state.audio_done)
         || !state.pictures.is_empty()
         || state.sound.frames() > 0
-        || state.clock.at(sys::now()) < state.end_time
     {
+        return;
+    }
+
+    let now = state.clock.at(sys::now());
+
+    // It waits here for the connection to come back, and not where the file was read to before.
+    if state.lost {
+        state.ended = true;
+        state.clock = Clock::stopped(now);
+
+        return;
+    }
+
+    if now < state.end_time {
         return;
     }
 

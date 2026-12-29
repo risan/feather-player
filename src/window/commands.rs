@@ -212,6 +212,7 @@ impl App {
             Command::Speed(_)
                 | Command::Faster(_)
                 | Command::Open
+                | Command::Paste
                 | Command::Tracks
                 | Command::NextSound
                 | Command::NextSubtitle
@@ -311,6 +312,7 @@ impl App {
                 let files = shell::choose_files(self.window);
                 self.open(files);
             }
+            Command::Paste => self.paste(),
             Command::OpenRecent if self.memory.borrow().files.is_empty() => {
                 self.command(Command::Open);
             }

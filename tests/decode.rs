@@ -53,6 +53,40 @@ fn av1_on_the_card() {
     decode("av1_1080p.mkv", true, false);
 }
 
+/// On the way to the place of a seek, pictures that no other one needs are left out. The one to show and
+/// what follows must all be there.
+#[test]
+fn a_seek_leaves_out_only_pictures_before_its_place() {
+    let gpu = Gpu::new(true).expect("a D3D11 device");
+    let (mut media, _) = Media::open(&common::media("h264_1080p.mkv"), &Stop::default()).unwrap();
+    assert_eq!(media.open_video(Some(&gpu.device)), Some(true));
+    let mut times = |target: Option<f64>| {
+        if let Some(target) = target {
+            assert_eq!(media.seek(target), Sought::There);
+        }
+
+        let mut times = Vec::new();
+
+        while let Next::Data(picture) = media.next_picture() {
+            times.push(picture.time());
+        }
+
+        times
+    };
+    let all = times(None);
+
+    for target in [1.0, 3.99, 5.5] {
+        let from_key = all.iter().filter(|time| **time >= target - 0.2).count();
+        let after = times(Some(target));
+        let near = after.iter().filter(|time| **time >= target - 0.2).count();
+        assert_eq!(near, from_key, "at {target}");
+        assert!(
+            after.len() - near < all.len() - from_key,
+            "none left out at {target}"
+        );
+    }
+}
+
 #[test]
 fn mpeg4_on_the_processor() {
     decode("mpeg4.avi", false, false);
