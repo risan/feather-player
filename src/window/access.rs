@@ -4,20 +4,22 @@
 //!
 //! An element holds no state: it looks at the window each time it is asked. Windows asks on the thread
 //! of the window, because the elements are bound to it, and may do so while the window waits for
-//! another program. So nothing of the window is borrowed for writing when it talks to Windows here. What
-//! an element is told to do waits in a queue until the window gets its next message.
+//! another program. While the window is changing something itself, they answer that it takes too long.
+//! What an element is told to do waits in a queue until the window gets its next message.
 
 // The names that Windows has for them.
 #![allow(non_upper_case_globals)]
 
 use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::System::Variant::{VARIANT, VT_I4};
+use windows::Win32::System::Variant::{VARIANT, VT_I4, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, PostMessageW,
@@ -27,7 +29,7 @@ use windows_core::IUnknownImpl;
 
 use super::{ACCESS, App, query};
 use crate::input::{SEEK_STEP, VOLUME_STEP, tab_order};
-use crate::layout::{self, MenuKind, Part, Rect, Row, SPEEDS};
+use crate::layout::{self, Action, MenuKind, Part, Rect, Row, SPEEDS};
 use crate::sys::Com;
 use crate::{paint, playlist};
 
@@ -60,18 +62,30 @@ impl Id {
 /// What a program told an element to do.
 #[derive(Clone, Copy)]
 enum Act {
-    Press(Id),
-    Focus(Id),
-    Value(Part, f64),
+    /// With the stamp of the element, because the window can change before it gets to it.
+    Press(Id, u32),
+    Focus(Id, u32),
+    /// With the number of the session.
+    Value(Part, f64, u64),
 }
 
 /// What programs were last told.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Told {
-    focus: Option<Id>,
+    /// With its stamp.
+    focus: Option<(Id, u32)>,
     /// What the element that has the focus says of itself.
     name: String,
     value: String,
+    number: f64,
+    playing: String,
+    /// What is wrong with it.
+    message: String,
+    /// The list is open.
+    list: bool,
+    /// The file that plays, by its place and its stamp.
+    current: (usize, u32),
+    time_left: bool,
     /// Changes with the elements that are there.
     shape: Vec<i32>,
 }
@@ -107,10 +121,63 @@ fn at<T>(window: Window, look: impl FnOnce(&App) -> Result<T>) -> Result<T> {
         (GetWindowLongPtrW(window, GWLP_USERDATA) as *const App).as_ref()
     };
 
-    look(app.ok_or_else(gone)?)
+    let app = app.ok_or_else(gone)?;
+
+    if app.is_changing() {
+        return Err(Error::from_hresult(HRESULT(UIA_E_TIMEOUT as i32)));
+    }
+
+    look(app)
 }
 
 impl App {
+    /// Something of the window is borrowed for writing right now, further up in this very thread.
+    fn is_changing(&self) -> bool {
+        self.ui.try_borrow().is_err()
+            || self.playlist.try_borrow().is_err()
+            || self.session.try_borrow().is_err()
+            || self.memory.try_borrow().is_err()
+            || self.recent.try_borrow_mut().is_err()
+    }
+
+    fn element(&self, id: Id) -> Element {
+        Element(Window::of(self), id, self.stamp(id))
+    }
+
+    /// Tells what an element stands for from what stands in the same place later: another file in the
+    /// list, or another row of a menu. An element whose stamp has changed is gone.
+    fn stamp(&self, id: Id) -> u32 {
+        let mut hasher = DefaultHasher::new();
+
+        match id {
+            Id::File(index) => self.playlist.borrow().files.get(index).hash(&mut hasher),
+            Id::Menu => self.ui.borrow().in_tracks().hash(&mut hasher),
+            Id::Part(Part::Choice(index)) => {
+                self.stamp(Id::Menu).hash(&mut hasher);
+                self.sessions.get().hash(&mut hasher);
+                self.name(id).hash(&mut hasher);
+                format!("{:?}", self.ui.borrow().action(index)).hash(&mut hasher);
+            }
+            Id::Part(Part::Recent(index)) => {
+                let memory = self.memory.borrow();
+
+                memory
+                    .files
+                    .get(index)
+                    .map(|entry| &entry.path)
+                    .hash(&mut hasher);
+            }
+            Id::Part(Part::Update) => {
+                let button = self.update.get().button();
+
+                button.filter(|(_, usable)| *usable).hash(&mut hasher);
+            }
+            _ => {}
+        }
+
+        hasher.finish() as u32
+    }
+
     /// Answers a program that asks what is in the window.
     pub(super) fn access(&self, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         // A 32 bit number, whatever the upper half says.
@@ -120,7 +187,10 @@ impl App {
 
         if !self.access.active.replace(true) {
             *self.access.com.borrow_mut() = Com::apartment();
-            *self.access.told.borrow_mut() = self.to_tell();
+
+            if !self.is_changing() {
+                *self.access.told.borrow_mut() = self.to_tell();
+            }
         }
 
         let root: IRawElementProviderSimple = Root(Window::of(self)).into();
@@ -142,17 +212,24 @@ impl App {
     /// Does what programs told the elements.
     pub(super) fn act(&self) {
         for act in self.access.acts.take() {
+            // The one before can have changed what is there.
+            let same =
+                |id, stamp| self.is_there(id) && self.stamp(id) == stamp && self.is_usable(id);
+
             match act {
-                Act::Press(Id::File(index)) => self.start(index),
-                Act::Press(Id::Part(part)) => self.activate(part),
-                Act::Value(Part::Volume, volume) => {
+                Act::Press(id, stamp) if same(id, stamp) => match id {
+                    Id::File(index) => self.start(index),
+                    Id::Part(part) => self.activate(part),
+                    Id::Playing | Id::Keys | Id::Menu => {}
+                },
+                Act::Focus(id, stamp) if same(id, stamp) => self.focus_on(id),
+                Act::Value(Part::Volume, volume, _) => {
                     self.set_volume((volume / 100.0) as f32, false);
                 }
-                Act::Value(_, seconds) => {
+                Act::Value(_, seconds, session) if session == self.sessions.get() => {
                     self.with_session(|session| session.seek_to(seconds));
                 }
-                Act::Focus(id) => self.focus_on(id),
-                Act::Press(_) => {}
+                _ => {}
             }
         }
 
@@ -162,10 +239,21 @@ impl App {
     /// Windows has given the window the focus before.
     fn focus_on(&self, id: Id) {
         let layout = self.layout();
+        // As with Tab, the list has it in the row that plays.
+        let id = match id {
+            Id::Part(Part::List) => Id::File(self.playlist.borrow().current),
+            _ => id,
+        };
         let mut ui = self.ui.borrow_mut();
 
         match (id, ui.menu) {
-            (Id::Part(Part::Choice(index)), Some((kind, _))) => ui.highlight(kind, index),
+            (Id::Part(Part::Choice(index)), Some((kind, _))) => {
+                ui.highlight(kind, index);
+
+                if kind == MenuKind::Tracks {
+                    ui.reveal_highlight(&layout);
+                }
+            }
             (Id::Part(part), _) if layout.part(part).is_some() => {
                 ui.menu = None;
                 ui.focus = Some(part);
@@ -178,6 +266,14 @@ impl App {
                 self.reveal(index);
             }
             _ => {}
+        }
+    }
+
+    fn can_focus(&self, id: Id) -> bool {
+        match id {
+            Id::Playing | Id::Keys | Id::Menu => false,
+            Id::Part(Part::Minimize | Part::Maximize | Part::Close) => false,
+            _ => self.is_usable(id),
         }
     }
 
@@ -375,9 +471,14 @@ impl App {
 
     fn words(&self, part: Part) -> (&'static str, &'static str) {
         let on = match part {
-            Part::Play => !self.is_stopped(),
+            Part::Play => {
+                let failed = self.with_session(|session| session.shared.state().failed);
+
+                !self.is_stopped() && failed != Some(true)
+            }
             Part::Mute => self.muted.get(),
-            Part::Maximize => self.maximized(),
+            // It leaves the full screen too.
+            Part::Maximize => self.maximized() || self.windowed.get().is_some(),
             Part::Time => self.ui.borrow().time_left,
             _ => self.windowed.get().is_some(),
         };
@@ -407,6 +508,38 @@ impl App {
             }
             Id::Part(Part::Volume) => layout::volume_text(self.volume.get(), self.muted.get()),
             _ => String::new(),
+        }
+    }
+
+    /// What a bar stands at: seconds of the file, or percent of the volume. Without a length there is no
+    /// range that the seconds could be in.
+    fn number(&self, id: Id) -> f64 {
+        match id {
+            Id::Part(Part::Volume) if self.muted.get() => 0.0,
+            Id::Part(Part::Volume) => f64::from((self.volume.get() * 100.0).round()),
+            Id::Part(Part::Seek) => {
+                let situation = self.situation();
+
+                situation.duration.map_or(0.0, |_| situation.position)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// One of several of which one is on, and not something that only does something.
+    fn is_choice(&self, id: Id) -> bool {
+        match id {
+            Id::File(_) => true,
+            Id::Part(Part::Choice(index)) => {
+                let ui = self.ui.borrow();
+
+                !ui.in_tracks()
+                    || matches!(
+                        ui.action(index),
+                        Some(Action::Sound(_) | Action::Subtitle(_))
+                    )
+            }
+            _ => false,
         }
     }
 
@@ -441,11 +574,30 @@ impl App {
     fn to_tell(&self) -> Told {
         let focus = self.has_focus();
         let mut shape: Vec<i32> = self.elements().into_iter().map(Id::number).collect();
-        shape.push(self.count_within(Id::Part(Part::List)) as i32);
-        shape.push(self.count_within(Id::Menu) as i32);
+        let within = self.count_within(Id::Menu);
+        shape.extend((0..within).map(|index| self.stamp(Id::Part(Part::Choice(index))) as i32));
+        let (current, files) = {
+            let playlist = self.playlist.borrow();
+
+            (playlist.current, playlist.files.clone())
+        };
+        // Another list is another allocation.
+        shape.extend([files.len() as i32, Arc::as_ptr(&files) as usize as i32]);
+        let (list, time_left) = {
+            let ui = self.ui.borrow();
+
+            (ui.list, ui.time_left)
+        };
+        let message = self.with_session(|session| session.shared.state().message.clone());
 
         Told {
-            focus,
+            focus: focus.map(|id| (id, self.stamp(id))),
+            number: focus.map_or(0.0, |id| self.number(id)),
+            playing: self.playing_text(),
+            message: message.flatten().unwrap_or_default(),
+            list,
+            current: (current, self.stamp(Id::File(current))),
+            time_left,
             name: focus.map_or(String::new(), |id| self.name(id)),
             value: focus.map_or(String::new(), |id| self.value(id)),
             shape,
@@ -466,21 +618,19 @@ impl App {
         }
 
         let root: IRawElementProviderSimple = Root(Window::of(self)).into();
-        let changed = |id, property, before: &str, now: &str| {
-            let element: IRawElementProviderSimple = Element(Window::of(self), id).into();
+        // All of these fail when nobody listens any more, which is no failure of the player.
+        let changed = |id, property, before: VARIANT, now: VARIANT| {
+            let element: IRawElementProviderSimple = self.element(id).into();
             // SAFETY: the element is of this window.
             unsafe {
-                UiaRaiseAutomationPropertyChangedEvent(
-                    &element,
-                    property,
-                    &VARIANT::from(before),
-                    &VARIANT::from(now),
-                )
-                .ok();
+                UiaRaiseAutomationPropertyChangedEvent(&element, property, &before, &now).ok();
             }
         };
+        let raise = |element: IRawElementProviderSimple, event| {
+            // SAFETY: the element is of this window.
+            unsafe { UiaRaiseAutomationEvent(&element, event).ok() };
+        };
 
-        // Fails when nobody listens any more, which is no failure of the player.
         if before.shape != now.shape {
             // SAFETY: the change is of the window as a whole, so there is no number to give.
             unsafe {
@@ -494,25 +644,64 @@ impl App {
             }
         }
 
-        let Some(focus) = now.focus else {
-            return;
-        };
+        if before.playing != now.playing && !now.playing.is_empty() {
+            let (before, now) = (before.playing.as_str(), now.playing.as_str());
+            changed(Id::Playing, UIA_NamePropertyId, before.into(), now.into());
+        }
+
+        if before.message != now.message && !now.message.is_empty() {
+            self.announce(&now.message);
+        }
+
+        if before.list != now.list {
+            let state = |open| match open {
+                true => VARIANT::from(ToggleState_On.0),
+                false => VARIANT::from(ToggleState_Off.0),
+            };
+            let files = Id::Part(Part::Files);
+            changed(
+                files,
+                UIA_ToggleToggleStatePropertyId,
+                state(before.list),
+                state(now.list),
+            );
+        }
+
+        if before.current != now.current && self.is_there(Id::File(now.current.0)) {
+            let file = self.element(Id::File(now.current.0));
+            raise(file.into(), UIA_SelectionItem_ElementSelectedEventId);
+        }
 
         if before.focus != now.focus {
-            let element: IRawElementProviderSimple = Element(Window::of(self), focus).into();
-            // SAFETY: the element is of this window.
-            unsafe {
-                UiaRaiseAutomationEvent(&element, UIA_AutomationFocusChangedEventId).ok();
-            }
+            let element = match now.focus {
+                Some((id, _)) => self.element(id).into(),
+                None => root,
+            };
+            raise(element, UIA_AutomationFocusChangedEventId);
             return;
         }
 
-        if before.name != now.name && focus != Id::Part(Part::Time) {
-            changed(focus, UIA_NamePropertyId, &before.name, &now.name);
+        let Some((focus, _)) = now.focus else {
+            return;
+        };
+        // The time goes on by itself, which is not worth a word each second.
+        let ticks = focus == Id::Part(Part::Time) && before.time_left == now.time_left;
+
+        if before.name != now.name && !ticks {
+            let (before, now) = (before.name.as_str(), now.name.as_str());
+            changed(focus, UIA_NamePropertyId, before.into(), now.into());
         }
 
         if before.value != now.value {
-            changed(focus, UIA_ValueValuePropertyId, &before.value, &now.value);
+            let (words, new_words) = (before.value.as_str(), now.value.as_str());
+            changed(
+                focus,
+                UIA_ValueValuePropertyId,
+                words.into(),
+                new_words.into(),
+            );
+            let (number, new_number) = (before.number.into(), now.number.into());
+            changed(focus, UIA_RangeValueValuePropertyId, number, new_number);
         }
     }
 
@@ -592,15 +781,19 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
 
 impl IRawElementProviderFragment_Impl for Root_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let elements = at(self.0, |app| Ok(app.elements()))?;
-        let id = match direction {
-            NavigateDirection_FirstChild => elements.first(),
-            NavigateDirection_LastChild => elements.last(),
-            // Windows knows what is around the window.
-            _ => None,
-        };
+        let element = at(self.0, |app| {
+            let elements = app.elements();
+            let id = match direction {
+                NavigateDirection_FirstChild => elements.first(),
+                NavigateDirection_LastChild => elements.last(),
+                // Windows knows what is around the window.
+                _ => None,
+            };
 
-        id.map_or_else(nothing, |id| Ok(Element(self.0, *id).into()))
+            Ok(id.map(|id| app.element(*id)))
+        })?;
+
+        element.map_or_else(nothing, |element| Ok(element.into()))
     }
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
@@ -634,16 +827,21 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         // SAFETY: `point` is writable.
         let _ = unsafe { ScreenToClient(self.0.handle(), &mut point) };
 
-        let id = at(self.0, |app| {
+        let element = at(self.0, |app| {
             let layout = app.layout();
             let scale = 96.0 / app.dpi();
             let (x, y) = (point.x as f32 * scale, point.y as f32 * scale);
             let ui = app.ui.borrow();
 
+            // From the top down, as they are drawn. The sheet of the keys takes every click.
+            if ui.keys {
+                return Ok(Some(app.element(Id::Keys)));
+            }
+
             if let Some((true, index)) = ui.choice(&layout, x, y) {
-                return Ok(Some(
-                    index.map_or(Id::Menu, |index| Id::Part(Part::Choice(index))),
-                ));
+                let id = index.map_or(Id::Menu, |index| Id::Part(Part::Choice(index)));
+
+                return Ok(Some(app.element(id)));
             }
 
             let row = layout
@@ -655,20 +853,30 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
                     layout::row_at(list, y, ui.scroll, count)
                 });
 
-            Ok(row.map(Id::File).or_else(|| layout.at(x, y).map(Id::Part)))
+            let playing = || {
+                let there = app.is_there(Id::Playing) && layout.stage.contains(x, y);
+
+                there.then_some(Id::Playing)
+            };
+            let id = row
+                .map(Id::File)
+                .or_else(|| layout.at(x, y).map(Id::Part))
+                .or_else(playing);
+
+            Ok(id.map(|id| app.element(id)))
         })?;
 
-        id.map_or_else(nothing, |id| Ok(Element(self.0, id).into()))
+        element.map_or_else(nothing, |element| Ok(element.into()))
     }
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        let focus = at(self.0, |app| Ok(app.has_focus()))?;
+        let focus = at(self.0, |app| Ok(app.has_focus().map(|id| app.element(id))))?;
 
-        focus.map_or_else(nothing, |id| Ok(Element(self.0, id).into()))
+        focus.map_or_else(nothing, |element| Ok(element.into()))
     }
 }
 
-/// Something in the window.
+/// Something in the window, with its stamp.
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -676,16 +884,17 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     IToggleProvider,
     IValueProvider,
     IRangeValueProvider,
+    ISelectionProvider,
     ISelectionItemProvider,
     Agile = false
 )]
-struct Element(Window, Id);
+struct Element(Window, Id, u32);
 
 impl Element {
     /// Looks at the window, unless the element is not in it any more.
     fn at<T>(&self, look: impl FnOnce(&App) -> Result<T>) -> Result<T> {
         at(self.0, |app| {
-            if app.is_there(self.1) {
+            if app.is_there(self.1) && app.stamp(self.1) == self.2 {
                 look(app)
             } else {
                 Err(gone())
@@ -726,7 +935,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
-        let kind = self.at(|app| Ok(self.kind(app)))?;
+        let (kind, choice) = self.at(|app| Ok((self.kind(app), app.is_choice(self.1))))?;
         let item = kind == UIA_ListItemControlTypeId || kind == UIA_MenuItemControlTypeId;
         let bar = kind == UIA_SliderControlTypeId;
         let files = self.1 == Id::Part(Part::Files);
@@ -734,7 +943,8 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             UIA_InvokePatternId => item || kind == UIA_ButtonControlTypeId && !files,
             UIA_TogglePatternId => files,
             UIA_ValuePatternId | UIA_RangeValuePatternId => bar,
-            UIA_SelectionItemPatternId => item,
+            UIA_SelectionPatternId => matches!(self.1, Id::Menu | Id::Part(Part::List)),
+            UIA_SelectionItemPatternId => choice,
             _ => false,
         };
 
@@ -757,11 +967,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                     _ => VARIANT::default(),
                 },
                 UIA_IsEnabledPropertyId => VARIANT::from(app.is_usable(id)),
-                UIA_IsKeyboardFocusablePropertyId => VARIANT::from(match id {
-                    Id::Playing | Id::Keys | Id::Menu => false,
-                    Id::Part(Part::Minimize | Part::Maximize | Part::Close) => false,
-                    _ => app.is_usable(id),
-                }),
+                UIA_IsKeyboardFocusablePropertyId => VARIANT::from(app.can_focus(id)),
                 UIA_HasKeyboardFocusPropertyId => {
                     // SAFETY: a plain query.
                     let front = unsafe { GetForegroundWindow() } == app.window;
@@ -789,10 +995,10 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         };
 
         if direction == NavigateDirection_Parent {
-            return Ok(match holder {
-                Some(holder) => Element(self.0, holder).into(),
-                None => Root(self.0).into(),
-            });
+            return match holder {
+                Some(holder) => self.at(|app| Ok(app.element(holder).into())),
+                None => Ok(Root(self.0).into()),
+            };
         }
 
         let to = self.at(|app| {
@@ -802,22 +1008,24 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
             };
             let last = app.count_within(id).checked_sub(1);
 
-            Ok(match direction {
+            let to = match direction {
                 NavigateDirection_NextSibling => app.beside(id, 1),
                 NavigateDirection_PreviousSibling => app.beside(id, -1),
                 NavigateDirection_FirstChild => last.map(|_| within(0)),
                 NavigateDirection_LastChild => last.map(within),
                 _ => None,
-            })
+            };
+
+            Ok(to.map(|id| app.element(id)))
         })?;
 
-        to.map_or_else(nothing, |id| Ok(Element(self.0, id).into()))
+        to.map_or_else(nothing, |element| Ok(element.into()))
     }
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        let numbers = [UiaAppendRuntimeId as i32, self.1.number()];
+        let numbers = [UiaAppendRuntimeId as i32, self.1.number(), self.2 as i32];
 
-        // SAFETY: the array has room for both numbers, and belongs to who asked.
+        // SAFETY: the array has room for the numbers, and belongs to who asked.
         unsafe {
             let array = SafeArrayCreateVector(VT_I4, 0, numbers.len() as u32);
 
@@ -853,7 +1061,11 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        self.act(Act::Focus(self.1))
+        if !self.at(|app| Ok(app.can_focus(self.1)))? {
+            return Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)));
+        }
+
+        self.act(Act::Focus(self.1, self.2))
     }
 
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
@@ -863,14 +1075,14 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
 
 impl IInvokeProvider_Impl for Element_Impl {
     fn Invoke(&self) -> Result<()> {
-        self.act(Act::Press(self.1))
+        self.act(Act::Press(self.1, self.2))
     }
 }
 
 /// The button of the list, which stays pressed while the list is there.
 impl IToggleProvider_Impl for Element_Impl {
     fn Toggle(&self) -> Result<()> {
-        self.act(Act::Press(self.1))
+        self.act(Act::Press(self.1, self.2))
     }
 
     fn ToggleState(&self) -> Result<ToggleState> {
@@ -912,17 +1124,13 @@ impl IRangeValueProvider_Impl for Element_Impl {
             ));
         }
 
-        self.act(Act::Value(part, value))
+        let session = self.at(|app| Ok(app.sessions.get()))?;
+
+        self.act(Act::Value(part, value, session))
     }
 
     fn Value(&self) -> Result<f64> {
-        self.at(|app| {
-            Ok(match self.1 {
-                Id::Part(Part::Volume) if app.muted.get() => 0.0,
-                Id::Part(Part::Volume) => f64::from((app.volume.get() * 100.0).round()),
-                _ => app.situation().position,
-            })
-        })
+        self.at(|app| Ok(app.number(self.1)))
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
@@ -954,10 +1162,53 @@ impl IRangeValueProvider_Impl for Element_Impl {
     }
 }
 
+/// The list and the open menu.
+impl ISelectionProvider_Impl for Element_Impl {
+    fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
+        let selected: Vec<IRawElementProviderSimple> = self.at(|app| {
+            let within = |index| match self.1 {
+                Id::Menu => Id::Part(Part::Choice(index)),
+                _ => Id::File(index),
+            };
+            let on = (0..app.count_within(self.1))
+                .map(within)
+                .filter(|id| app.is_selected(*id));
+
+            Ok(on.map(|id| app.element(id).into()).collect())
+        })?;
+
+        // SAFETY: the array has room for the elements, takes a reference to each, and belongs to who
+        // asked.
+        unsafe {
+            let array = SafeArrayCreateVector(VT_UNKNOWN, 0, selected.len() as u32);
+
+            for (index, element) in selected.iter().enumerate() {
+                SafeArrayPutElement(array, &(index as i32), element.as_raw())?;
+            }
+
+            Ok(array)
+        }
+    }
+
+    fn CanSelectMultiple(&self) -> Result<BOOL> {
+        // The menu has one for the sound and one for the subtitles.
+        self.at(|app| Ok((self.1 == Id::Menu && app.ui.borrow().in_tracks()).into()))
+    }
+
+    fn IsSelectionRequired(&self) -> Result<BOOL> {
+        Ok(false.into())
+    }
+}
+
 /// The rows of the list and of the menus. The selected one plays, or is on.
 impl ISelectionItemProvider_Impl for Element_Impl {
     fn Select(&self) -> Result<()> {
-        self.act(Act::Press(self.1))
+        // What plays would start again.
+        if self.IsSelected()?.as_bool() {
+            return Ok(());
+        }
+
+        self.act(Act::Press(self.1, self.2))
     }
 
     fn AddToSelection(&self) -> Result<()> {
@@ -978,6 +1229,6 @@ impl ISelectionItemProvider_Impl for Element_Impl {
             _ => Id::Menu,
         };
 
-        Ok(Element(self.0, holder).into())
+        self.at(|app| Ok(app.element(holder).into()))
     }
 }

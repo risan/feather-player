@@ -423,9 +423,13 @@ impl State {
         }
     }
 
-    /// Whether the file played to its own end, without a stream that stopped or a cut.
+    /// Whether the file played to its own end, without a stream that stopped or a cut, and not as a
+    /// picture whose sound could not be opened.
     pub fn completed(&self) -> bool {
-        self.ended && !self.stream_failed && !self.cut_short
+        self.ended
+            && !self.stream_failed
+            && !self.cut_short
+            && self.message.as_deref() != Some(SOUND_FAILED)
     }
 
     /// A seek that the user asked for. It stops short of the end, so that something is left to play.
@@ -1395,7 +1399,7 @@ impl Decoder<'_> {
         self.preroll = Preroll::new(target);
         self.skip = Skip::Nothing;
 
-        if sought == Sought::There {
+        if sought == Sought::There || (sought == Sought::AtStart && target <= 0.0) {
             return true;
         }
 
@@ -1812,6 +1816,16 @@ mod tests {
 
         preroll.flush(&mut ready);
         assert_eq!(ready, [1.0]);
+    }
+
+    #[test]
+    fn a_picture_without_its_sound_is_not_completed() {
+        let mut state = State::for_tests();
+        state.ended = true;
+        assert!(state.completed());
+
+        state.message = Some(SOUND_FAILED.into());
+        assert!(!state.completed());
     }
 
     #[test]

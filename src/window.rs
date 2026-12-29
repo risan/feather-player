@@ -27,8 +27,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_RETURN,
-    VK_SHIFT,
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -36,7 +35,7 @@ use windows::core::{BOOL, Result, w};
 
 use crate::folder::Reader;
 use crate::frame::{self, Windowed};
-use crate::input::{self, Command};
+use crate::input::{self, Command, MediaKeys};
 use crate::layout::{self, Kind, Layout, Part, Shape, Situation};
 use crate::memory::{self, Change, Entry, Memory, Store};
 use crate::overlay::{About, Now, Overlay};
@@ -136,10 +135,11 @@ struct App {
     daily_chosen: Cell<Option<bool>>,
     answers: Answers,
     access: Access,
-    /// From the first file on. None also when Windows has no media controls.
-    overlay: RefCell<Option<Overlay>>,
-    /// When a media key last came, and whether it came through the media controls.
-    media_key: Cell<Option<(bool, i64)>>,
+    /// From the first file on.
+    overlay: Cell<Option<Overlay>>,
+    /// The overlay is being told what plays, and whether that has changed since.
+    showing: Cell<Option<bool>>,
+    media_keys: RefCell<MediaKeys>,
     /// What to go on with after an update, until the file is opened.
     resume: Cell<Option<Resume>>,
     /// The user gave the window its size.
@@ -455,8 +455,37 @@ impl App {
         self.tell();
     }
 
-    /// Shows what plays in the media controls of Windows.
+    /// Shows what plays in the media controls of Windows, which can send the window messages while it
+    /// takes that. One that changes what plays or closes the window finds nothing borrowed here.
     fn show_overlay(&self) {
+        if self.showing.get().is_some() {
+            self.showing.set(Some(true));
+            return;
+        }
+
+        loop {
+            self.showing.set(Some(false));
+            let now = self.now().filter(|_| self.test.borrow().is_none());
+            let mut overlay = self.overlay.take();
+
+            if now.is_some() && overlay.is_none() {
+                overlay = Some(Overlay::new(self.window, OVERLAY));
+            }
+
+            if let Some(overlay) = &mut overlay {
+                overlay.show(now);
+            }
+
+            self.overlay.set(overlay);
+
+            if self.showing.take() != Some(true) {
+                return;
+            }
+        }
+    }
+
+    /// What plays, for the media controls of Windows.
+    fn now(&self) -> Option<Now> {
         let now = self.with_session(|session| {
             let state = session.shared.state();
             state.info.filter(|_| !state.failed)?;
@@ -472,20 +501,8 @@ impl App {
                 },
             })
         });
-        let now = now.flatten().filter(|_| self.test.borrow().is_none());
-        // Windows can send the window a message while it takes what it is told here.
-        let Ok(mut overlay) = self.overlay.try_borrow_mut() else {
-            return;
-        };
 
-        if now.is_some() && overlay.is_none() {
-            *overlay = Overlay::new(self.window, OVERLAY).ok();
-        }
-
-        // Playback does not need it.
-        if let Some(overlay) = overlay.as_mut() {
-            overlay.show(now).ok();
-        }
+        now.flatten()
     }
 
     /// Makes a music window taller for its list, and shorter again. A window that fills the screen
@@ -658,10 +675,10 @@ impl App {
                 let key = VIRTUAL_KEY(wparam.0 as u16);
                 // A media key that is held would switch over and over, also if Windows made a
                 // command of it.
-                let media_key = (VK_MEDIA_NEXT_TRACK.0..=VK_MEDIA_PLAY_PAUSE.0).contains(&key.0);
-                let held_media_key = repeated && media_key;
+                let media_key = input::media_key(key);
+                let held_media_key = repeated && media_key.is_some();
 
-                if media_key && !repeated && self.came_already(false) {
+                if !repeated && media_key.is_some_and(|key| self.came_already(key, false, true)) {
                     return Some(LRESULT(0));
                 }
 
@@ -872,8 +889,9 @@ pub fn run(options: Options) -> Result<i32> {
         daily_chosen: Cell::new(None),
         answers: channel(),
         access: Access::default(),
-        overlay: RefCell::default(),
-        media_key: Cell::new(None),
+        overlay: Cell::default(),
+        showing: Cell::default(),
+        media_keys: RefCell::default(),
         resume: Cell::new(options.resume),
         sized: Cell::new(sized),
         windowed: Cell::new(None),

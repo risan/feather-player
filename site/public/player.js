@@ -529,7 +529,10 @@ window.player = (() => {
         return;
       }
 
-      act();
+      // Held, it would go round and round.
+      if (act !== repeat || !event.repeat) {
+        act();
+      }
     }
 
     event.preventDefault();

@@ -27,7 +27,8 @@ function Await($operation, [type] $type) {
     $task.Result
 }
 $manager = Await ($media::RequestAsync()) $media
-# Feather as Windows shows it, by the name of its program. Other programs are left alone.
+# Feather as Windows shows it, by the name of its program. Other programs are left alone, and so is a
+# Feather that the user has open: it could not be told apart from that of the test.
 function Session { $manager.GetSessions() | Where-Object { $_.SourceAppUserModelId -like '*feather-player*' } | Select-Object -First 1 }
 function Now-Shown { Await ((Session).TryGetMediaPropertiesAsync()) $properties }
 # The colour in the middle of the cover, after Windows has read it.
@@ -75,10 +76,13 @@ function Element([string] $name) { Within (Window-Element) | Where-Object { $_.C
 function Kind-Of($element) { $element.Current.ControlType.ProgrammaticName -replace 'ControlType\.', '' }
 function Pattern($element, [string] $name) { $element.GetCurrentPattern(("System.Windows.Automation.${name}Pattern" -as [type])::Pattern) }
 
+if (Session) { throw 'Close the Feather that plays, and run this again' }
+function Check-Gone { Check 'they are empty once the window is closed' (Wait-For { $null -eq (Session) }) }
+
 With-Feather 'The media controls of Windows' "`"$songs\02 Quiet Harbour.flac`"" {
     Check 'they show the song' (Wait-For { $null -ne (Session) -and (Now-Shown).Title -ne '' })
     $now = Now-Shown
-    Check 'with its title and artist' ($now.Title -eq 'Quiet Harbour' -and $now.Artist -ne '') "$($now.Title), $($now.Artist)"
+    Check 'with its title and artist' ($now.Title -eq 'Quiet Harbour' -and $now.Artist -eq 'The Paper Lanterns') "$($now.Title), $($now.Artist)"
     Check 'as music that plays' ("$($now.PlaybackType)" -eq 'Music' -and (Status) -eq 'Playing') "$($now.PlaybackType), $(Status)"
     Check 'their button pauses' ((Await ((Session).TryPauseAsync()) ([bool])) -and (Wait-For { Paused }))
     Check 'and they know it' (Wait-For { (Status) -eq 'Paused' }) (Status)
@@ -89,7 +93,7 @@ With-Feather 'The media controls of Windows' "`"$songs\02 Quiet Harbour.flac`"" 
     Start-Sleep -Milliseconds 600
     # Windows can bring one press both ways: 0x8004 is that of the controls, with 1 for pause.
     $null = $w.Send(0x0319, 0, (14 -shl 16))
-    $null = $w.Send(0x8004, 0, 0)
+    $null = $w.Send(0x8004, 1, 0)
     Check 'a press that comes twice counts once' (Paused)
     $null = $w.Send(0x0319, 0, (14 -shl 16))
     Check 'and the next one counts again' (-not (Paused))
@@ -97,7 +101,10 @@ With-Feather 'The media controls of Windows' "`"$songs\02 Quiet Harbour.flac`"" 
     Check 'a file that cannot be played is not shown' (Wait-For { $null -eq (Session) })
     $w.Drop(@("$trips\$('Hill walk 1.mkv')"))
     Check 'a video is shown as one' (Wait-For { $null -ne (Session) -and "$((Now-Shown).PlaybackType)" -eq 'Video' })
+    Close-Feather
 }
+Check-Gone
+
 With-Feather 'The cover' "`"$root\media\music.mp3`"" {
     $null = Wait-For { $null -ne (Session) -and $null -ne (Now-Shown).Thumbnail }
     $c = $w.Client()
@@ -108,7 +115,7 @@ With-Feather 'The cover' "`"$root\media\music.mp3`"" {
     $shown = Cover-Colour
     Check 'is the one that the window draws' ($shown -eq "True $($pixel.R) $($pixel.G) $($pixel.B)") "$shown, not $($pixel.R) $($pixel.G) $($pixel.B)"
 }
-Check 'they are empty once the window is closed' (Wait-For { $null -eq (Session) })
+Check-Gone
 
 With-Feather 'A screen reader and a video' "`"$trips\Hill walk 1.mkv`"" {
     $null = Wait-For { (Kind) -eq 'video' }
@@ -156,13 +163,28 @@ With-Feather 'A screen reader and a video' "`"$trips\Hill walk 1.mkv`"" {
         [Heard]::Stop()
     }
 
+    Click-Part Speed
+    $menu = @(Within (Window-Element) | Where-Object { (Kind-Of $_) -eq 'Menu' })[0]
+    $chosen = @((Pattern $menu Selection).Current.GetSelection())
+    Check 'a menu knows its choice that is on' ($chosen.Count -eq 1 -and $chosen[0].Current.Name -eq ('1' + [char] 0xd7)) $chosen.Count
+    $slow = @(Within $menu)[1]
+    Key T
+    $null = Wait-For { (Menu-Text) -match 'Subtitles' }
+    $refused = try { (Pattern $slow Invoke).Invoke(); $false } catch { $true }
+    Check 'a row of a menu that is gone cannot be pressed' ($refused -and (MenuOpen) -and (Speed) -eq 100) "$refused, $(Speed)"
+    $command = @(Within @(Within (Window-Element) | Where-Object { (Kind-Of $_) -eq 'Menu' })[0] | Where-Object { $_.Current.Name -like 'Open a file*' })[0]
+    Check 'one that only does something is no choice' (@($command.GetSupportedPatterns() | Where-Object { $_.ProgrammaticName -like 'SelectionItem*' }).Count -eq 0)
+    Key Escape
+
     Key F1
-    Check 'it reads what the keys do' ($null -ne (Element '*F1: These keys*'))
+    Check 'it reads what the keys do' (Wait-For { $null -ne (Element '*F1: These keys*') })
     Key Escape
 }
 
 With-Feather 'A screen reader and the list' "`"$songs\01 Rainy Terrace.flac`"" {
     $null = Wait-For { (Kind) -eq 'music' -and (Count) -eq 4 }
+    # The song is short, and the next one would come by itself.
+    Key Space
     Start-Sleep -Seconds 2
     $before = $w.PrivateMegabytes()
     (Pattern (Element 'Files in this folder') Toggle).Toggle()
@@ -171,9 +193,14 @@ With-Feather 'A screen reader and the list' "`"$songs\01 Rainy Terrace.flac`"" {
     $rows = @(Within $list)
     Check 'which has the files' ($rows.Count -eq 4 -and $rows[1].Current.Name -eq '02 Quiet Harbour.flac') $rows.Count
     Check 'the one that plays is selected' ((Pattern $rows[0] SelectionItem).Current.IsSelected -and -not (Pattern $rows[1] SelectionItem).Current.IsSelected)
+    (Pattern $rows[0] SelectionItem).Select()
+    Check 'selecting it again leaves it alone' (Paused)
+    $list.SetFocus()
+    Key Down
+    Check 'the arrows move from the row that plays' (Wait-For { $w.HasFocus() -and [System.Windows.Automation.AutomationElement]::FocusedElement.Current.Name -eq '02 Quiet Harbour.flac' })
     (Pattern $rows[1] Invoke).Invoke()
     Check 'it plays another' (Wait-For { Title-Is '02 Quiet Harbour.flac' }) ($w.Title())
-    Check 'and reads its title and artist' (Wait-For { $null -ne (Element 'Quiet Harbour, *') })
+    Check 'and reads its title and artist' (Wait-For { $null -ne (Element 'Quiet Harbour, The Paper Lanterns, *') })
     Write-Host ('  before {0:N1} MB, with a screen reader {1:N1} MB' -f $before, $w.PrivateMegabytes())
 }
 
@@ -212,6 +239,16 @@ With-Feather 'After the end' "`"$songs\03 untitled recording.flac`"" {
     Check 'after its last video comes the first' (Wait-For { Title-Is 'Hill walk 1.mkv' } 9) ($w.Title())
     Key R
     Check 'and then it is off' ((Repeat) -eq 'off') (Repeat)
+}
+
+$pipe = "feather-system-$PID.flac"
+[PipeFile]::Serve($pipe, "$songs\01 Rainy Terrace.flac")
+With-Feather 'A file that cannot jump' "\\.\pipe\$pipe" {
+    $null = Wait-For { (Kind) -eq 'music' -and (Position) -gt 0 }
+    Key R
+    $null = Wait-For { (Position) -gt 2 }
+    Check 'starts again too' (Wait-For { (Position) -lt 1 } 6) (Position)
+    Check 'and plays' (Wait-For { (Position) -gt 1 -and (Position) -lt 3 }) (Position)
 }
 
 Sum-Up

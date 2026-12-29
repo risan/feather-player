@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows_registry::{CURRENT_USER, Key, Result};
 
@@ -23,7 +24,7 @@ fn command(program: &Path) -> String {
     format!("\"{}\" \"%1\"", program.display())
 }
 
-/// Whether the entry is there and opens this program, and not a copy that was moved away.
+/// Whether the entry is whole and opens this program, and not a copy in another place.
 fn has(user: &Key, program: &Path) -> bool {
     let known = |(kind, _, _): &(&str, _, _)| {
         user.open(format!(r"Software\Classes\{kind}\shell\open\command"))
@@ -31,7 +32,9 @@ fn has(user: &Key, program: &Path) -> bool {
             .is_ok_and(|known| known == command(program))
     };
 
-    KINDS.iter().all(known)
+    let listed = user.open(APPS).and_then(|key| key.get_string(NAME));
+
+    KINDS.iter().all(known) && listed.is_ok_and(|listed| listed == CAPABILITIES)
 }
 
 fn add(user: &Key, program: &Path) -> Result<()> {
@@ -56,34 +59,65 @@ fn add(user: &Key, program: &Path) -> Result<()> {
             types.set_string(format!(".{extension}"), kind)?;
         }
 
-        // Last, because it says that the entry is whole.
         class
             .create(r"shell\open\command")?
             .set_string("", command(program))?;
     }
 
+    // Last, because it says that the entry is whole.
     user.create(APPS)?.set_string(NAME, CAPABILITIES)
 }
 
-/// Takes away what `add` made, and nothing else. What is gone already is no failure.
-fn remove(user: &Key) {
-    if let Ok(apps) = user.options().read().write().open(APPS) {
-        apps.remove_value(NAME).ok();
-    }
+/// What is gone already is no failure.
+fn unless_gone(result: Result<()>) -> Result<()> {
+    result.or_else(|error| match error.code() {
+        code if code == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
+        _ => Err(error),
+    })
+}
 
-    user.remove_tree(OWN).ok();
+fn remove_if_empty(user: &Key, path: &str) -> Result<()> {
+    let empty = user.open(path).is_ok_and(|key| {
+        key.keys().is_ok_and(|mut keys| keys.next().is_none())
+            && key.values().is_ok_and(|mut values| values.next().is_none())
+    });
+
+    if empty {
+        user.remove_tree(path)
+    } else {
+        Ok(())
+    }
+}
+
+fn remove_value(user: &Key, path: &str, name: &str) -> Result<()> {
+    let key = user.options().read().write().open(path);
+
+    unless_gone(key.and_then(|key| key.remove_value(name)))
+}
+
+/// Takes away what `add` made, and nothing else. It goes on after a failure, and returns the first one.
+fn remove(user: &Key) -> Result<()> {
+    let mut results = vec![
+        remove_value(user, APPS, NAME),
+        unless_gone(user.remove_tree(CAPABILITIES)),
+        remove_if_empty(user, OWN),
+    ];
 
     for (kind, _, extensions) in KINDS {
-        user.remove_tree(format!(r"Software\Classes\{kind}")).ok();
-
         for extension in extensions {
-            let path = format!(r"Software\Classes\.{extension}\OpenWithProgids");
-
-            if let Ok(list) = user.options().read().write().open(path) {
-                list.remove_value(kind).ok();
-            }
+            let class = format!(r"Software\Classes\.{extension}");
+            let list = format!(r"{class}\OpenWithProgids");
+            results.push(remove_value(user, &list, kind));
+            results.push(remove_if_empty(user, &list));
+            results.push(remove_if_empty(user, &class));
         }
+
+        results.push(unless_gone(
+            user.remove_tree(format!(r"Software\Classes\{kind}")),
+        ));
     }
+
+    results.into_iter().collect()
 }
 
 /// Explorer reads its menus again.
@@ -96,14 +130,18 @@ pub fn is_on() -> bool {
     std::env::current_exe().is_ok_and(|program| has(CURRENT_USER, &program))
 }
 
-/// Adds the entry or takes it away, and returns whether that worked.
+/// Adds the entry or takes it away, and returns whether that worked. An entry that another copy of
+/// Feather has made its own since the menu opened is left alone.
 pub fn set(on: bool) -> bool {
-    let done = if on {
-        std::env::current_exe().is_ok_and(|program| add(CURRENT_USER, &program).is_ok())
-    } else {
-        remove(CURRENT_USER);
-        !is_on()
-    };
+    let done = std::env::current_exe().is_ok_and(|program| match on {
+        true => add(CURRENT_USER, &program)
+            .inspect_err(|_| {
+                // A part of it would show in Explorer and not in the menu.
+                remove(CURRENT_USER).ok();
+            })
+            .is_ok(),
+        false => has(CURRENT_USER, &program) && remove(CURRENT_USER).is_ok(),
+    });
     tell_explorer();
 
     done
@@ -171,17 +209,21 @@ mod tests {
         let types = user.open(format!(r"{found}\FileAssociations")).unwrap();
         assert_eq!(types.get_string(".mkv").unwrap(), "FeatherPlayer.Video");
 
-        remove(&user);
-
+        // Without its last part it is not whole, and is taken away all the same.
+        remove_value(&user, APPS, NAME).unwrap();
         assert!(!has(&user, program));
+        remove(&user).unwrap();
+
         assert_eq!(listed("mp4"), ["Other.mp4"]);
-        assert!(listed("flac").is_empty());
-        assert!(user.open(r"Software\Classes\FeatherPlayer.Music").is_err());
+        let classes = user.open(r"Software\Classes").unwrap();
+        let left: Vec<String> = classes.keys().unwrap().collect();
+        assert_eq!(left, [".mp4"], "no empty key stays");
         assert!(user.open(OWN).is_err());
+        remove(&user).unwrap();
         let apps = user.open(APPS).unwrap();
         assert_eq!(apps.values().unwrap().count(), 1, "that of the other stays");
 
-        drop((apps, types, user));
+        drop((apps, types, classes, user));
         std::fs::remove_dir_all(&folder).ok();
     }
 }

@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::layout::{self, Layout, Part, Situation};
 use crate::playlist::Repeat;
+use crate::sys::SECOND;
 
 pub const SEEK_STEP: f64 = 5.0;
 pub const LONG_SEEK_STEP: f64 = 60.0;
@@ -112,11 +113,12 @@ pub fn command(
         return None;
     }
 
+    // Windows would make an application command of these, but not for every keyboard.
+    if let Some(command) = media_key(key) {
+        return Some(command);
+    }
+
     Some(match key {
-        // Windows would make an application command of these, but not for every keyboard.
-        VK_MEDIA_PLAY_PAUSE => Command::TogglePlay,
-        VK_MEDIA_NEXT_TRACK => Command::Next,
-        VK_MEDIA_PREV_TRACK => Command::Previous,
         VK_SPACE | VK_RETURN if focused => Command::Press,
         VK_SPACE if empty => Command::Open,
         VK_RETURN if empty => Command::OpenRecent,
@@ -175,6 +177,50 @@ const ORDER: [Part; 13] = [
     Part::FullScreen,
     Part::List,
 ];
+
+/// What a media key of the keyboard does.
+pub fn media_key(key: VIRTUAL_KEY) -> Option<Command> {
+    match key {
+        VK_MEDIA_PLAY_PAUSE => Some(Command::TogglePlay),
+        VK_MEDIA_NEXT_TRACK => Some(Command::Next),
+        VK_MEDIA_PREV_TRACK => Some(Command::Previous),
+        _ => None,
+    }
+}
+
+/// The media keys of the last moment. One press can come both to the window that has the focus and
+/// through the media controls of Windows, in any order.
+#[derive(Default)]
+pub struct MediaKeys(Vec<(Command, bool, i64)>);
+
+impl MediaKeys {
+    /// Whether this press was acted on already, when it came the other way. Each press is the second
+    /// half of one other at most, so that fast presses all count. `acts` is whether it would do
+    /// something: one that does nothing waits for no second half.
+    pub fn came_already(
+        &mut self,
+        command: Command,
+        by_overlay: bool,
+        acts: bool,
+        now: i64,
+    ) -> bool {
+        self.0.retain(|(_, _, at)| now - at < SECOND as i64 / 2);
+        let first = self
+            .0
+            .iter()
+            .position(|(one, other, _)| *one == command && *other != by_overlay);
+
+        match first {
+            Some(index) => {
+                self.0.remove(index);
+            }
+            None if acts => self.0.push((command, by_overlay, now)),
+            None => {}
+        }
+
+        first.is_some()
+    }
+}
 
 /// The controls that are there, in the order that Tab goes through them. The recent files of the empty
 /// window follow its button, and the title bar comes last.
@@ -272,6 +318,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_media_key_that_comes_twice_counts_once() {
+        let half = SECOND as i64 / 2;
+        // One press, in either order.
+        let mut keys = MediaKeys::default();
+        assert!(!keys.came_already(Command::Next, false, true, 0));
+        assert!(keys.came_already(Command::Next, true, true, 1));
+        assert!(!keys.came_already(Command::Next, true, true, 2));
+        assert!(keys.came_already(Command::Next, false, true, 3));
+
+        // Two fast presses, which come both one way first.
+        let twice = [false, false, true, true];
+        let came = twice.map(|by_overlay| keys.came_already(Command::Next, by_overlay, true, 4));
+        assert_eq!(came, twice);
+
+        // Another key, one that did nothing, and one that comes too late are presses of their own.
+        assert!(!keys.came_already(Command::Next, true, true, 5));
+        assert!(!keys.came_already(Command::TogglePlay, false, false, 6));
+        assert!(!keys.came_already(Command::TogglePlay, true, true, 7));
+        assert!(!keys.came_already(Command::TogglePlay, false, true, 7 + half));
     }
 
     #[test]

@@ -157,8 +157,9 @@ pub struct Playlist {
     pub current: usize,
     /// The name of the folder that all the files are in, or nothing.
     pub folder: String,
-    /// The current file played to its end, and nothing was there to follow it.
-    ended: bool,
+    /// The current file played to its end, and nothing was there to follow it. Holds whether it was
+    /// music.
+    ended: Option<bool>,
 }
 
 impl Playlist {
@@ -173,7 +174,7 @@ impl Playlist {
             files: Arc::new(files),
             current: 0,
             folder,
-            ended: false,
+            ended: None,
         }
     }
 
@@ -181,7 +182,7 @@ impl Playlist {
     pub fn choose(&mut self, index: usize) -> Option<&Path> {
         let file = self.files.get(index)?;
         self.current = index;
-        self.ended = false;
+        self.ended = None;
 
         Some(file)
     }
@@ -206,7 +207,7 @@ impl Playlist {
         *self = Playlist::new(folder);
         self.current = current.unwrap_or(0);
 
-        if ended { self.after_end(repeat) } else { None }
+        ended.and_then(|music| self.after_end(repeat, music))
     }
 
     pub fn current(&self) -> Option<&Path> {
@@ -221,9 +222,9 @@ impl Playlist {
         previous(self.current, position)
     }
 
-    /// What plays by itself now that the current file has played to its end.
-    pub fn after_end(&mut self, repeat: Repeat) -> Option<usize> {
-        let music = is_music(self.current()?);
+    /// What plays by itself now that the current file has played to its end. `music` is what that
+    /// file turned out to be, whatever its name says. The others have not been opened.
+    pub fn after_end(&mut self, repeat: Repeat, music: bool) -> Option<usize> {
         let later = self.current + 1..self.files.len();
         let next = match repeat {
             Repeat::Off if !music => None,
@@ -232,10 +233,11 @@ impl Playlist {
                 .find(|index| is_music(&self.files[*index])),
             Repeat::File => Some(self.current),
             Repeat::Folder => later
-                .chain(0..=self.current)
-                .find(|index| is_music(&self.files[*index]) == music),
+                .chain(0..self.current)
+                .find(|index| is_music(&self.files[*index]) == music)
+                .or(Some(self.current)),
         };
-        self.ended = next.is_none();
+        self.ended = next.is_none().then_some(music);
 
         next
     }
@@ -287,14 +289,23 @@ mod tests {
         let mut playlist = list(&["1.mp3", "2.mkv", "3.flac", "4.mp2", "5.weba"]);
 
         for next in [2, 3, 4] {
-            assert_eq!(playlist.after_end(Repeat::Off), Some(next));
+            assert_eq!(playlist.after_end(Repeat::Off, true), Some(next));
             playlist.choose(next);
         }
 
         assert_eq!(
-            (playlist.after_end(Repeat::Off), playlist.next()),
+            (playlist.after_end(Repeat::Off, true), playlist.next()),
             (None, None)
         );
+
+        // What a file turned out to be counts, and not its name.
+        let mut playlist = list(&["only sound.mkv", "1.mp3"]);
+        assert_eq!(playlist.after_end(Repeat::Off, true), Some(1));
+        let mut playlist = list(&["a film.mka", "1.mp3", "2.mp4"]);
+        assert_eq!(playlist.after_end(Repeat::Off, false), None);
+        assert_eq!(playlist.after_end(Repeat::Folder, false), Some(2));
+        playlist.choose(2);
+        assert_eq!(playlist.after_end(Repeat::Folder, false), Some(2));
     }
 
     #[test]
@@ -302,7 +313,7 @@ mod tests {
         let mut playlist = list(&["1.mp3", "2.mkv", "3.flac", "4.mp4"]);
         let mut from = |index, repeat| {
             playlist.choose(index);
-            playlist.after_end(repeat)
+            playlist.after_end(repeat, index % 2 == 0)
         };
 
         assert_eq!(from(0, Repeat::Folder), Some(2));
@@ -310,13 +321,13 @@ mod tests {
         assert_eq!(from(3, Repeat::Folder), Some(1));
         assert_eq!(from(3, Repeat::File), Some(3));
         assert_eq!(from(1, Repeat::Off), None);
-        assert_eq!(list(&["only.mp3"]).after_end(Repeat::Folder), Some(0));
+        assert_eq!(list(&["only.mp3"]).after_end(Repeat::Folder, true), Some(0));
     }
 
     #[test]
     fn a_song_that_ends_before_its_folder_is_read_still_goes_on() {
         let mut playlist = list(&["1.mp3"]);
-        assert_eq!(playlist.after_end(Repeat::Off), None);
+        assert_eq!(playlist.after_end(Repeat::Off, true), None);
 
         assert_eq!(
             playlist.fill(vec!["1.mp3".into(), "2.mp3".into()], Repeat::Off),
@@ -325,7 +336,7 @@ mod tests {
 
         // Not when another file was chosen in between.
         let mut playlist = list(&["1.mp3"]);
-        playlist.after_end(Repeat::Off);
+        playlist.after_end(Repeat::Off, true);
         playlist.choose(0);
         assert_eq!(
             playlist.fill(vec!["1.mp3".into(), "2.mp3".into()], Repeat::Off),

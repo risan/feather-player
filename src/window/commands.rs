@@ -16,7 +16,7 @@ use crate::layout::{self, Kind, MenuKind, Part, SPEEDS};
 use crate::memory::Change;
 use crate::player::Session;
 use crate::playlist::{Previous, Repeat};
-use crate::sys::{self, SECOND};
+use crate::sys;
 use crate::{overlay, paint, shell};
 
 /// How far before the end the End key goes, in seconds.
@@ -80,31 +80,30 @@ impl App {
         true
     }
 
-    /// Whether this press of a media key was acted on already. One press can come both to the window
-    /// that has the focus and through the media controls of Windows.
-    pub(super) fn came_already(&self, by_overlay: bool) -> bool {
-        let now = sys::now();
-        let twice = self
-            .media_key
-            .get()
-            .is_some_and(|(other, at)| other != by_overlay && now - at < SECOND as i64 / 2);
-        self.media_key.set((!twice).then_some((by_overlay, now)));
+    /// Whether this press of a media key was acted on already. `acts` is whether it would do something.
+    pub(super) fn came_already(&self, command: Command, by_overlay: bool, acts: bool) -> bool {
+        let mut keys = self.media_keys.borrow_mut();
 
-        twice
+        keys.came_already(command, by_overlay, acts, sys::now())
     }
 
     pub(super) fn media_key(&self, lparam: LPARAM) -> Option<LRESULT> {
-        let command = match ((lparam.0 >> 16) & 0x0fff) as u32 {
-            key if key == APPCOMMAND_MEDIA_PLAY_PAUSE.0 => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_PLAY.0 && self.is_stopped() => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_PAUSE.0 && !self.is_stopped() => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_STOP.0 && !self.is_stopped() => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_NEXTTRACK.0 => Command::Next,
-            key if key == APPCOMMAND_MEDIA_PREVIOUSTRACK.0 => Command::Previous,
+        let stopped = self.is_stopped();
+        let (command, acts) = match ((lparam.0 >> 16) & 0x0fff) as u32 {
+            key if key == APPCOMMAND_MEDIA_PLAY_PAUSE.0 => (Command::TogglePlay, true),
+            key if key == APPCOMMAND_MEDIA_PLAY.0 => (Command::TogglePlay, stopped),
+            key if key == APPCOMMAND_MEDIA_PAUSE.0 => (Command::TogglePlay, !stopped),
+            key if key == APPCOMMAND_MEDIA_STOP.0 => (Command::TogglePlay, !stopped),
+            key if key == APPCOMMAND_MEDIA_NEXTTRACK.0 => (Command::Next, true),
+            key if key == APPCOMMAND_MEDIA_PREVIOUSTRACK.0 => (Command::Previous, true),
             _ => return None,
         };
 
-        if !self.came_already(false) {
+        if !self.came_already(command, false, acts) {
+            if !acts {
+                return None;
+            }
+
             self.command(command);
         }
 
@@ -113,18 +112,18 @@ impl App {
 
     /// Does what a button of the media controls of Windows says.
     pub(super) fn overlay_button(&self, wparam: WPARAM) {
-        if self.came_already(true) {
-            return;
-        }
-
-        let command = match overlay::button(wparam) {
-            Button::Play if self.is_stopped() => Command::TogglePlay,
-            Button::Pause if !self.is_stopped() => Command::TogglePlay,
-            Button::Next => Command::Next,
-            Button::Previous => Command::Previous,
+        let stopped = self.is_stopped();
+        let (command, acts) = match overlay::button(wparam) {
+            Button::Play => (Command::TogglePlay, stopped),
+            Button::Pause => (Command::TogglePlay, !stopped),
+            Button::Next => (Command::Next, true),
+            Button::Previous => (Command::Previous, true),
             _ => return,
         };
-        self.command(command);
+
+        if !self.came_already(command, true, acts) && acts {
+            self.command(command);
+        }
     }
 
     /// The file waits for the user: it is paused or at its end.

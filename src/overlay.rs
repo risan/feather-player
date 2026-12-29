@@ -41,9 +41,12 @@ pub struct About {
 }
 
 pub struct Overlay {
-    controls: SystemMediaTransportControls,
+    /// None when this Windows has none.
+    controls: Option<SystemMediaTransportControls>,
     /// What was last told to Windows. None while the panel does not show Feather.
     told: Option<Now>,
+    /// Windows took all of it.
+    whole: bool,
 }
 
 /// The head of a BMP file, which needs no encoder: only the pixels follow it.
@@ -85,86 +88,104 @@ fn thumbnail(pixels: &[u8]) -> Result<RandomAccessStreamReference> {
     RandomAccessStreamReference::CreateFromStream(&stream)
 }
 
+fn controls(window: HWND, message: u32) -> Result<SystemMediaTransportControls> {
+    let interop = factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
+    // SAFETY: the window is live.
+    let controls: SystemMediaTransportControls = unsafe { interop.GetForWindow(window)? };
+    controls.SetIsPlayEnabled(true)?;
+    controls.SetIsPauseEnabled(true)?;
+    // It goes to the start of the file, or to the one before.
+    controls.SetIsPreviousEnabled(true)?;
+    let window = window.0 as isize;
+    // It comes on a thread of Windows.
+    controls.ButtonPressed(&TypedEventHandler::new(
+        move |_, pressed: Ref<'_, SystemMediaTransportControlsButtonPressedEventArgs>| {
+            let button = pressed.ok()?.Button()?;
+            let window = HWND(window as *mut _);
+            // SAFETY: posting to a window that is gone only fails.
+            unsafe { PostMessageW(Some(window), message, WPARAM(button.0 as usize), LPARAM(0)) }
+        },
+    ))?;
+
+    Ok(controls)
+}
+
+fn describe(controls: &SystemMediaTransportControls, about: &About) -> Result<()> {
+    let updater = controls.DisplayUpdater()?;
+    updater.ClearAll()?;
+    let title = HSTRING::from(match about.tags.title.as_str() {
+        "" => about.name.as_str(),
+        title => title,
+    });
+
+    if about.video {
+        updater.SetType(MediaPlaybackType::Video)?;
+        let video = updater.VideoProperties()?;
+        video.SetTitle(&title)?;
+        video.SetSubtitle(&HSTRING::from(&about.tags.artist))?;
+    } else {
+        updater.SetType(MediaPlaybackType::Music)?;
+        let music = updater.MusicProperties()?;
+        music.SetTitle(&title)?;
+        music.SetArtist(&HSTRING::from(&about.tags.artist))?;
+        music.SetAlbumTitle(&HSTRING::from(&about.tags.album))?;
+    }
+
+    // The words are worth showing without it.
+    if let Some(cover) = &about.cover
+        && let Ok(cover) = thumbnail(cover)
+    {
+        updater.SetThumbnail(&cover)?;
+    }
+
+    updater.Update()
+}
+
 impl Overlay {
     /// Each press of a button sends `message` to the window, with the button as its first parameter.
-    pub fn new(window: HWND, message: u32) -> Result<Overlay> {
-        let interop =
-            factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
-        // SAFETY: the window is live.
-        let controls: SystemMediaTransportControls = unsafe { interop.GetForWindow(window)? };
-        let window = window.0 as isize;
-        // It comes on a thread of Windows.
-        controls.ButtonPressed(&TypedEventHandler::new(
-            move |_, pressed: Ref<'_, SystemMediaTransportControlsButtonPressedEventArgs>| {
-                let button = pressed.ok()?.Button()?;
-                let window = HWND(window as *mut _);
-                // SAFETY: posting to a window that is gone only fails.
-                unsafe { PostMessageW(Some(window), message, WPARAM(button.0 as usize), LPARAM(0)) }
-            },
-        ))?;
-        controls.SetIsPlayEnabled(true)?;
-        controls.SetIsPauseEnabled(true)?;
-        // It goes to the start of the file, or to the one before.
-        controls.SetIsPreviousEnabled(true)?;
-
-        Ok(Overlay {
-            controls,
+    pub fn new(window: HWND, message: u32) -> Overlay {
+        Overlay {
+            controls: controls(window, message).ok(),
             told: None,
-        })
+            whole: true,
+        }
     }
 
     /// Shows what plays now, or takes Feather off the panel. What did not change is not told again.
-    pub fn show(&mut self, now: Option<Now>) -> Result<()> {
+    /// Playback does not need it, so a failure is only made good with the next change.
+    pub fn show(&mut self, now: Option<Now>) {
         if self.told == now {
-            return Ok(());
+            return;
         }
 
-        let before = std::mem::replace(&mut self.told, now);
-        let Some(now) = &self.told else {
-            return self.controls.SetIsEnabled(false);
+        let before = std::mem::replace(&mut self.told, now).filter(|_| self.whole);
+        self.whole = self.tell(before.as_ref()).is_ok();
+    }
+
+    /// `before` is what Windows knows for sure.
+    fn tell(&self, before: Option<&Now>) -> Result<()> {
+        let Some(controls) = &self.controls else {
+            return Ok(());
         };
-        self.controls.SetIsNextEnabled(now.next)?;
-        self.controls.SetPlaybackStatus(if now.playing {
+        let Some(now) = &self.told else {
+            return controls.SetIsEnabled(false);
+        };
+        controls.SetIsNextEnabled(now.next)?;
+        controls.SetPlaybackStatus(if now.playing {
             MediaPlaybackStatus::Playing
         } else {
             MediaPlaybackStatus::Paused
         })?;
 
-        if before.as_ref().map(|before| &before.about) != Some(&now.about) {
-            self.describe(&now.about)?;
+        if before.map(|before| &before.about) != Some(&now.about) {
+            describe(controls, &now.about)?;
         }
 
         if before.is_none() {
-            self.controls.SetIsEnabled(true)?;
+            controls.SetIsEnabled(true)?;
         }
 
         Ok(())
-    }
-
-    fn describe(&self, about: &About) -> Result<()> {
-        let updater = self.controls.DisplayUpdater()?;
-        updater.ClearAll()?;
-        let title = HSTRING::from(match about.tags.title.as_str() {
-            "" => about.name.as_str(),
-            title => title,
-        });
-
-        if about.video {
-            updater.SetType(MediaPlaybackType::Video)?;
-            updater.VideoProperties()?.SetTitle(&title)?;
-        } else {
-            updater.SetType(MediaPlaybackType::Music)?;
-            let music = updater.MusicProperties()?;
-            music.SetTitle(&title)?;
-            music.SetArtist(&HSTRING::from(&about.tags.artist))?;
-            music.SetAlbumTitle(&HSTRING::from(&about.tags.album))?;
-        }
-
-        if let Some(cover) = &about.cover {
-            updater.SetThumbnail(&thumbnail(cover)?)?;
-        }
-
-        updater.Update()
     }
 }
 

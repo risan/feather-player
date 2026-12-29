@@ -226,6 +226,7 @@
       tell("At the end of a song, the next one starts by itself.");
       await click(wait, ".files");
       await move(wait, [75, 60], 0.6);
+      state.repeat = 0;
       player.go(214 - 1.5);
       await wait(2.5);
     },

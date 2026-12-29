@@ -323,7 +323,10 @@ impl App {
             let (current, next) = {
                 let mut playlist = self.playlist.borrow_mut();
 
-                (playlist.current, playlist.after_end(self.repeat.get()))
+                (
+                    playlist.current,
+                    playlist.after_end(self.repeat.get(), kind == Kind::Music),
+                )
             };
 
             match next {
@@ -369,6 +372,8 @@ impl App {
                 )
                 .ok();
             }
+
+            self.show_overlay();
 
             // Nothing plays any more, so a test would wait for ever.
             if let Some(test) = self.test.borrow_mut().as_mut() {
