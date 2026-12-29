@@ -539,13 +539,19 @@ impl App {
             .with_session(|session| web::is_link(&session.path))
             .unwrap_or(false);
 
-        if link && !self.ui.borrow().list {
+        if link {
             self.label("A link has no folder".into(), None, NOTICE);
             return;
         }
 
+        let on = !self.ui.borrow().list;
+        self.show_list(on);
+    }
+
+    /// Opens or closes the list of the files in the folder.
+    pub(super) fn show_list(&self, on: bool) {
         let mut ui = self.ui.borrow_mut();
-        ui.list = !ui.list;
+        ui.list = on;
         ui.list_hover = None;
         ui.list_focus = None;
 

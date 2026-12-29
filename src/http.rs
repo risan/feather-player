@@ -38,7 +38,7 @@ impl Drop for Handle {
 }
 
 /// The parts of an address: whether it is HTTPS, the server, its port and the path.
-fn split(url: &str) -> Option<(bool, &str, u16, &str)> {
+pub fn split(url: &str) -> Option<(bool, &str, u16, &str)> {
     // What follows a "#" is for the reader, not for the server.
     let (scheme, rest) = url.split('#').next()?.split_once("://")?;
     let secure = scheme.eq_ignore_ascii_case("https");
@@ -49,18 +49,22 @@ fn split(url: &str) -> Option<(bool, &str, u16, &str)> {
 
     let end = rest.find(['/', '?']).unwrap_or(rest.len());
     let (server, path) = rest.split_at(end);
+    // No name and password are sent.
+    let server = server.rsplit('@').next()?;
+    let (name, port) = match server.split_once(':') {
+        Some((name, port)) => (name, port.parse().ok()?),
+        None => (server, if secure { 443 } else { 80 }),
+    };
 
-    match server.split_once(':') {
-        Some((name, port)) => Some((secure, name, port.parse().ok()?, path)),
-        None => Some((secure, server, if secure { 443 } else { 80 }, path)),
-    }
+    (!name.is_empty()).then_some((secure, name, port, path))
 }
 
 /// The connections to servers, which are used again.
 pub struct Client(Handle);
 
-// SAFETY: WinHTTP handles may be used from any thread, and one owner uses this at a time.
+// SAFETY: a session of WinHTTP may be used by several threads at a time.
 unsafe impl Send for Client {}
+unsafe impl Sync for Client {}
 
 impl Client {
     pub fn new() -> Result<Client> {
@@ -89,6 +93,7 @@ impl Client {
     /// the head of the answer. The answer must not outlive the client.
     pub fn ask(&self, url: &str, range: Option<(u64, u64)>) -> Result<Response> {
         let (secure, server, port, path) = split(url).ok_or(ErrorKind::InvalidInput)?;
+        let root = if path.starts_with('/') { "" } else { "/" };
         let flags = if secure {
             WINHTTP_FLAG_SECURE
         } else {
@@ -107,7 +112,7 @@ impl Client {
             let request = Handle::new(WinHttpOpenRequest(
                 connection.0,
                 w!("GET"),
-                &HSTRING::from(path),
+                &HSTRING::from(format!("{root}{path}")),
                 None,
                 None,
                 std::ptr::null(),
@@ -217,7 +222,7 @@ fn part(text: &str) -> Option<(u64, u64, u64)> {
     let (from, last, size): (u64, u64, u64) =
         (from.parse().ok()?, last.parse().ok()?, size.parse().ok()?);
 
-    (from <= last && last < size).then_some((from, last + 1, size))
+    (from <= last && last < size).then(|| (from, last + 1, size))
 }
 
 /// The file at `url`, of `limit` bytes at most. `progress` gets each new percent that is there. A file
@@ -295,7 +300,21 @@ mod tests {
             split("http://github.com"),
             Some((false, "github.com", 80, ""))
         );
-        assert_eq!(split("ftp://github.com/a"), None);
+        assert_eq!(
+            split("http://me:word@github.com/@b"),
+            Some((false, "github.com", 80, "/@b"))
+        );
+
+        for wrong in [
+            "ftp://github.com/a",
+            "https://",
+            "https:///a",
+            "http://:80/a",
+            "http://a:x/",
+            "http://[::1]/",
+        ] {
+            assert_eq!(split(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
@@ -303,6 +322,7 @@ mod tests {
         assert_eq!(part("bytes 100-1023/5000"), Some((100, 1024, 5000)));
         assert_eq!(part("bytes 0-1023/*"), None);
         assert_eq!(part("bytes 0-1023/1023"), None);
+        assert_eq!(part(&format!("bytes 0-{}/5", u64::MAX)), None);
         assert_eq!(part("bytes */5000"), None);
     }
 }

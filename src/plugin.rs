@@ -35,6 +35,8 @@ use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
 };
 
+use windows::core::Error;
+
 use crate::web::{self, Source};
 
 const FOLDER: &str = "plugins";
@@ -96,7 +98,7 @@ fn programs(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// Lets a program run that was started with its first thread asleep.
-fn wake(child: &Child) -> windows::core::Result<()> {
+fn wake(child: &Child) -> Result<(), Error> {
     // SAFETY: the handles are used while they are open, and closed once. The entry has the size that it
     // names.
     unsafe {
@@ -114,8 +116,15 @@ fn wake(child: &Child) -> windows::core::Result<()> {
         CloseHandle(threads).ok();
         more?;
         let thread = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)?;
-        ResumeThread(thread);
-        CloseHandle(thread)
+        let resumed = ResumeThread(thread);
+        let failed = Error::from_thread();
+        CloseHandle(thread).ok();
+
+        if resumed == u32::MAX {
+            Err(failed)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -182,14 +191,13 @@ fn parse(answer: &[u8]) -> Result<Option<Source>, String> {
         return Err(NO_ANSWER.into());
     }
 
-    let answer = String::from_utf8_lossy(answer);
+    let answer = std::str::from_utf8(answer).map_err(|_| NO_ANSWER)?;
     let find = |name: &str| {
         answer
             .lines()
-            .filter_map(|line| line.split_once(' '))
+            .map(|line| line.split_once(' ').unwrap_or((line, "")))
             .find(|(key, _)| *key == name)
             .map(|(_, value)| value.trim())
-            .filter(|value| !value.is_empty())
     };
     // An answer comes from the web. It must not make Feather read a file of this PC.
     let address = |name: &str| match find(name) {
@@ -198,7 +206,11 @@ fn parse(answer: &[u8]) -> Result<Option<Source>, String> {
     };
 
     if let Some(why) = find("error") {
-        return Err(shown(why));
+        return Err(if why.is_empty() {
+            NO_ANSWER.into()
+        } else {
+            shown(why)
+        });
     }
 
     if answer.trim().is_empty() {
@@ -206,7 +218,7 @@ fn parse(answer: &[u8]) -> Result<Option<Source>, String> {
     }
 
     let source = Source {
-        title: find("title").map(shown),
+        title: find("title").map(shown).filter(|title| !title.is_empty()),
         video: address("video")?,
         sound: address("sound")?,
     };
@@ -221,6 +233,11 @@ fn parse(answer: &[u8]) -> Result<Option<Source>, String> {
 /// What to play for `link`: what the first plugin that knows it says, or else the link itself.
 pub fn find(folder: Option<&Path>, link: &str, quit: impl Fn() -> bool) -> Result<Source, String> {
     for program in folder.map(programs).unwrap_or_default() {
+        // The link was closed, and is nothing for the next one.
+        if quit() {
+            return Err(String::new());
+        }
+
         let name = program
             .file_stem()
             .unwrap_or_default()
@@ -270,6 +287,9 @@ mod tests {
             parse("title x\nerror It is private\r\n"),
             Err("It is private".into())
         );
+        assert_eq!(parse("error\nvideo https://a/v"), Err(NO_ANSWER.into()));
+        assert_eq!(parse("video \nsound https://a/s"), Err(NO_ANSWER.into()));
+        assert_eq!(super::parse(b"video https://a/\xff"), Err(NO_ANSWER.into()));
         // The end of it is missing, and with it perhaps an error.
         let long = format!("video https://a/v\n{}", "x".repeat(ANSWER as usize));
         assert_eq!(parse(&long), Err(NO_ANSWER.into()));

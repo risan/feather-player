@@ -158,6 +158,7 @@ impl App {
             self.refresh();
 
             if web::is_link(&path) {
+                self.show_list(false);
                 self.label("Opening the link\u{2026}".into(), None, LINK_NOTICE);
                 self.opening.set(true);
                 self.refresh();
@@ -294,8 +295,7 @@ impl App {
         let found = self.with_session(|session| {
             let state = session.shared.state();
 
-            web::is_link(&session.path)
-                .then(|| (state.title.clone(), state.info.is_some() || state.failed))
+            web::is_link(&session.path).then(|| (state.title.clone(), state.ready || state.failed))
         });
         let Some((title, opened)) = found.flatten() else {
             return;

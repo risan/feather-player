@@ -17,6 +17,8 @@ pub struct Rules {
     pub down: AtomicBool,
     /// It takes requests, and does not answer them yet.
     pub hold: AtomicBool,
+    /// It takes the next request, and never answers that one.
+    pub stuck: AtomicBool,
     /// Its file has become one byte shorter.
     pub shorter: AtomicBool,
     /// A part is so many bytes longer than it says, or, below zero, shorter than was asked for.
@@ -74,6 +76,13 @@ fn answer(mut stream: &TcpStream, file: &[u8], rules: &Rules, answers: &AtomicUs
             let (from, to) = asked.split_once('-').unwrap();
             range = Some((from.parse().unwrap(), to.parse::<usize>().unwrap() + 1));
         }
+    }
+
+    if lines > 0 && rules.stuck.swap(false, Ordering::Relaxed) {
+        // Until the reader closes the connection.
+        BufReader::new(stream).lines().next();
+
+        return false;
     }
 
     while rules.hold.load(Ordering::Relaxed) {

@@ -69,11 +69,13 @@ fn a_seek_leaves_out_only_pictures_that_nobody_sees() {
         let rest = |media: &mut Media| {
             let mut times = Vec::new();
 
-            while let Next::Data(picture) = media.next_picture() {
-                times.push(picture.time());
+            loop {
+                match media.next_picture() {
+                    Next::Data(picture) => times.push(picture.time()),
+                    Next::End => return times,
+                    _ => panic!("{name} does not come to its end"),
+                }
             }
-
-            times
         };
         let seen = |times: &[f64], target| {
             let first = times.iter().rposition(|time| *time <= target).unwrap();

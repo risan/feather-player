@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use crate::audio;
 use crate::media::{Info, Media, Next, Picture, Skip, Sought, SoundFormat, Stop, Tags, Track};
 use crate::memory::{self, Choice};
-use crate::playlist::{self, same_path};
+use crate::playlist::same_path;
 use crate::plugin;
 use crate::subtitle::{self, Cues, Text};
 use crate::sys::{self, Com, Event, SECOND};
@@ -1155,6 +1155,11 @@ fn open_link(
     folder: Option<&Path>,
 ) -> Result<(Media, Info), String> {
     let source = plugin::find(folder, link, || stop.is_quit())?;
+
+    if stop.is_quit() {
+        return Err(String::new());
+    }
+
     let mut state = shared.state();
     state.title = source.title;
     state.changes += 1;
@@ -1162,12 +1167,7 @@ fn open_link(
     shared.wake_all();
     // Both ask their servers at the same time.
     let mut streams = Vec::new();
-    streams.extend(source.video.map(|video| {
-        // The link itself can lead to music.
-        let music = playlist::is_music(Path::new(&playlist::name(Path::new(&video))));
-
-        Stream::new(&video, music)
-    }));
+    streams.extend(source.video.map(|video| Stream::new(&video, false)));
     streams.extend(source.sound.map(|sound| Stream::new(&sound, true)));
 
     Media::open_web(streams, stop)
@@ -1634,12 +1634,14 @@ impl Decoder<'_> {
     /// renderer knows when the pictures that it has are due, so only one after none is news to it.
     /// Until a first picture is seen on the screen, it is woken each time to look for that.
     fn wake(&self, mut state: MutexGuard<'_, State>, first: bool) {
+        // The clock waits for this picture.
+        let fed = first && state.starved;
         let ready = state.update_ready();
         let over = state.audio_done || state.video_done;
         let unseen = self.info.has_video && !state.picture_visible;
         drop(state);
 
-        if ready || over {
+        if ready || over || fed {
             self.shared.audio_wake.set();
         }
 
@@ -2209,6 +2211,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_newer_jump_does_not_wait_for_one_that_hangs() {
+        let film = served("h264_1080p.mkv");
+        let (session, _gpu) = start(Path::new(&film.address), true);
+        wait_until(&session, |state| state.ready);
+        film.rules.stuck.store(true, Ordering::Relaxed);
+        session.seek_to(9.0);
+        let limit = Instant::now() + Duration::from_secs(5);
+
+        while film.rules.stuck.load(Ordering::Relaxed) {
+            assert!(Instant::now() < limit, "it never asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        session.seek_to(15.0);
+        wait_until(&session, |state| state.ready);
+        assert!(Instant::now() < limit, "it waited for the other one");
+        assert_eq!(session.shared.state().message, None);
+        assert_eq!(session.shared.state().target, 15.0);
+    }
+
     /// Nothing draws here, so the test takes the pictures whose time has come.
     #[test]
     fn a_film_waits_for_a_slow_server() {
@@ -2251,9 +2274,18 @@ mod tests {
             "{stopped} went on to {still}"
         );
 
+        // From now on, nothing wakes the clock but what comes in.
+        session.shared.state().picture_visible = true;
         film.rules.hold.store(false, Ordering::Relaxed);
+        play_until(|state| !state.pictures.is_empty());
+        let came = Instant::now();
         let on = play_until(|state| !state.starved && state.clock.running);
         assert!((on - stopped).abs() < 0.2, "{stopped} jumped to {on}");
+        assert!(
+            came.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            came.elapsed()
+        );
     }
 
     #[test]

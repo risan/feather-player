@@ -1273,22 +1273,37 @@ static void hold_back(FeatherMedia *m, const AVFrame *frame) {
     }
 }
 
+static double picture_time(const FeatherMedia *m, const AVPacket *packet) {
+    return packet->pts * av_q2d(m->format->streams[m->stream[VIDEO]]->time_base) - m->start;
+}
+
 // On the way to the place of a seek, leaves out the pictures that no other one needs. The last one up to
 // that place is shown until the next one comes, so only a picture with a later one before that place is
 // left out. Those that others need come first, so the decoder mostly has that later one already.
 static void skip_to_target(FeatherMedia *m, const AVPacket *packet) {
-    m->decoder[VIDEO]->skip_frame = m->skip;
+    int covered = packet->pts != AV_NOPTS_VALUE && picture_time(m, packet) < m->covered;
+    m->decoder[VIDEO]->skip_frame = covered ? FFMAX(m->skip, AVDISCARD_NONREF) : m->skip;
+}
 
-    if (packet->pts == AV_NOPTS_VALUE) {
+// The decoder took the packet, so its picture will come.
+static void cover(FeatherMedia *m, const AVPacket *packet) {
+    if (packet->pts == AV_NOPTS_VALUE || (packet->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD))) {
         return;
     }
 
-    double time = packet->pts * av_q2d(m->format->streams[m->stream[VIDEO]]->time_base) - m->start;
+    double time = picture_time(m, packet);
 
-    if (time < m->covered) {
-        m->decoder[VIDEO]->skip_frame = FFMAX(m->skip, AVDISCARD_NONREF);
-    } else if (time <= m->target && !(packet->flags & AV_PKT_FLAG_CORRUPT)) {
-        m->covered = time;
+    if (time <= m->target) {
+        m->covered = FFMAX(m->covered, time);
+    }
+}
+
+static void count_damage(FeatherMedia *m, int kind) {
+    m->damage += !m->fresh[kind];
+
+    // The broken picture can be the one that others were left out for.
+    if (kind == VIDEO) {
+        m->covered = -DBL_MAX;
     }
 }
 
@@ -1333,7 +1348,7 @@ static int decode(FeatherMedia *m, int kind, int reasons) {
         }
 
         if (result != AVERROR(EAGAIN)) {
-            m->damage += !m->fresh[kind];
+            count_damage(m, kind);
             failures++;
         }
 
@@ -1359,11 +1374,15 @@ static int decode(FeatherMedia *m, int kind, int reasons) {
         result = avcodec_send_packet(decoder, packet);
 
         if (result < 0 && result != AVERROR(EAGAIN)) {
-            m->damage += !m->fresh[kind];
+            count_damage(m, kind);
             failures++;
         }
 
         if (kind == VIDEO) {
+            if (result >= 0) {
+                cover(m, packet);
+            }
+
             av_packet_free(&m->sent);
             m->sent = packet;
         } else {
@@ -2122,7 +2141,10 @@ int32_t feather_seek(FeatherMedia *m, double seconds) {
 
     int64_t target = llround(raw_time(m, seconds + m->start) * AV_TIME_BASE);
 
-    if (!seek_file(m->format, target) || (m->sound && !seek_file(m->sound, target))) {
+    int moved = seek_file(m->format, target) && (!m->sound || seek_file(m->sound, target));
+
+    // A demuxer that a newer seek cut short can have lost its index, and does not say so.
+    if (!moved || (stopped(m, FEATHER_SEEK) && is_lost(m))) {
         // A failed seek leaves the file at no known place.
         result = reopen(m) ? FEATHER_AT_START : FEATHER_LOST;
         seconds = 0;

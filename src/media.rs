@@ -338,8 +338,8 @@ extern "C" fn check(flags: *const c_void) -> i32 {
 struct Remote {
     stream: Stream,
     stop: Stop,
-    /// It is read for what comes next. Only then does a seek end the wait: it needs the file itself.
-    decoding: Cell<bool>,
+    /// A seek ends a wait for it. While the file is opened, it does not.
+    playing: Cell<bool>,
 }
 
 extern "C" fn read(remote: *const c_void, data: *mut u8, size: i32) -> i32 {
@@ -356,7 +356,7 @@ extern "C" fn read(remote: *const c_void, data: *mut u8, size: i32) -> i32 {
         .stalled
         .store(remote.stream.is_dry(), Ordering::Release);
     let read = remote.stream.read(bytes, || {
-        remote.stop.is_quit() || (remote.decoding.get() && flags.seek.load(Ordering::Acquire))
+        remote.stop.is_quit() || (remote.playing.get() && flags.seek.load(Ordering::Acquire))
     });
     flags.stalled.store(false, Ordering::Release);
 
@@ -396,11 +396,17 @@ impl Media {
             remotes.push(Remote {
                 stream,
                 stop: stop.clone(),
-                decoding: Cell::new(false),
+                playing: Cell::new(false),
             });
         }
 
-        Media::open_any(None, remotes, stop)
+        let (media, info) = Media::open_any(None, remotes, stop)?;
+
+        if !info.has_video {
+            media.remotes[0].stream.keep_less();
+        }
+
+        Ok((media, info))
     }
 
     fn open_any(
@@ -460,17 +466,17 @@ impl Media {
         Ok((media, info))
     }
 
-    /// Reads what comes next, which a seek ends.
-    fn decode(&self, read: impl FnOnce(*mut ffi::FeatherMedia) -> i32) -> i32 {
-        let decoding = |now| {
+    /// Does what the next seek ends.
+    fn play(&self, work: impl FnOnce(*mut ffi::FeatherMedia) -> i32) -> i32 {
+        let playing = |now| {
             for remote in &self.remotes {
-                remote.decoding.set(now);
+                remote.playing.set(now);
             }
         };
 
-        decoding(true);
-        let code = read(self.raw.as_ptr());
-        decoding(false);
+        playing(true);
+        let code = work(self.raw.as_ptr());
+        playing(false);
 
         code
     }
@@ -595,7 +601,7 @@ impl Media {
     /// true when there is more to read.
     pub fn read_ahead(&mut self, until: f64) -> bool {
         // SAFETY: `raw` is open.
-        self.decode(|raw| unsafe { ffi::feather_read_ahead(raw, until) }) == 1
+        self.play(|raw| unsafe { ffi::feather_read_ahead(raw, until) }) == 1
     }
 
     pub fn next_subtitle(&mut self) -> Option<Subtitle<'_>> {
@@ -663,7 +669,7 @@ impl Media {
         // SAFETY: FeatherPicture holds only numbers and pointers, for which zero is a valid value.
         let mut picture: ffi::FeatherPicture = unsafe { std::mem::zeroed() };
         // SAFETY: `raw` is open and `picture` is writable.
-        let code = self.decode(|raw| unsafe { ffi::feather_next_picture(raw, &mut picture) });
+        let code = self.play(|raw| unsafe { ffi::feather_next_picture(raw, &mut picture) });
 
         Next::from_code(code, || Picture { raw: picture })
     }
@@ -676,7 +682,7 @@ impl Media {
             time: 0.0,
         };
         // SAFETY: `raw` is open and `sound` is writable.
-        let code = self.decode(|raw| unsafe { ffi::feather_next_sound(raw, &mut sound) });
+        let code = self.play(|raw| unsafe { ffi::feather_next_sound(raw, &mut sound) });
 
         Next::from_code(code, || Sound {
             time: sound.time,
@@ -688,7 +694,7 @@ impl Media {
 
     pub fn seek(&mut self, seconds: f64) -> Sought {
         // SAFETY: `raw` is open.
-        match unsafe { ffi::feather_seek(self.raw.as_ptr(), seconds) } {
+        match self.play(|raw| unsafe { ffi::feather_seek(raw, seconds) }) {
             0 => Sought::There,
             1 => Sought::AtStart,
             _ => Sought::Lost,

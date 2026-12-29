@@ -611,9 +611,9 @@ struct Playing {
     /// The latest running clock of this position, and the pictures that wait for one.
     ran: Option<Clock>,
     reached: Vec<Reached>,
-    /// Whether the file was known, over and failed when the window was last told, and how much was
+    /// Whether the file was known, ready, over and failed when the window was last told, and how much was
     /// known of its tracks.
-    told: (bool, bool, bool, u64),
+    told: (bool, bool, bool, bool, u64),
 }
 
 /// What one look at the player's state asks of the render thread.
@@ -706,6 +706,8 @@ impl Playing {
 
         let known = (
             state.info.is_some(),
+            // Not again after each jump.
+            state.info.is_some() && (state.ready || self.told.1),
             state.ended,
             state.failed,
             state.changes,

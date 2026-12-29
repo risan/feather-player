@@ -5,10 +5,10 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::mem::MaybeUninit;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use crate::http::{CHUNK, Client};
+use crate::http::{self, CHUNK, Client};
 
 /// The bytes that wait to be played, of a file with a picture and of one with sound alone.
 const PICTURE_BUFFER: usize = 4 * 1024 * 1024;
@@ -33,14 +33,7 @@ pub const LONGEST: usize = 8192;
 /// plugin gets the address as one line.
 pub fn is_link(path: &Path) -> bool {
     path.to_str().is_some_and(|text| {
-        if text.len() > LONGEST || text.contains(char::is_control) {
-            return false;
-        }
-
-        ["https://", "http://"].iter().any(|scheme| {
-            text.get(..scheme.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
-        })
+        text.len() <= LONGEST && !text.contains(char::is_control) && http::split(text).is_some()
     })
 }
 
@@ -69,13 +62,16 @@ struct Inner {
     at_end: bool,
     failed: Option<String>,
     quit: bool,
+    /// The bytes that `waiting` may hold.
+    limit: usize,
 }
 
 struct Pipe {
+    url: String,
+    /// None when WinHTTP cannot be used.
+    client: OnceLock<Option<Client>>,
     inner: Mutex<Inner>,
     changed: Condvar,
-    /// The bytes that `waiting` may hold.
-    limit: usize,
 }
 
 /// Why a fetch stopped before its end.
@@ -98,7 +94,7 @@ impl Pipe {
         let inner = self
             .changed
             .wait_while(self.inner(), |inner| {
-                !inner.quit && inner.turn == turn && inner.waiting.len() + bytes > self.limit
+                !inner.quit && inner.turn == turn && inner.waiting.len() + bytes > inner.limit
             })
             .unwrap_or_else(PoisonError::into_inner);
 
@@ -106,11 +102,16 @@ impl Pipe {
     }
 
     /// Asks for the part of the file from `from` on, and keeps what comes.
-    fn fetch(&self, client: &Client, url: &str, from: u64, turn: u64) -> Result<(), Stopped> {
-        let part = self.limit / 4;
-        let size = self.inner().size;
+    fn fetch(&self, from: u64, turn: u64) -> Result<(), Stopped> {
+        let client = self.client.get_or_init(|| Client::new().ok());
+        let client = client.as_ref().ok_or(Stopped::Lost)?;
+        let (part, size) = {
+            let inner = self.inner();
+
+            (inner.limit / 4, inner.size)
+        };
         let to = (from + part as u64).min(size.unwrap_or(u64::MAX));
-        let response = client.ask(url, Some((from, to))).map_err(|error| {
+        let response = client.ask(&self.url, Some((from, to))).map_err(|error| {
             // An address that WinHTTP does not understand.
             if error.kind() == ErrorKind::InvalidInput {
                 Stopped::Failed("This link cannot be opened".into())
@@ -222,45 +223,43 @@ impl Pipe {
         true
     }
 
-    /// Fetches until the reader is gone. It is never waited for: a request can hang.
-    fn run(&self, url: &str) {
-        let client = Client::new();
+    /// Fetches until the reader jumps or is gone. Each jump has a thread of its own and nobody waits for
+    /// the last one, because its request can hang. That ends by itself after the time limit.
+    fn run(&self, turn: u64) {
         // How often it failed since the last byte came in, and where that was.
         let mut tries = 0;
         let mut reached = None;
 
         loop {
-            let (turn, from) = {
+            let from = {
                 let inner = self
                     .changed
                     .wait_while(self.inner(), |inner| {
                         !inner.quit
+                            && inner.turn == turn
                             && (inner.at_end
                                 || inner.failed.is_some()
-                                || inner.waiting.len() + self.limit / 4 > self.limit)
+                                || inner.waiting.len() + inner.limit / 4 > inner.limit)
                     })
                     .unwrap_or_else(PoisonError::into_inner);
 
-                if inner.quit {
+                if inner.quit || inner.turn != turn {
                     return;
                 }
 
-                (inner.turn, inner.start + inner.waiting.len() as u64)
+                inner.start + inner.waiting.len() as u64
             };
 
-            if reached != Some((turn, from)) {
+            if reached != Some(from) {
                 tries = 0;
-                reached = Some((turn, from));
+                reached = Some(from);
             }
 
-            let fetched = match &client {
-                Ok(client) => self.fetch(client, url, from, turn),
-                Err(_) => Err(Stopped::Lost),
-            };
-            let why = match fetched {
-                Ok(()) | Err(Stopped::Unwanted) => continue,
+            let why = match self.fetch(from, turn) {
+                Ok(()) => continue,
+                Err(Stopped::Unwanted) => return,
                 // What came in counts as well: the next try goes on after it.
-                Err(Stopped::Lost) if self.can_go_on(from) && self.rest(turn, tries) => {
+                Err(Stopped::Lost) if self.can_go_on() && self.rest(turn, tries) => {
                     tries += 1;
                     continue;
                 }
@@ -280,30 +279,57 @@ impl Pipe {
 
     /// Whether a new request can go on where the last one stopped. A server that knows no parts
     /// would begin again.
-    fn can_go_on(&self, from: u64) -> bool {
+    fn can_go_on(&self) -> bool {
         let inner = self.inner();
 
-        !inner.known || inner.jumps || (from == 0 && inner.waiting.is_empty())
+        !inner.known || inner.jumps || (inner.start == 0 && inner.waiting.is_empty())
     }
 }
 
-/// Reads one address. Dropping it ends its thread, after the wait for the server that it may be in.
+/// Reads one address.
 pub struct Stream(Arc<Pipe>);
 
 impl Stream {
     /// Begins to fetch. `sound` is for a file of sound alone, which needs less memory.
     pub fn new(url: &str, sound: bool) -> Stream {
         let limit = if sound { SOUND_BUFFER } else { PICTURE_BUFFER };
-        let pipe = Arc::new(Pipe {
-            inner: Mutex::default(),
+        let stream = Stream(Arc::new(Pipe {
+            url: url.into(),
+            client: OnceLock::new(),
+            inner: Mutex::new(Inner {
+                limit,
+                ..Inner::default()
+            }),
             changed: Condvar::new(),
-            limit,
-        });
-        let worker = pipe.clone();
-        let url = url.to_owned();
-        std::thread::spawn(move || worker.run(&url));
+        }));
+        stream.fetch(0);
 
-        Stream(pipe)
+        stream
+    }
+
+    fn fetch(&self, turn: u64) {
+        let pipe = self.0.clone();
+        std::thread::spawn(move || pipe.run(turn));
+    }
+
+    /// The file turned out to be sound alone, so what waits of it is cut to that. The rest is asked for
+    /// again when there is room.
+    pub fn keep_less(&self) {
+        let mut inner = self.0.inner();
+
+        if !inner.jumps {
+            return;
+        }
+
+        inner.limit = SOUND_BUFFER;
+        inner.at_end &= inner.waiting.len() <= SOUND_BUFFER;
+        inner.waiting.truncate(SOUND_BUFFER);
+        inner.waiting.shrink_to_fit();
+        inner.turn += 1;
+        let turn = inner.turn;
+        drop(inner);
+        self.0.changed.notify_all();
+        self.fetch(turn);
     }
 
     /// Waits until `ready` or a failure, or until `quit` says to stop.
@@ -386,22 +412,27 @@ impl Stream {
     pub fn jump(&self, to: u64) {
         let mut inner = self.0.inner();
         let ahead = to.checked_sub(inner.start);
-
-        match ahead {
+        let turn = match ahead {
             Some(ahead) if inner.failed.is_none() && ahead <= inner.waiting.len() as u64 => {
                 inner.waiting.drain(..ahead as usize);
+                None
             }
             _ => {
                 inner.waiting.clear();
                 inner.turn += 1;
                 inner.at_end = inner.size.is_some_and(|size| to >= size);
                 inner.failed = None;
+                Some(inner.turn)
             }
-        }
+        };
 
         inner.start = to;
         drop(inner);
         self.0.changed.notify_all();
+
+        if let Some(turn) = turn {
+            self.fetch(turn);
+        }
     }
 }
 
@@ -423,6 +454,8 @@ pub mod server;
 #[cfg(test)]
 mod tests {
     use super::server::{Rules, Server};
+    use std::time::Instant;
+
     use super::*;
 
     /// A file in which every place looks different.
@@ -473,6 +506,7 @@ mod tests {
             "file:///C:/a.mkv",
             "\u{fc}ttps://a",
             "https://a.b/c\nand a note",
+            "https://",
         ] {
             assert!(!is_link(Path::new(file)), "{file}");
         }
@@ -508,7 +542,10 @@ mod tests {
         let stream = Stream::new(&server.address, true);
         stream.open(|| false).unwrap();
 
+        let limit = Instant::now() + Duration::from_secs(10);
+
         while stream.0.inner().waiting.len() < SOUND_BUFFER {
+            assert!(Instant::now() < limit, "{:?}", stream.failed());
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -561,8 +598,9 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut rest = vec![MaybeUninit::uninit(); 4 * SOUND_BUFFER];
         let lost = loop {
-            if let Err(why) = stream.read(&mut rest, || false) {
-                break why;
+            match stream.read(&mut rest, || false) {
+                Err(why) => break why,
+                Ok(read) => assert_ne!(read, 0, "it ended"),
             }
         };
         assert_eq!(lost, "The connection was lost");
@@ -573,6 +611,40 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         stream.jump(2000);
         assert!(read(&stream, 1000) == file[2000..3000]);
+    }
+
+    #[test]
+    fn a_jump_does_not_wait_for_a_request_that_hangs() {
+        let file = file(16 * SOUND_BUFFER);
+        let server = Server::start(file.clone(), Rules::default());
+        let stream = Stream::new(&server.address, true);
+        assert_eq!(read(&stream, 10).len(), 10);
+        let stuck = &server.rules.stuck;
+        stuck.store(true, std::sync::atomic::Ordering::Relaxed);
+        stream.jump(4 * SOUND_BUFFER as u64);
+        let limit = Instant::now() + Duration::from_secs(5);
+
+        while stuck.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(Instant::now() < limit, "it never asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let place = 8 * SOUND_BUFFER;
+        stream.jump(place as u64);
+        assert!(read(&stream, 1000) == file[place..place + 1000]);
+        assert!(Instant::now() < limit, "it waited for the other request");
+    }
+
+    #[test]
+    fn sound_alone_keeps_less_and_misses_nothing() {
+        let file = file(PICTURE_BUFFER);
+        let server = Server::start(file.clone(), Rules::default());
+        let stream = Stream::new(&server.address, false);
+        assert!(read(&stream, 1000) == file[..1000]);
+        stream.keep_less();
+        assert!(stream.0.inner().waiting.capacity() <= SOUND_BUFFER);
+        assert!(read(&stream, usize::MAX) == file[1000..]);
+        assert!(stream.0.inner().waiting.capacity() <= SOUND_BUFFER);
     }
 
     #[test]
