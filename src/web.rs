@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::ErrorKind;
+use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -25,9 +26,17 @@ const RETRIES: [Duration; 2] = [Duration::from_millis(1), Duration::from_millis(
 /// How often a wait looks whether it is still wanted.
 const LOOK: Duration = Duration::from_millis(50);
 
-/// Whether this is the address of something on the web, not a file.
+/// The characters of the longest address.
+pub const LONGEST: usize = 8192;
+
+/// Whether this is the address of something on the web, not a file. A text of more lines is none: a
+/// plugin gets the address as one line.
 pub fn is_link(path: &Path) -> bool {
     path.to_str().is_some_and(|text| {
+        if text.len() > LONGEST || text.contains(char::is_control) {
+            return false;
+        }
+
         ["https://", "http://"].iter().any(|scheme| {
             text.get(..scheme.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
@@ -35,12 +44,12 @@ pub fn is_link(path: &Path) -> bool {
     })
 }
 
-/// What to play for a link.
+/// What to play for a link: a picture, sound, or both.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Source {
     pub title: Option<String>,
-    /// The address of the picture, or of picture and sound in one file, or of sound alone.
-    pub main: String,
+    /// The address of the picture, or of picture and sound in one file.
+    pub video: Option<String>,
     /// The address of the sound, when it is a file of its own.
     pub sound: Option<String>,
 }
@@ -110,10 +119,11 @@ impl Pipe {
             }
         })?;
         let status = response.status().map_err(|_| Stopped::Lost)?;
-        let (jumps, size) = match (status, response.part()) {
-            (206, Some((start, size))) if start == from => (true, Some(size)),
+        // The end of what this answer holds, and the size of the file.
+        let (jumps, end, size) = match (status, response.part()) {
+            (206, Some((start, end, size))) if start == from => (true, Some(end), Some(size)),
             // The whole file, from a server that knows no parts.
-            (200, _) if from == 0 => (false, response.length()),
+            (200, _) if from == 0 => (false, response.length(), response.length()),
             (403 | 410, _) => {
                 return Err(Stopped::Failed("The server refused this link".into()));
             }
@@ -130,22 +140,31 @@ impl Pipe {
 
         {
             let mut inner = self.inner();
+
+            if inner.turn != turn {
+                return Err(Stopped::Unwanted);
+            }
+
+            // Its reader knows the first answer, and what it read so far.
+            if inner.known && (inner.jumps, inner.size) != (jumps, size) {
+                return Err(Stopped::Failed("The file on the server has changed".into()));
+            }
+
             inner.known = true;
             inner.jumps = jumps;
             inner.size = size;
         }
 
         self.changed.notify_all();
-        let end = if jumps {
-            size.map(|size| size.min(to))
-        } else {
-            size
-        };
         let mut at = from;
         let mut chunk = vec![0; CHUNK];
 
         while end != Some(at) {
-            let read = response.read(&mut chunk).map_err(|_| Stopped::Lost)?;
+            // A server can send more than it said.
+            let rest = end.map_or(CHUNK as u64, |end| (end - at).min(CHUNK as u64));
+            let read = response
+                .read(&mut chunk[..rest as usize])
+                .map_err(|_| Stopped::Lost)?;
 
             if read == 0 {
                 // A stream without a length ends like this, and any other one is cut.
@@ -268,7 +287,7 @@ impl Pipe {
     }
 }
 
-/// Reads one address. Dropping it ends its thread, after the wait that it may be in.
+/// Reads one address. Dropping it ends its thread, after the wait for the server that it may be in.
 pub struct Stream(Arc<Pipe>);
 
 impl Stream {
@@ -336,14 +355,25 @@ impl Stream {
         self.0.inner().failed.clone()
     }
 
+    /// Nothing is there to be read now, and more is to come.
+    pub fn is_dry(&self) -> bool {
+        let inner = self.0.inner();
+
+        inner.waiting.is_empty() && !inner.at_end && inner.failed.is_none()
+    }
+
     /// Fills the start of `bytes`, and waits for some. Returns 0 at the end of the file.
-    pub fn read(&self, bytes: &mut [u8], quit: impl Fn() -> bool) -> Result<usize, String> {
+    pub fn read(
+        &self,
+        bytes: &mut [MaybeUninit<u8>],
+        quit: impl Fn() -> bool,
+    ) -> Result<usize, String> {
         let mut inner = self.wait(quit, |inner| !inner.waiting.is_empty() || inner.at_end)?;
         let count = bytes.len().min(inner.waiting.len());
         let (first, second) = inner.waiting.as_slices();
         let split = count.min(first.len());
-        bytes[..split].copy_from_slice(&first[..split]);
-        bytes[split..count].copy_from_slice(&second[..count - split]);
+        bytes[..split].write_copy_of_slice(&first[..split]);
+        bytes[split..count].write_copy_of_slice(&second[..count - split]);
         inner.waiting.drain(..count);
         inner.start += count as u64;
         drop(inner);
@@ -377,7 +407,11 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.0.inner().quit = true;
+        let mut inner = self.0.inner();
+        inner.quit = true;
+        // The thread can wait for the server for a while.
+        inner.waiting = VecDeque::new();
+        drop(inner);
         self.0.changed.notify_all();
     }
 }
@@ -405,17 +439,24 @@ mod tests {
     }
 
     fn read(stream: &Stream, count: usize) -> Vec<u8> {
-        let mut bytes = vec![0; count];
-        let mut done = 0;
+        let mut bytes = Vec::new();
+        let mut part = [MaybeUninit::uninit(); 5000];
 
-        while done < count {
-            match stream.read(&mut bytes[done..], || false).unwrap() {
-                0 => break,
-                read => done += read,
+        while bytes.len() < count {
+            let wanted = part.len().min(count - bytes.len());
+            let read = stream.read(&mut part[..wanted], || false).unwrap();
+
+            if read == 0 {
+                break;
             }
-        }
 
-        bytes.truncate(done);
+            // SAFETY: `read` wrote so many.
+            bytes.extend(
+                part[..read]
+                    .iter()
+                    .map(|byte| unsafe { byte.assume_init() }),
+            );
+        }
 
         bytes
     }
@@ -431,6 +472,7 @@ mod tests {
             "https",
             "file:///C:/a.mkv",
             "\u{fc}ttps://a",
+            "https://a.b/c\nand a note",
         ] {
             assert!(!is_link(Path::new(file)), "{file}");
         }
@@ -449,7 +491,7 @@ mod tests {
         stream.open(|| false).unwrap();
         assert_eq!(stream.size(), Some(file.len() as u64));
         assert!(stream.jumps());
-        assert!(read(&stream, usize::MAX >> 40) == file, "the whole file");
+        assert!(read(&stream, usize::MAX) == file, "the whole file");
 
         // Back, a little ahead within what waits, far ahead, and to the end.
         for place in [1000, 1500, file.len() - 9, file.len(), 0] {
@@ -466,8 +508,12 @@ mod tests {
         let stream = Stream::new(&server.address, true);
         stream.open(|| false).unwrap();
 
-        std::thread::sleep(Duration::from_millis(200));
+        while stream.0.inner().waiting.len() < SOUND_BUFFER {
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
+        // More would come now.
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(stream.0.inner().waiting.len(), SOUND_BUFFER);
         assert!(stream.0.inner().waiting.capacity() <= SOUND_BUFFER);
         assert_eq!(server.answers.load(std::sync::atomic::Ordering::Relaxed), 4);
@@ -513,7 +559,7 @@ mod tests {
             .rules
             .down
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let mut rest = vec![0; 4 * SOUND_BUFFER];
+        let mut rest = vec![MaybeUninit::uninit(); 4 * SOUND_BUFFER];
         let lost = loop {
             if let Err(why) = stream.read(&mut rest, || false) {
                 break why;
@@ -537,5 +583,38 @@ mod tests {
         let stream = Stream::new(&address, true);
 
         assert!(stream.open(|| true).is_err());
+    }
+
+    #[test]
+    fn a_file_that_changed_on_the_way_is_not_put_together() {
+        let server = Server::start(file(4 * SOUND_BUFFER), Rules::default());
+        let stream = Stream::new(&server.address, true);
+        assert_eq!(read(&stream, 10).len(), 10);
+        server
+            .rules
+            .shorter
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        stream.jump(3 * SOUND_BUFFER as u64);
+
+        assert_eq!(
+            stream.read(&mut [MaybeUninit::uninit(); 10], || false),
+            Err("The file on the server has changed".into())
+        );
+    }
+
+    #[test]
+    fn short_parts_and_parts_that_are_too_long_give_the_same_file() {
+        let file = file(SOUND_BUFFER);
+
+        for extra in [-1000, 7] {
+            let rules = Rules {
+                extra,
+                ..Rules::default()
+            };
+            let server = Server::start(file.clone(), rules);
+            let stream = Stream::new(&server.address, true);
+
+            assert!(read(&stream, usize::MAX) == file, "{extra}");
+        }
     }
 }

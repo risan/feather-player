@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use crate::audio;
 use crate::media::{Info, Media, Next, Picture, Skip, Sought, SoundFormat, Stop, Tags, Track};
 use crate::memory::{self, Choice};
-use crate::playlist::same_path;
+use crate::playlist::{self, same_path};
 use crate::plugin;
 use crate::subtitle::{self, Cues, Text};
 use crate::sys::{self, Com, Event, SECOND};
@@ -335,6 +335,8 @@ pub struct State {
     pub title: Option<String>,
     /// The connection to the server was lost. Going to any place tries again.
     pub lost: bool,
+    /// The next picture is still on its way from the server.
+    starved: bool,
 }
 
 impl State {
@@ -393,6 +395,7 @@ impl State {
             needs_card: false,
             title: None,
             lost: false,
+            starved: false,
         }
     }
 
@@ -459,6 +462,17 @@ impl State {
     fn end_pictures(&mut self) {
         self.video_done = true;
         self.audio_blocked = false;
+    }
+
+    /// Whether playback has to wait for a picture from the server: sound must not go on without it, and
+    /// neither must the clock.
+    pub fn starves(&mut self) -> bool {
+        self.starved = self.pictures.is_empty()
+            && !self.video_done
+            && !self.video_blocked
+            && (self.starved || self.stop.is_stalled());
+
+        self.starved
     }
 
     /// Nothing more comes from the server.
@@ -1147,7 +1161,13 @@ fn open_link(
     drop(state);
     shared.wake_all();
     // Both ask their servers at the same time.
-    let mut streams = vec![Stream::new(&source.main, false)];
+    let mut streams = Vec::new();
+    streams.extend(source.video.map(|video| {
+        // The link itself can lead to music.
+        let music = playlist::is_music(Path::new(&playlist::name(Path::new(&video))));
+
+        Stream::new(&video, music)
+    }));
     streams.extend(source.sound.map(|sound| Stream::new(&sound, true)));
 
     Media::open_web(streams, stop)
@@ -1202,6 +1222,11 @@ fn open(
                 message = Some(PICTURE_FAILED);
             }
         }
+    }
+
+    // What the decoders lacked was the file.
+    if let Some(why) = media.lost() {
+        return Err(why);
     }
 
     if !info.has_video && !info.has_audio {
@@ -1478,7 +1503,9 @@ impl Decoder<'_> {
             return false;
         }
 
-        self.preroll = Preroll::new(state.seek_failed());
+        let back = state.seek_failed();
+        self.preroll = Preroll::new(back);
+        self.media.aim(back);
         drop(state);
         self.shared.wake_all();
 
@@ -2180,6 +2207,53 @@ mod tests {
             "it is at {}",
             state.target
         );
+    }
+
+    /// Nothing draws here, so the test takes the pictures whose time has come.
+    #[test]
+    fn a_film_waits_for_a_slow_server() {
+        let film = served("hevc_4k10.mkv");
+        let (session, _gpu) = start(Path::new(&film.address), true);
+        wait_until(&session, |state| state.ready);
+        let play = |state: &mut State| {
+            let now = state.clock.at(sys::now());
+
+            while state.pictures.front().is_some_and(|one| one.time() < now) {
+                state.pictures.pop_front();
+            }
+
+            now
+        };
+        let play_until = |what: fn(&State) -> bool| {
+            let limit = Instant::now() + Duration::from_secs(10);
+
+            loop {
+                let mut state = session.shared.state();
+                let now = play(&mut state);
+
+                if what(&state) {
+                    return now;
+                }
+
+                drop(state);
+                session.shared.decode_wake.set();
+                assert!(Instant::now() < limit, "it never happens");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        film.rules.hold.store(true, Ordering::Relaxed);
+        let stopped = play_until(|state| state.starved && !state.clock.running);
+        std::thread::sleep(Duration::from_millis(500));
+        let still = play_until(|_| true);
+        assert!(
+            (still - stopped).abs() < 0.05,
+            "{stopped} went on to {still}"
+        );
+
+        film.rules.hold.store(false, Ordering::Relaxed);
+        let on = play_until(|state| !state.starved && state.clock.running);
+        assert!((on - stopped).abs() < 0.2, "{stopped} jumped to {on}");
     }
 
     #[test]

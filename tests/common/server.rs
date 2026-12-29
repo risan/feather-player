@@ -15,6 +15,12 @@ pub struct Rules {
     pub breaks: Option<usize>,
     /// It breaks off every answer at once.
     pub down: AtomicBool,
+    /// It takes requests, and does not answer them yet.
+    pub hold: AtomicBool,
+    /// Its file has become one byte shorter.
+    pub shorter: AtomicBool,
+    /// A part is so many bytes longer than it says, or, below zero, shorter than was asked for.
+    pub extra: isize,
 }
 
 pub struct Server {
@@ -70,10 +76,15 @@ fn answer(mut stream: &TcpStream, file: &[u8], rules: &Rules, answers: &AtomicUs
         }
     }
 
+    while rules.hold.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
     if lines == 0 || rules.down.load(Ordering::Relaxed) {
         return false;
     }
 
+    let file = &file[..file.len() - usize::from(rules.shorter.load(Ordering::Relaxed))];
     let number = answers.fetch_add(1, Ordering::Relaxed);
 
     if let Some(status) = rules.status {
@@ -82,19 +93,23 @@ fn answer(mut stream: &TcpStream, file: &[u8], rules: &Rules, answers: &AtomicUs
         return stream.write_all(head.as_bytes()).is_ok();
     }
 
-    let (head, body) = match range.filter(|_| !rules.no_parts) {
+    let long = rules.extra.max(0) as usize;
+    let (head, mut body) = match range.filter(|_| !rules.no_parts) {
         Some((from, to)) => {
             let to = to.min(file.len());
+            let short = rules.extra.min(0).unsigned_abs();
+            let to = if to - from > short { to - short } else { to };
             let head = format!(
                 "HTTP/1.1 206 Part\r\nContent-Range: bytes {from}-{}/{}\r\n",
                 to - 1,
                 file.len()
             );
 
-            (head, &file[from..to])
+            (head, file[from..to].to_vec())
         }
-        None => ("HTTP/1.1 200 OK\r\n".into(), file),
+        None => ("HTTP/1.1 200 OK\r\n".into(), file.to_vec()),
     };
+    body.resize(body.len() + long, 7);
     let head = format!("{head}Content-Length: {}\r\n\r\n", body.len());
     let broken = rules.breaks.is_some_and(|every| number % every == 1);
     let sent = if broken { body.len() / 2 } else { body.len() };

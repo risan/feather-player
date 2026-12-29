@@ -202,5 +202,8 @@ double feather_duration(const FeatherMedia *media);
 // Goes to the last key picture at or before `seconds`.
 int32_t feather_seek(FeatherMedia *media, double seconds);
 
+// Playback goes on at `seconds` after a seek that went to the start. The pictures before are not shown.
+void feather_aim(FeatherMedia *media, double seconds);
+
 // The number of broken packets and pictures seen so far.
 int32_t feather_damage(const FeatherMedia *media);

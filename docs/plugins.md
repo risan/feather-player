@@ -39,8 +39,8 @@ sound https://files.example.com/42.m4a
 
 - **Print nothing** when the link is not one of yours. Feather Player then asks the next plugin, in the order
   of their names, and plays the link itself when none of them knows it.
-- **Addresses** must begin with `https://` or `http://`, and lead to a whole file. Live streams and lists of
+- **Addresses** must begin with `https://` or `http://`, hold at most 8,192 bytes, and lead to a whole file. Live streams and lists of
   pieces (HLS, DASH) do not work.
 - **Time**: after 40 seconds Feather Player stops the program, and also all that it started.
-- The text is UTF-8. What the program writes to its standard error is not read.
+- The text is UTF-8, and at most 64 KiB in all. What the program writes to its standard error is not read.
 - Ignore lines that you do not know. A later version may send more.

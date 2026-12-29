@@ -152,6 +152,8 @@ join rate_change.ac3 rate_48.ac3 rate_44.ac3
 
 # Sound that is nothing but noise after 1 s, far more of it than the player queues.
 NOISE="aevalsrc=random(0)|random(1)|random(2)|random(3)|random(4)|random(5)|random(6)|random(7):sample_rate=192000"
+make gap.mkv "${SMALL[@]}" -t 12 -vf "select='lt(t,3)+gte(t,9)'" -fps_mode vfr -c:v libx264 -preset veryfast -bf 3 \
+    -pix_fmt yuv420p -g 1000
 make sound_dies.mkv "${SMALL[@]}" -f lavfi -i "$NOISE" -t 8 -c:v libx264 -preset veryfast -pix_fmt yuv420p \
     -c:a flac -sample_fmt s16 -frame_size 256 -bsf:a "noise=amount='gt(pts*tb,1)'"
 # A broken first picture, and a picture stream with nothing but noise.

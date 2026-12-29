@@ -341,6 +341,7 @@ impl App {
         }
 
         self.ui.borrow_mut().label = Some((text, part));
+        self.opening.set(false);
         self.set_timer(LABEL_TIMER, time);
     }
 

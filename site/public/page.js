@@ -462,7 +462,7 @@
     a: "takes the next sound track", t: "opens the menu of sound and subtitles, or keeps the window on top with Ctrl",
     r: "repeats the file, then the folder", g: "shows subtitles earlier",
     h: "shows subtitles later", ",": "goes back one picture", ".": "goes on one picture", "[": "plays slower", "]": "plays faster",
-    Backspace: "plays at normal speed", o: "opens a file, with Ctrl", w: "closes the window, with Ctrl",
+    Backspace: "plays at normal speed", o: "opens a file, with Ctrl", v: "plays the link that you copied, with Ctrl", w: "closes the window, with Ctrl",
     End: "goes to the last 5 seconds", F1: "shows all of these keys",
     ...Object.fromEntries([..."0123456789"].map((digit) => [digit, digit === "0" ? "goes to the start too" : `goes to ${digit}0 % of the file`])),
   };

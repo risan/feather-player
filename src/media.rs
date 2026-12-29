@@ -1,6 +1,8 @@
 //! Safe wrapper of `native/media.c`.
 
+use std::cell::Cell;
 use std::ffi::{CString, c_char, c_void};
+use std::mem::MaybeUninit;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -146,6 +148,7 @@ mod ffi {
         pub fn feather_cover(media: *mut FeatherMedia, size: i32, pixels: *mut u8) -> i32;
         pub fn feather_set_speed(media: *mut FeatherMedia, speed: f64);
         pub fn feather_seek(media: *mut FeatherMedia, seconds: f64) -> i32;
+        pub fn feather_aim(media: *mut FeatherMedia, seconds: f64);
         pub fn feather_damage(media: *const FeatherMedia) -> i32;
     }
 }
@@ -287,6 +290,7 @@ pub enum Sought {
 struct Flags {
     quit: AtomicBool,
     seek: AtomicBool,
+    stalled: AtomicBool,
 }
 
 /// Stops the work on a file from another thread.
@@ -301,6 +305,11 @@ impl Stop {
 
     pub fn is_quit(&self) -> bool {
         self.0.quit.load(Ordering::Acquire)
+    }
+
+    /// The file is on the web, and what comes next is not there yet.
+    pub fn is_stalled(&self) -> bool {
+        self.0.stalled.load(Ordering::Acquire)
     }
 
     /// While set, decoding for the old position returns `Next::Interrupted`.
@@ -329,22 +338,29 @@ extern "C" fn check(flags: *const c_void) -> i32 {
 struct Remote {
     stream: Stream,
     stop: Stop,
+    /// It is read for what comes next. Only then does a seek end the wait: it needs the file itself.
+    decoding: Cell<bool>,
 }
 
 extern "C" fn read(remote: *const c_void, data: *mut u8, size: i32) -> i32 {
-    // SAFETY: `remote` is one that the Media which calls this keeps alive, and `data` is writable for
+    // SAFETY: `remote` is one that the Media which calls this keeps alive, and `data` has room for
     // `size` bytes.
     let (remote, bytes) = unsafe {
         (
             &*remote.cast::<Remote>(),
-            std::slice::from_raw_parts_mut(data, size as usize),
+            std::slice::from_raw_parts_mut(data.cast::<MaybeUninit<u8>>(), size as usize),
         )
     };
+    let flags = &remote.stop.0;
+    flags
+        .stalled
+        .store(remote.stream.is_dry(), Ordering::Release);
+    let read = remote.stream.read(bytes, || {
+        remote.stop.is_quit() || (remote.decoding.get() && flags.seek.load(Ordering::Acquire))
+    });
+    flags.stalled.store(false, Ordering::Release);
 
-    remote
-        .stream
-        .read(bytes, || remote.stop.is_quit())
-        .map_or(-1, |count| count as i32)
+    read.map_or(-1, |count| count as i32)
 }
 
 extern "C" fn jump(remote: *const c_void, to: i64) {
@@ -380,6 +396,7 @@ impl Media {
             remotes.push(Remote {
                 stream,
                 stop: stop.clone(),
+                decoding: Cell::new(false),
             });
         }
 
@@ -441,6 +458,21 @@ impl Media {
         };
 
         Ok((media, info))
+    }
+
+    /// Reads what comes next, which a seek ends.
+    fn decode(&self, read: impl FnOnce(*mut ffi::FeatherMedia) -> i32) -> i32 {
+        let decoding = |now| {
+            for remote in &self.remotes {
+                remote.decoding.set(now);
+            }
+        };
+
+        decoding(true);
+        let code = read(self.raw.as_ptr());
+        decoding(false);
+
+        code
     }
 
     /// Why nothing more comes from the web.
@@ -563,7 +595,7 @@ impl Media {
     /// true when there is more to read.
     pub fn read_ahead(&mut self, until: f64) -> bool {
         // SAFETY: `raw` is open.
-        unsafe { ffi::feather_read_ahead(self.raw.as_ptr(), until) == 1 }
+        self.decode(|raw| unsafe { ffi::feather_read_ahead(raw, until) }) == 1
     }
 
     pub fn next_subtitle(&mut self) -> Option<Subtitle<'_>> {
@@ -631,7 +663,7 @@ impl Media {
         // SAFETY: FeatherPicture holds only numbers and pointers, for which zero is a valid value.
         let mut picture: ffi::FeatherPicture = unsafe { std::mem::zeroed() };
         // SAFETY: `raw` is open and `picture` is writable.
-        let code = unsafe { ffi::feather_next_picture(self.raw.as_ptr(), &mut picture) };
+        let code = self.decode(|raw| unsafe { ffi::feather_next_picture(raw, &mut picture) });
 
         Next::from_code(code, || Picture { raw: picture })
     }
@@ -644,7 +676,7 @@ impl Media {
             time: 0.0,
         };
         // SAFETY: `raw` is open and `sound` is writable.
-        let code = unsafe { ffi::feather_next_sound(self.raw.as_ptr(), &mut sound) };
+        let code = self.decode(|raw| unsafe { ffi::feather_next_sound(raw, &mut sound) });
 
         Next::from_code(code, || Sound {
             time: sound.time,
@@ -661,6 +693,12 @@ impl Media {
             1 => Sought::AtStart,
             _ => Sought::Lost,
         }
+    }
+
+    /// Says where playback goes on after a seek that went to the start.
+    pub fn aim(&mut self, seconds: f64) {
+        // SAFETY: `raw` is open.
+        unsafe { ffi::feather_aim(self.raw.as_ptr(), seconds) };
     }
 
     /// The number of broken packets and pictures seen so far.

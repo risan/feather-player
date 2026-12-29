@@ -19,15 +19,21 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+};
 
 use crate::web::{self, Source};
 
@@ -38,6 +44,7 @@ const LOOK: Duration = Duration::from_millis(20);
 /// The bytes of an answer that are read, and the characters of a text that are shown.
 const ANSWER: u64 = 64 * 1024;
 const TEXT: usize = 200;
+const NO_ANSWER: &str = "The plugin gave no answer that can be played";
 
 /// Ends a program and all that it started when it is dropped.
 struct Job(HANDLE);
@@ -88,43 +95,75 @@ fn programs(folder: &Path) -> Vec<PathBuf> {
     programs
 }
 
+/// Lets a program run that was started with its first thread asleep.
+fn wake(child: &Child) -> windows::core::Result<()> {
+    // SAFETY: the handles are used while they are open, and closed once. The entry has the size that it
+    // names.
+    unsafe {
+        let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut more = Thread32First(threads, &mut entry);
+
+        while more.is_ok() && entry.th32OwnerProcessID != child.id() {
+            more = Thread32Next(threads, &mut entry);
+        }
+
+        CloseHandle(threads).ok();
+        more?;
+        let thread = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)?;
+        ResumeThread(thread);
+        CloseHandle(thread)
+    }
+}
+
 /// Runs one plugin. None when it takes too long, or when `quit` says to stop.
-fn run(program: &Path, link: &str, quit: &impl Fn() -> bool) -> io::Result<Option<String>> {
+fn run(program: &Path, link: &str, quit: &impl Fn() -> bool) -> io::Result<Option<Vec<u8>>> {
+    let end = Instant::now() + TIME;
+    // It sleeps until it is in the job, so that nothing it starts is left out.
     let mut child = Command::new(program)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
+        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0)
         .spawn()?;
-    // Before it is asked, so that nothing it starts for the answer is left out.
-    let job = Job::around(&child).inspect_err(|_| {
-        child.kill().ok();
-    })?;
+    let job = Job::around(&child)
+        .and_then(|job| wake(&child).map(|()| job))
+        .inspect_err(|_| {
+            child.kill().ok();
+        })?;
     let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    // One that ends without reading is one that has no answer.
-    write!(input, "feather-plugin 1\nplay {link}\n").ok();
-    drop(input);
+    let question = format!("feather-plugin 1\nplay {link}\n");
+    let (send, answered) = channel();
 
-    let reader = std::thread::spawn(move || {
-        let mut answer = Vec::new();
-        output.take(ANSWER).read_to_end(&mut answer).ok();
-
-        answer
+    // Nobody waits for these two: the end of the job ends them.
+    std::thread::spawn(move || {
+        // One that ends without reading is one that has no answer.
+        input.write_all(question.as_bytes()).ok();
     });
-    let end = Instant::now() + TIME;
+    std::thread::spawn(move || {
+        let mut answer = Vec::new();
 
-    while !reader.is_finished() && !quit() && Instant::now() < end {
-        std::thread::sleep(LOOK);
-    }
+        if output.take(ANSWER + 1).read_to_end(&mut answer).is_ok() {
+            send.send(answer).ok();
+        }
+    });
 
-    let done = reader.is_finished();
+    let answer = loop {
+        match answered.recv_timeout(LOOK) {
+            Ok(answer) => break Some(answer),
+            Err(RecvTimeoutError::Timeout) if !quit() && Instant::now() < end => {}
+            Err(_) => break None,
+        }
+    };
     drop(job);
     // The job ended it, or it ended before.
     child.wait().ok();
-    let answer = reader.join().unwrap_or_default();
 
-    Ok(done.then(|| String::from_utf8_lossy(&answer).into_owned()))
+    Ok(answer)
 }
 
 fn shown(text: &str) -> String {
@@ -137,7 +176,13 @@ fn shown(text: &str) -> String {
 }
 
 /// None when the plugin does not know the link.
-fn parse(answer: &str) -> Result<Option<Source>, String> {
+fn parse(answer: &[u8]) -> Result<Option<Source>, String> {
+    // The end of a longer one is missing.
+    if answer.len() as u64 > ANSWER {
+        return Err(NO_ANSWER.into());
+    }
+
+    let answer = String::from_utf8_lossy(answer);
     let find = |name: &str| {
         answer
             .lines()
@@ -147,28 +192,30 @@ fn parse(answer: &str) -> Result<Option<Source>, String> {
             .filter(|value| !value.is_empty())
     };
     // An answer comes from the web. It must not make Feather read a file of this PC.
-    let address = |name: &str| {
-        find(name)
-            .filter(|address| web::is_link(Path::new(address)))
-            .map(String::from)
+    let address = |name: &str| match find(name) {
+        Some(address) if !web::is_link(Path::new(address)) => Err(NO_ANSWER),
+        address => Ok(address.map(String::from)),
     };
 
     if let Some(why) = find("error") {
         return Err(shown(why));
     }
 
-    let (main, sound) = match (address("video"), address("sound")) {
-        (Some(video), sound) => (video, sound),
-        (None, Some(sound)) => (sound, None),
-        (None, None) if answer.trim().is_empty() => return Ok(None),
-        (None, None) => return Err("The plugin gave no answer that can be played".into()),
+    if answer.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let source = Source {
+        title: find("title").map(shown),
+        video: address("video")?,
+        sound: address("sound")?,
     };
 
-    Ok(Some(Source {
-        title: find("title").map(shown),
-        main,
-        sound,
-    }))
+    if source.video.is_none() && source.sound.is_none() {
+        return Err(NO_ANSWER.into());
+    }
+
+    Ok(Some(source))
 }
 
 /// What to play for `link`: what the first plugin that knows it says, or else the link itself.
@@ -192,7 +239,7 @@ pub fn find(folder: Option<&Path>, link: &str, quit: impl Fn() -> bool) -> Resul
     }
 
     Ok(Source {
-        main: link.into(),
+        video: Some(link.into()),
         ..Source::default()
     })
 }
@@ -203,31 +250,36 @@ mod tests {
 
     #[test]
     fn an_answer_is_read_line_by_line() {
-        let answer = "title A film\u{7}  \nvideo https://a/v?x=1 2\nsound https://a/s\n";
+        let parse = |answer: &str| parse(answer.as_bytes());
 
         assert_eq!(
-            parse(answer),
+            parse("title A film\u{7}  \nvideo https://a/v?x=1 2\nsound https://a/s\n"),
             Ok(Some(Source {
                 title: Some("A film".into()),
-                main: "https://a/v?x=1 2".into(),
+                video: Some("https://a/v?x=1 2".into()),
                 sound: Some("https://a/s".into()),
             }))
         );
+        let sound = parse("sound https://a/s").unwrap().unwrap();
         assert_eq!(
-            parse("sound https://a/s").unwrap().unwrap().main,
-            "https://a/s"
+            (sound.video, sound.sound),
+            (None, Some("https://a/s".into()))
         );
         assert_eq!(parse(" \r\n"), Ok(None));
         assert_eq!(
             parse("title x\nerror It is private\r\n"),
             Err("It is private".into())
         );
+        // The end of it is missing, and with it perhaps an error.
+        let long = format!("video https://a/v\n{}", "x".repeat(ANSWER as usize));
+        assert_eq!(parse(&long), Err(NO_ANSWER.into()));
     }
 
     #[test]
     fn an_answer_cannot_name_a_file_of_the_pc() {
         for address in [r"C:\secret.mp4", r"\\server\film.mkv", "file:///C:/a.mp4"] {
-            assert!(parse(&format!("video {address}")).is_err(), "{address}");
+            let answer = format!("video {address}\nsound https://a/s");
+            assert!(parse(answer.as_bytes()).is_err(), "{address}");
         }
     }
 
@@ -252,14 +304,11 @@ mod tests {
         let none = ask();
 
         let itself = Ok(Source {
-            main: link.into(),
+            video: Some(link.into()),
             ..Source::default()
         });
         assert_eq!(silent, itself);
-        assert_eq!(
-            wrong,
-            Err("The plugin gave no answer that can be played".into())
-        );
+        assert_eq!(wrong, Err(NO_ANSWER.into()));
         assert_eq!(broken, Err("The plugin \"a\" cannot be started".into()));
         assert_eq!(none, itself);
     }

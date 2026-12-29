@@ -34,7 +34,7 @@ const KEYS: [[(&str, &str); 7]; 3] = [
         ("F", "Full screen"),
         ("N, P", "Next, previous file"),
         ("L", "Files in this folder"),
-        ("Ctrl O, W", "Open a file, close"),
+        ("Ctrl O, V, W", "File, link, close"),
         ("Ctrl T", "Always on top"),
     ],
     [

@@ -39,14 +39,16 @@ impl Drop for Handle {
 
 /// The parts of an address: whether it is HTTPS, the server, its port and the path.
 fn split(url: &str) -> Option<(bool, &str, u16, &str)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let secure = match scheme {
-        "https" => true,
-        "http" => false,
-        _ => return None,
-    };
-    let (server, _) = rest.split_once('/')?;
-    let path = &rest[server.len()..];
+    // What follows a "#" is for the reader, not for the server.
+    let (scheme, rest) = url.split('#').next()?.split_once("://")?;
+    let secure = scheme.eq_ignore_ascii_case("https");
+
+    if !secure && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (server, path) = rest.split_at(end);
 
     match server.split_once(':') {
         Some((name, port)) => Some((secure, name, port.parse().ok()?, path)),
@@ -178,8 +180,8 @@ impl Response {
         self.text(WINHTTP_QUERY_CONTENT_LENGTH)?.parse().ok()
     }
 
-    /// The first byte of this part, and the length of the whole file.
-    pub fn part(&self) -> Option<(u64, u64)> {
+    /// The first byte of this part, the one after its last, and the length of the whole file.
+    pub fn part(&self) -> Option<(u64, u64, u64)> {
         part(&self.text(WINHTTP_QUERY_CONTENT_RANGE)?)
     }
 
@@ -189,10 +191,17 @@ impl Response {
 
         // SAFETY: `bytes` has room for as many bytes as are asked for.
         unsafe {
+            // Reading alone would wait until all of `bytes` is full.
+            WinHttpQueryDataAvailable(self.request.0, &mut read)?;
+
+            if read == 0 {
+                return Ok(0);
+            }
+
             WinHttpReadData(
                 self.request.0,
                 bytes.as_mut_ptr().cast(),
-                bytes.len() as u32,
+                read.min(bytes.len() as u32),
                 &mut read,
             )?;
         }
@@ -202,11 +211,13 @@ impl Response {
 }
 
 /// Reads such as `bytes 0-1023/5000`.
-fn part(text: &str) -> Option<(u64, u64)> {
+fn part(text: &str) -> Option<(u64, u64, u64)> {
     let (range, size) = text.strip_prefix("bytes ")?.split_once('/')?;
-    let (from, _) = range.split_once('-')?;
+    let (from, last) = range.split_once('-')?;
+    let (from, last, size): (u64, u64, u64) =
+        (from.parse().ok()?, last.parse().ok()?, size.parse().ok()?);
 
-    Some((from.parse().ok()?, size.parse().ok()?))
+    (from <= last && last < size).then_some((from, last + 1, size))
 }
 
 /// The file at `url`, of `limit` bytes at most. `progress` gets each new percent that is there. A file
@@ -276,13 +287,22 @@ mod tests {
             split("http://127.0.0.1:81/x"),
             Some((false, "127.0.0.1", 81, "/x"))
         );
+        assert_eq!(
+            split("HTTPS://github.com?a=/#b"),
+            Some((true, "github.com", 443, "?a=/"))
+        );
+        assert_eq!(
+            split("http://github.com"),
+            Some((false, "github.com", 80, ""))
+        );
         assert_eq!(split("ftp://github.com/a"), None);
-        assert_eq!(split("https://github.com"), None);
     }
+
     #[test]
     fn a_part_says_where_it_starts_and_how_long_the_file_is() {
-        assert_eq!(part("bytes 100-1023/5000"), Some((100, 5000)));
+        assert_eq!(part("bytes 100-1023/5000"), Some((100, 1024, 5000)));
         assert_eq!(part("bytes 0-1023/*"), None);
+        assert_eq!(part("bytes 0-1023/1023"), None);
         assert_eq!(part("bytes */5000"), None);
     }
 }

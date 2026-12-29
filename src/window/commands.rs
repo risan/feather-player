@@ -9,7 +9,7 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, KEY_LABEL, TOOLTIP_TIMER};
+use super::{App, KEY_LABEL, NOTICE, TOOLTIP_TIMER};
 use crate::frame::{self, Windowed};
 use crate::input::{self, Arrows, Command};
 use crate::layout::{self, Kind, MenuKind, Part, SPEEDS};
@@ -17,7 +17,7 @@ use crate::memory::Change;
 use crate::player::Session;
 use crate::playlist::{Previous, Repeat};
 use crate::sys;
-use crate::{overlay, paint, shell};
+use crate::{overlay, paint, shell, web};
 
 /// How far before the end the End key goes, in seconds.
 const BEFORE_END: f64 = 5.0;
@@ -532,6 +532,15 @@ impl App {
 
     fn toggle_list(&self) {
         if self.playing().0 == Kind::Empty {
+            return;
+        }
+
+        let link = self
+            .with_session(|session| web::is_link(&session.path))
+            .unwrap_or(false);
+
+        if link && !self.ui.borrow().list {
+            self.label("A link has no folder".into(), None, NOTICE);
             return;
         }
 

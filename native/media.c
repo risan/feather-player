@@ -1,5 +1,6 @@
 #define COBJMACROS
 #include <d3d11.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -67,10 +68,6 @@ static const size_t QUEUE_LIMIT[2] = {64 * 1024 * 1024, 8 * 1024 * 1024};
 
 #define READER_BUFFER (32 * 1024)
 
-// The pictures this many seconds before the place of a seek are all decoded, because the times in the
-// file can be a little wrong.
-#define SEEK_MARGIN 0.25
-
 // The containers of video and music. A format that can name other files or addresses, such as a
 // playlist or a session description, must not be in this list.
 #define FORMATS                                                                                        \
@@ -114,8 +111,11 @@ struct FeatherMedia {
     size_t queued[2];
     // A small copy of a picture, to wait for the card.
     ID3D11Texture2D *corner;
+    DXGI_FORMAT corner_format;
     // Where the last seek goes, and what the caller lets the picture decoder leave out.
     double target;
+    // The time of the latest picture up to that place that the decoder was given.
+    double covered;
     enum AVDiscard skip;
     // The last packet given to the picture decoder, for the change from the card to the processor.
     AVPacket *sent;
@@ -205,6 +205,11 @@ static void free_packets(AVFifo *queue) {
     while (av_fifo_read(queue, &packet, 1) >= 0) {
         av_packet_free(&packet);
     }
+}
+
+// The caller's reader failed, which says nothing about what is in the file.
+static int is_lost(const FeatherMedia *m) {
+    return m->reader_count && ((m->file[0] && m->file[0]->error) || (m->file[1] && m->file[1]->error));
 }
 
 static void clear_queue(FeatherMedia *m, int kind) {
@@ -379,11 +384,25 @@ static int open_file(FeatherMedia *m, int index, AVFormatContext **format) {
     return find_streams(*format);
 }
 
+// An attached picture can be many megabytes, and nothing reads it after feather_cover. The header says
+// that only libavformat changes it, and offers no way to drop it. Unref is safe: in libavformat 9.1
+// only the freeing of the stream and the queue after a seek read it, both accept an empty packet, and
+// that queue skips a discarded stream.
+static void drop_covers(AVFormatContext *format) {
+    for (unsigned i = 0; format && i < format->nb_streams; i++) {
+        if (format->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC) {
+            av_packet_unref(&format->streams[i]->attached_pic);
+        }
+    }
+}
+
 static int open_input(FeatherMedia *m) {
     int result = open_file(m, 0, &m->format);
 
     if (result >= 0 && m->reader_count == 2) {
         result = open_file(m, 1, &m->sound);
+        // Beside a picture, no cover is shown.
+        drop_covers(m->sound);
     }
 
     return result;
@@ -411,18 +430,6 @@ static void discard_other_streams(FeatherMedia *m) {
 
     for (unsigned i = 0; m->sound && i < m->sound->nb_streams; i++) {
         m->sound->streams[i]->discard = (int)i == m->stream[AUDIO] ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
-    }
-}
-
-// An attached picture can be many megabytes, and nothing reads it after feather_cover. The header says
-// that only libavformat changes it, and offers no way to drop it. Unref is safe: in libavformat 9.1
-// only the freeing of the stream and the queue after a seek read it, both accept an empty packet, and
-// that queue skips a discarded stream.
-static void drop_covers(AVFormatContext *format) {
-    for (unsigned i = 0; i < format->nb_streams; i++) {
-        if (format->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC) {
-            av_packet_unref(&format->streams[i]->attached_pic);
-        }
     }
 }
 
@@ -562,10 +569,16 @@ static int find_video(const AVFormatContext *format) {
     return found;
 }
 
+static double start_of(const AVFormatContext *format) {
+    return format->start_time == AV_NOPTS_VALUE ? 0 : (double)format->start_time / AV_TIME_BASE;
+}
+
 // What feather_open says about the file. Also takes from its picture stream what every picture needs.
 static void describe_file(FeatherMedia *m, FeatherInfo *info) {
-    m->start = m->format->start_time == AV_NOPTS_VALUE ? 0 : (double)m->format->start_time / AV_TIME_BASE;
+    // Two files of one film count from the same moment, also when one of them begins later.
+    m->start = m->sound ? FFMIN(start_of(m->format), start_of(m->sound)) : start_of(m->format);
     m->frame_duration = 1.0 / 25;
+    m->covered = -DBL_MAX;
     memset(info, 0, sizeof(*info));
     info->duration = feather_duration(m);
     info->has_video = m->stream[VIDEO] >= 0;
@@ -622,7 +635,7 @@ FeatherMedia *feather_open(const char *path, const FeatherReader *readers, int32
     // The name of a file tells some formats apart. An address must not.
     m->url = path ? av_asprintf("file:%s", path) : av_strdup("");
 
-    for (int i = 0; !path && i < count; i++) {
+    for (int i = 0; !path && i < FFMIN(count, 2); i++) {
         m->readers[i] = readers[i];
         m->reader_count++;
     }
@@ -693,6 +706,12 @@ int32_t feather_stream(const FeatherMedia *m, int32_t index, FeatherStream *out)
     out->kind = codec->codec_type == AVMEDIA_TYPE_AUDIO      ? FEATHER_SOUND
                 : codec->codec_type == AVMEDIA_TYPE_SUBTITLE ? FEATHER_SUBTITLE
                                                              : 0;
+
+    // Of two files, the first is there for its picture and subtitles, and the other for one sound.
+    if (m->sound && (format == m->sound ? index != m->stream[AUDIO] : out->kind == FEATHER_SOUND)) {
+        out->kind = 0;
+    }
+
     out->text = is_text(codec->codec_id);
     out->forced = (stream->disposition & AV_DISPOSITION_FORCED) != 0;
     out->is_default = (stream->disposition & AV_DISPOSITION_DEFAULT) != 0;
@@ -751,7 +770,15 @@ double feather_duration(const FeatherMedia *m) {
         return -1;
     }
 
-    double duration = (double)m->format->duration / AV_TIME_BASE - m->skipped;
+    double duration = (double)m->format->duration / AV_TIME_BASE;
+
+    if (m->sound && m->sound->duration != AV_NOPTS_VALUE) {
+        double end = FFMAX(start_of(m->format) + duration,
+                           start_of(m->sound) + (double)m->sound->duration / AV_TIME_BASE);
+        duration = end - m->start;
+    }
+
+    duration -= m->skipped;
 
     return duration > 0 ? duration : -1;
 }
@@ -1204,10 +1231,17 @@ static void wait_for_card(FeatherMedia *m, const AVFrame *frame) {
     ID3D11Texture2D *texture = (ID3D11Texture2D *)frame->data[0];
     const D3D11_BOX box = {0, 0, 0, 2, 2, 1};
     D3D11_MAPPED_SUBRESOURCE mapped;
+    D3D11_TEXTURE2D_DESC description;
+    ID3D11Texture2D_GetDesc(texture, &description);
+
+    // The pictures of a stream can change from 8 to 10 bits.
+    if (m->corner && m->corner_format != description.Format) {
+        ID3D11Texture2D_Release(m->corner);
+        m->corner = NULL;
+    }
 
     if (!m->corner) {
-        D3D11_TEXTURE2D_DESC description;
-        ID3D11Texture2D_GetDesc(texture, &description);
+        m->corner_format = description.Format;
         description.Width = 2;
         description.Height = 2;
         description.ArraySize = 1;
@@ -1239,13 +1273,23 @@ static void hold_back(FeatherMedia *m, const AVFrame *frame) {
     }
 }
 
-// On the way to the place of a seek, leaves out the pictures that no other one needs.
+// On the way to the place of a seek, leaves out the pictures that no other one needs. The last one up to
+// that place is shown until the next one comes, so only a picture with a later one before that place is
+// left out. Those that others need come first, so the decoder mostly has that later one already.
 static void skip_to_target(FeatherMedia *m, const AVPacket *packet) {
-    double base = av_q2d(m->format->streams[m->stream[VIDEO]]->time_base);
-    // The last picture before that place stays until the next one, so a long one has to end before it.
-    double length = FFMAX(packet->duration * base, m->frame_duration);
-    int before = packet->pts != AV_NOPTS_VALUE && packet->pts * base - m->start + length < m->target - SEEK_MARGIN;
-    m->decoder[VIDEO]->skip_frame = before ? FFMAX(m->skip, AVDISCARD_NONREF) : m->skip;
+    m->decoder[VIDEO]->skip_frame = m->skip;
+
+    if (packet->pts == AV_NOPTS_VALUE) {
+        return;
+    }
+
+    double time = packet->pts * av_q2d(m->format->streams[m->stream[VIDEO]]->time_base) - m->start;
+
+    if (time < m->covered) {
+        m->decoder[VIDEO]->skip_frame = FFMAX(m->skip, AVDISCARD_NONREF);
+    } else if (time <= m->target && !(packet->flags & AV_PKT_FLAG_CORRUPT)) {
+        m->covered = time;
+    }
 }
 
 static int decode(FeatherMedia *m, int kind, int reasons) {
@@ -1285,7 +1329,7 @@ static int decode(FeatherMedia *m, int kind, int reasons) {
 
         if (result == AVERROR_EOF) {
             // A stream that never gave anything did not just end.
-            return m->produced[kind] ? FEATHER_END : FEATHER_FAILED;
+            return m->produced[kind] || is_lost(m) ? FEATHER_END : FEATHER_FAILED;
         }
 
         if (result != AVERROR(EAGAIN)) {
@@ -1302,7 +1346,7 @@ static int decode(FeatherMedia *m, int kind, int reasons) {
 
         if (read == FEATHER_END) {
             if (avcodec_send_packet(decoder, NULL) == AVERROR_EOF && result != AVERROR(EAGAIN)) {
-                return m->produced[kind] ? FEATHER_END : FEATHER_FAILED;
+                return m->produced[kind] || is_lost(m) ? FEATHER_END : FEATHER_FAILED;
             }
 
             continue;
@@ -2053,6 +2097,11 @@ static int seek_file(AVFormatContext *format, int64_t target) {
            av_seek_frame(format, -1, target, AVSEEK_FLAG_BACKWARD) >= 0;
 }
 
+void feather_aim(FeatherMedia *m, double seconds) {
+    m->target = seconds;
+    m->covered = -DBL_MAX;
+}
+
 int32_t feather_seek(FeatherMedia *m, double seconds) {
     int32_t result = FEATHER_MOVED;
 
@@ -2097,7 +2146,7 @@ int32_t feather_seek(FeatherMedia *m, double seconds) {
     clear_subtitles(m);
     memset(m->times, 0, sizeof(m->times));
     m->read_to = seconds;
-    m->target = seconds;
+    feather_aim(m, seconds);
     feather_set_skip(m, FEATHER_SKIP_NOTHING);
     m->pending_sound = 0;
     m->has_probed = 0;

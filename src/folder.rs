@@ -129,6 +129,13 @@ impl Reader {
         self.0.wake.notify_one();
     }
 
+    /// Nobody waits for an answer any longer.
+    pub fn forget(&self) {
+        let mut slots = self.0.slots();
+        slots.asked += 1;
+        slots.request = None;
+    }
+
     /// The answer to the latest request, once.
     pub fn take(&self) -> Option<Answer> {
         let mut slots = self.0.slots();
@@ -172,7 +179,13 @@ mod tests {
         go.send(()).unwrap();
 
         next().unwrap();
-        assert_eq!(reader.take(), Some(Answer::Play(vec!["c".into()])));
+        reader.forget();
+        assert_eq!(reader.take(), None, "nobody waits for c");
+        go.send(()).unwrap();
+
+        reader.ask(open("d"));
+        next().unwrap();
+        assert_eq!(reader.take(), Some(Answer::Play(vec!["d".into()])));
         assert_eq!(reader.take(), None);
         go.send(()).unwrap();
         assert!(

@@ -19,8 +19,8 @@ use crate::tracks;
 use crate::video::Gpu;
 use crate::web;
 
-/// How long the label of a link that opens may stay, in milliseconds: as long as that may take.
-const LINK_NOTICE: u32 = 60_000;
+/// How long the label of a link that opens may stay, in milliseconds. It goes when the link is open.
+const LINK_NOTICE: u32 = 600_000;
 
 impl App {
     /// Starts the graphics device and the render thread, unless the ones that run are of the right
@@ -158,8 +158,8 @@ impl App {
             self.refresh();
 
             if web::is_link(&path) {
-                self.opening.set(true);
                 self.label("Opening the link\u{2026}".into(), None, LINK_NOTICE);
+                self.opening.set(true);
                 self.refresh();
             }
         }
@@ -171,6 +171,11 @@ impl App {
             return;
         }
 
+        if let Some(link) = paths.iter().find(|path| web::is_link(path)) {
+            self.play_list(vec![link.clone()]);
+            return;
+        }
+
         // A subtitle file that is dropped on a video, or chosen for it, is shown with it.
         if let [only] = paths.as_slice()
             && tracks::is_subtitle_file(only)
@@ -178,11 +183,6 @@ impl App {
         {
             let path = std::path::absolute(only).unwrap_or(only.clone());
             self.with_session(|session| session.open_subtitle(path));
-            return;
-        }
-
-        if let Some(link) = paths.iter().find(|path| web::is_link(path)) {
-            self.play_list(vec![link.clone()]);
             return;
         }
 
@@ -211,8 +211,9 @@ impl App {
         self.start(0);
         self.go_on();
 
-        if let Some(path) = only {
-            self.reader.ask(Request::Siblings(path));
+        match only {
+            Some(path) => self.reader.ask(Request::Siblings(path)),
+            None => self.reader.forget(),
         }
     }
 

@@ -525,27 +525,24 @@ fn check_end(state: &mut State) {
         return;
     };
 
-    if state.ended
-        || !state.ready
-        || (info.has_video && !state.video_done)
-        || (info.has_audio && !state.audio_done)
-        || !state.pictures.is_empty()
-        || state.sound.frames() > 0
-    {
+    if state.ended || !state.ready {
         return;
     }
 
+    let pictures = state.pictures.is_empty() && (state.video_done || !info.has_video);
+    let sound = state.sound.frames() == 0 && (state.audio_done || !info.has_audio);
     let now = state.clock.at(sys::now());
 
-    // It waits here for the connection to come back, and not where the file was read to before.
-    if state.lost {
+    // It waits for the connection to come back where the first of the two is missing, and not where the
+    // file was read to before.
+    if state.lost && ((info.has_video && pictures) || (info.has_audio && sound)) {
         state.ended = true;
         state.clock = Clock::stopped(now);
 
         return;
     }
 
-    if now < state.end_time {
+    if !pictures || !sound || now < state.end_time {
         return;
     }
 
@@ -618,7 +615,8 @@ pub fn run(shared: &Shared) {
 
         let waiting = state.ready && info.has_video && !state.picture_visible;
         let held = feed.holds(waiting, Instant::now());
-        let play = state.ready && !held && !state.paused && !state.ended;
+        let starves = info.has_video && state.starves();
+        let play = state.ready && !held && !starves && !state.paused && !state.ended;
         let before = (state.clock.running, state.ended);
         broken |= feed.step(&mut state, play, info.has_audio).is_err();
         state.silent |= play && info.has_audio && matches!(feed.output, Output::Silent(_));
@@ -780,6 +778,30 @@ mod tests {
 
         assert!(completed(9.99));
         assert!(!completed(3.0));
+    }
+
+    /// The picture still comes in from another server.
+    #[test]
+    fn a_lost_sound_file_stops_the_picture_too() {
+        let mut state = State::for_tests();
+        state.info = Some(Info {
+            duration: Some(10.0),
+            frame_duration: 0.04,
+            has_video: true,
+            has_audio: true,
+            size: (16, 9),
+        });
+        state.ready = true;
+        state.end_time = 9.0;
+        state.clock = Clock::stopped(4.0);
+        check_end(&mut state);
+        assert!(!state.ended);
+
+        state.audio_done = true;
+        state.lost = true;
+        check_end(&mut state);
+        assert!(state.ended);
+        assert_eq!(state.position(), 4.0);
     }
 
     /// The decoder can be done with its start before this thread looks for the first time. Then it
