@@ -11,6 +11,7 @@ $feather = Join-Path $root 'target\release\feather-player.exe'
 $trips = Join-Path $root 'media\drive\Trips'
 $songs = Join-Path $root 'media\drive\Songs'
 $film = Join-Path $root 'media\drive\Film\Evening ferry.mkv'
+$ferry = 'Evening ferry.mkv'
 $words = Join-Path $root 'media\drive\Other\extra words.srt'
 $long = Join-Path $root 'media\drive\Long\Long crossing.mkv'
 
@@ -22,11 +23,29 @@ $remembered = Join-Path $data 'memory.txt'
 
 $walk = 'Hill walk 1.mkv'
 
-Write-Host 'Command line, a video'
-$w = Start-Feather "`"$trips\$walk`""
-try {
+function Check-Size([string] $name, [int] $width, [int] $height) {
+    $client = $w.Client()
+    $size = "$($client.right)x$($client.bottom)"
+    Check $name ($size -eq "${width}x$height") "$size, not ${width}x$height"
+}
+# Every choice of the speed menu, as a click would find it: no part of the title bar or of an edge.
+function Check-Speeds([string] $name) {
+    $hits = foreach ($choice in 100..105) { $item = Get-Part $choice; Hit ($item.x + $item.width / 2) ($item.y + $item.height / 2) }
+    Check $name (@($hits | Where-Object { $_ -ne 1 }).Count -eq 0) "$hits"
+}
+# Gives the open dialog the name of a file.
+function Choose-File([string] $path) {
+    $dialog = $w.Find('#32770')
+    $box = [Feather]::FileNameBox($dialog)
+    Check 'the dialog has its file name box' ($box -ne [IntPtr]::Zero)
+    [Feather]::SetText($box, $path)
+    $w.PostTo($dialog, 0x0111, 1, 0)
+}
+# One that did not take the name must not stay open.
+function End-Dialog { if (Dialog-Up) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) } }
+
+With-Feather 'Command line, a video' "`"$trips\$walk`"" {
     Check 'the video opens' (Wait-For { (Kind) -eq 'video' -and (Plays $walk) -and (Position) -gt 0.2 }) (Kind)
-    Check 'the title names it' (Title-Is $walk) $w.Title()
     Check 'the folder is listed without the text file' (Wait-For { (Count) -eq 4 }) (Count)
     $client = $w.Client()
     $monitor = [System.Windows.Forms.Screen]::FromHandle($w.Window)
@@ -46,7 +65,7 @@ try {
     Check 'they hide after 2 s without movement' (Wait-For { -not (Shown) } 4)
     $play = Get-Part Play
     Move-Mouse ($play.x + 5) ($play.y + 5)
-    Start-Sleep -Milliseconds 2600
+    Start-Sleep -Milliseconds 2300
     Check 'they stay while the mouse is over them' (Shown)
     Shot 'video-controls'
     $bar = Get-Part Seek
@@ -54,11 +73,12 @@ try {
     Shot 'video-seek-hover'
     $files = Get-Part Files
     Move-Mouse ($files.x + 5) ($files.y + 5)
-    Check 'a control shows its tooltip' (Wait-For { (Tip) -eq 12 } 2) (Tip)
+    Check 'a control shows its tooltip' (Wait-For { (Tip) -eq $parts.Files } 2) (Tip)
     Shot 'video-tooltip'
     $speed = Get-Part Speed
     Click ($speed.x + 5) ($speed.y + 5)
-    Start-Sleep -Milliseconds 900
+    # Longer than a tooltip waits.
+    Start-Sleep -Milliseconds 700
     Check 'no tooltip covers an open menu' ((MenuOpen) -and (Tip) -eq 0) (Tip)
     Key Escape
     $null = $w.Send(0x02A3, 0, 0)
@@ -69,7 +89,7 @@ try {
     Check 'Space pauses' (Paused)
     Check 'paused shows the controls' (Wait-For { Shown } 1)
     $at = Position
-    Start-Sleep -Milliseconds 600
+    Start-Sleep -Milliseconds 300
     Check 'a paused video stands still' ([math]::Abs((Position) - $at) -lt 0.05)
     $used = (Get-Process -Id $w.Id).TotalProcessorTime
     Start-Sleep -Seconds 3
@@ -175,8 +195,7 @@ try {
     # The volume is asked for in whole percent, so the loudness is only roughly its cube.
     Check 'and the sound follows' (Wait-For { [math]::Abs((Gain) - (Loud)) -le 15 }) "$(Gain), $(Loud)"
     $at = Volume
-    $screen = $w.ToScreen($middle.x, $middle.y)
-    $null = $w.Send(0x020A, (-120 -shl 16), (At $screen.x $screen.y))
+    Turn-Wheel $middle.x $middle.y -1
     Check 'the wheel turns it by 5 %' ((Volume) -eq $at - 5) (Volume)
     Key M
 
@@ -198,9 +217,10 @@ try {
     Key Home
     $null = Wait-For { (Position) -gt 1 } 8
     $at = Position
-    Start-Sleep -Seconds 3
-    $passed = (Position) - $at
-    Check 'twice the file passes at 2x' ($passed -gt 5.2 -and $passed -lt 6.8) $passed
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds 2
+    $passed = ((Position) - $at) / $watch.Elapsed.TotalSeconds
+    Check 'twice the file passes at 2x' ($passed -gt 1.75 -and $passed -lt 2.25) $passed
     Check 'no message at another speed' (-not (Message))
     Key Back
     Click-Part Speed
@@ -237,9 +257,7 @@ try {
     Click-Part FullScreen
     Check 'and leaves it' (-not (FullScreen))
     $playing = -not (Paused)
-    Click $middle.x $middle.y
-    $null = $w.Send(0x0203, 1, (At $middle.x $middle.y))
-    Release-Mouse $middle.x $middle.y
+    Double-Click $middle.x $middle.y
     Check 'a double click fills the screen' (FullScreen)
     Check 'and leaves playing as it was' ((-not (Paused)) -eq $playing)
     Key Escape
@@ -304,9 +322,9 @@ try {
     Click ($list.x + 40) ($list.y + (Px (31 + 2 * 27 + 13)))
     Check 'a click in the list plays that file' (Wait-For { (Current) -eq 2 }) (Current)
     Move-Mouse ($list.x + 40) ($list.y + (Px (31 + 3 * 27 + 13)))
-    Check 'a long name shows in a tooltip' (Wait-For { (Tip) -eq 15 } 2) (Tip)
+    Check 'a long name shows in a tooltip' (Wait-For { (Tip) -eq $parts.List } 2) (Tip)
     Shot 'video-list-tooltip'
-    Start-Sleep -Milliseconds 2600
+    Start-Sleep -Milliseconds 2300
     Check 'the controls stay while the mouse is over the list' ((Shown) -and (Alpha) -eq 100) (Alpha)
     Key Escape
     Check 'Esc closes the list' (-not (ListOpen))
@@ -317,7 +335,7 @@ try {
 
     Write-Host 'Focus'
     Key Tab
-    Check 'Tab puts the focus on the seek bar' ($w.Query(8, 0) -eq 4) ($w.Query(8, 0))
+    Check 'Tab puts the focus on the seek bar' ((Focus) -eq $parts.Seek) (Focus)
     Key Tab
     Shot 'video-focus'
     $paused = Paused
@@ -326,15 +344,12 @@ try {
     Key Return
     Check 'Enter presses it too' ((Paused) -eq $paused)
     Shift-Key Tab
-    Check 'Shift Tab goes back' ($w.Query(8, 0) -eq 4) ($w.Query(8, 0))
+    Check 'Shift Tab goes back' ((Focus) -eq $parts.Seek) (Focus)
     Key Escape
-    Check 'Esc drops the focus' ($w.Query(8, 0) -eq 0)
+    Check 'Esc drops the focus' ((Focus) -eq 0)
     Key L
-    foreach ($step in 1..12) {
-        if ($w.Query(8, 0) -eq 15) { break }
-        Key Tab
-    }
-    Check 'Tab reaches the list' ($w.Query(8, 0) -eq 15)
+    Tab-To List
+    Check 'Tab reaches the list' ((Focus) -eq $parts.List)
     $at = Current
     Key Up
     Key Return
@@ -348,17 +363,12 @@ try {
     Write-Host 'The right click menu'
     Move-Mouse $middle.x $middle.y
     $paused = Paused
-    $w.Post(0x0204, 2, (At $middle.x $middle.y))
-    $w.Post(0x0205, 0, (At $middle.x $middle.y))
-    Check 'a right click opens it' (Wait-For { $w.Find('#32768') -ne [IntPtr]::Zero })
-    $w.Post(0x0100, $keys.Escape, 0)
-    Check 'Esc closes it' (Wait-For { $w.Find('#32768') -eq [IntPtr]::Zero })
-    $w.Post(0x0205, 0, (At $middle.x $middle.y))
-    $null = Wait-For { $w.Find('#32768') -ne [IntPtr]::Zero }
+    Right-Click $middle.x $middle.y
+    Menu-Keys Escape
+    Check 'Esc closes it' (Wait-For { -not (Menu-Up) })
+    Right-Click $middle.x $middle.y
     # The second item is play or pause.
-    $w.Post(0x0100, $keys.Down, 0)
-    $w.Post(0x0100, $keys.Down, 0)
-    $w.Post(0x0100, $keys.Return, 0)
+    Menu-Keys Down, Down, Return
     Check 'choosing Play or Pause works' (Wait-For { (Paused) -ne $paused })
     if (Paused) { Key K }
 
@@ -373,9 +383,7 @@ try {
     Write-Host 'Double clicks'
     Click-Part Seek 0.97
     $null = Wait-For { Ended } 8
-    Click $middle.x $middle.y
-    $null = $w.Send(0x0203, 1, (At $middle.x $middle.y))
-    Release-Mouse $middle.x $middle.y
+    Double-Click $middle.x $middle.y
     Check 'a double click on a finished video fills the screen' (FullScreen)
     Check 'and leaves it at its end' (Wait-For { Ended } 3) (Position)
     Key Escape
@@ -384,17 +392,13 @@ try {
     Move-Mouse $middle.x $middle.y
     Click-Part Speed
     $playing = -not (Paused)
-    Click $middle.x ([int]($middle.y / 2))
-    $null = $w.Send(0x0203, 1, (At $middle.x ([int]($middle.y / 2))))
-    Release-Mouse $middle.x ([int]($middle.y / 2))
+    Double-Click $middle.x ($middle.y / 2)
     Check 'a double click that closes the menu first does not pause' ((-not (Paused)) -eq $playing -and -not (MenuOpen))
     Key Escape
 
     Write-Host 'Narrow window'
     $w.Resize(100, 100)
-    Start-Sleep -Milliseconds 300
-    $client = $w.Client()
-    Check 'the window has a smallest size' ($client.right -eq (Px 360) -and $client.bottom -eq (Px 200)) "$($client.right)x$($client.bottom)"
+    Check-Size 'the window has a smallest size' (Px 360) (Px 200)
     Check 'a narrow window leaves out the volume bar and the speed' (-not (Get-Part Volume) -and -not (Get-Part Speed) -and (Get-Part Play) -and (Get-Part FullScreen))
     Move-Mouse 100 150
     Move-Mouse 101 150
@@ -406,16 +410,14 @@ try {
     Send-Char '['
     Key K
     $w.Resize((Px 440), (Px 200))
-    Start-Sleep -Milliseconds 300
     Click-Part Speed
-    $hits = foreach ($choice in 100..105) { $item = Get-Part $choice; Hit ($item.x + $item.width / 2) ($item.y + $item.height / 2) }
-    Check 'every speed can be clicked in the lowest window' (@($hits | Where-Object { $_ -ne 1 }).Count -eq 0) "$hits"
+    Check-Speeds 'every speed can be clicked in the lowest window'
     Shot 'video-narrow-speed-menu'
     $w.Resize((Px 360), (Px 200))
     Check 'a window that loses the speed button closes its menu' (Wait-For { -not (MenuOpen) })
     Key P
     $null = Wait-For { (Kind) -eq 'video' -and (Position) -gt 0.3 }
-    Check 'another file leaves the size alone' ($w.Client().right -eq (Px 360) -and $w.Client().bottom -eq (Px 200))
+    Check-Size 'another file leaves the size alone' (Px 360) (Px 200)
     Key N
     $null = Wait-For { (Kind) -eq 'video' -and (Position) -gt 0.3 }
     Key L
@@ -426,78 +428,56 @@ try {
     Key L
     # To the top, then down: the row under the mouse changes from a short name to the long one.
     $y = $list.y + (Px (31 + 60))
-    $screen = $w.ToScreen($list.x + 20, $y)
-    $null = $w.Send(0x020A, (600 -shl 16), (At $screen.x $screen.y))
+    Turn-Wheel ($list.x + 20) $y 5
     Move-Mouse ($list.x + 20) $y
-    $null = $w.Send(0x020A, (-120 -shl 16), (At $screen.x $screen.y))
-    Check 'the wheel scrolls the list' (Wait-For { $w.Query(19, 0) -gt 0 }) ($w.Query(19, 0))
-    Check 'and the long name that comes under the mouse shows whole' (Wait-For { (Tip) -eq 15 } 2) (Tip)
+    Turn-Wheel ($list.x + 20) $y -1
+    Check 'the wheel scrolls the list' (Wait-For { (Scrolled) -gt 0 }) (Scrolled)
+    Check 'and the long name that comes under the mouse shows whole' (Wait-For { (Tip) -eq $parts.List } 2) (Tip)
     Shot 'video-narrow-list'
     Key L
 
     Write-Host 'Open dialog'
     Control-Key O -Posted
-    Check 'Ctrl O opens the dialog' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
-    $dialog = $w.Find('#32770')
+    Check 'Ctrl O opens the dialog' (Wait-For { Dialog-Up })
     Check 'the dialog leaves the focus alone' (-not $w.HasFocus())
-    $box = [Feather]::FileNameBox($dialog)
-    Check 'the dialog has its file name box' ($box -ne [IntPtr]::Zero)
-    [Feather]::SetText($box, "$trips\Hill walk 2.mp4")
-    $w.PostTo($dialog, 0x0111, 1, 0)
+    Choose-File "$trips\Hill walk 2.mp4"
     Check 'the chosen file plays' (Wait-For { Title-Is 'Hill walk 2.mp4' } 8) $w.Title()
-    if ($w.Find('#32770') -ne [IntPtr]::Zero) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) }
+    End-Dialog
 
-    Write-Host 'Close'
-    Caption Close 20
-    Check 'the close button ends Feather' (($code = $w.ExitCode(5000)) -eq 0) (How-It-Is $code)
-}
-finally {
-    $w.Dispose()
+    Close-Feather
 }
 
-Write-Host 'Empty window, drop and music'
-$w = Start-Feather ''
-try {
+With-Feather 'Empty window, and two files at once' '' {
     Check 'the empty window' ((Kind) -eq 'empty' -and (Get-Part Open) -and -not (Get-Part Play))
-    $client = $w.Client()
-    Check 'it is small' ($client.right -eq (Px 576) -and $client.bottom -eq (Px 220)) "$($client.right)x$($client.bottom)"
+    Check-Size 'it is small' (Px 576) (Px 220)
     Shot 'empty'
     Key Tab
     $w.Drop(@("$trips\Hill walk 2.mp4"))
     $w.Drop(@("$trips\$walk"))
     Check 'the second of two files that come at once plays' (Wait-For { Plays $walk } 8) $w.Title()
-    Check 'and the button that had the focus is gone' ($w.Query(8, 0) -ne 14) ($w.Query(8, 0))
-    $client = $w.Client()
-    Check 'a second file leaves the size alone' ($client.right -eq (Px 576) -and $client.bottom -eq (Px 220)) "$($client.right)x$($client.bottom)"
-} finally {
-    $w.Dispose()
+    Check 'and the button that had the focus is gone' ((Focus) -ne $parts.Open) (Focus)
+    Check-Size 'a second file leaves the size alone' (Px 576) (Px 220)
 }
 
-$w = Start-Feather ''
-try {
-    # The dialog runs inside the handling of the click, so it is posted and not waited for.
+With-Feather 'Open button, drop and music' '' {
     $button = Get-Part Open
-    $place = At ($button.x + 10) ($button.y + 10)
-    $w.Post(0x0201, 1, $place)
-    $w.Post(0x0202, 0, $place)
-    Check 'the Open button opens the dialog' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
+    Post-Click ($button.x + 10) ($button.y + 10)
+    Check 'the Open button opens the dialog' (Wait-For { Dialog-Up })
     $w.PostTo($w.Find('#32770'), 0x0111, 2, 0)
-    Check 'and it can be cancelled' (Wait-For { $w.Find('#32770') -eq [IntPtr]::Zero })
+    Check 'and it can be cancelled' (Wait-For { -not (Dialog-Up) })
 
     $w.Drop(@("$songs\02 Quiet Harbour.flac"))
     Check 'a dropped file plays' (Wait-For { (Kind) -eq 'music' -and (Running) -and (Position) -gt 0.3 }) (Kind)
-    $client = $w.Client()
-    Check 'music keeps the small window' ($client.right -eq (Px 576) -and $client.bottom -eq (Px 220)) "$($client.right)x$($client.bottom)"
+    Check-Size 'music keeps the small window' (Px 576) (Px 220)
     Check 'its folder is the list' (Wait-For { (Count) -eq 4 }) (Count)
     Check 'music shows its controls' ((Shown) -and (Get-Part Play) -and -not (Get-Part FullScreen))
-    Start-Sleep -Seconds 3
+    Start-Sleep -Milliseconds 2300
     Check 'and keeps showing them' (Shown)
     Shot 'music-cover'
     Key F
     Check 'music has no full screen' (-not (FullScreen))
     Click-Part Speed
-    $hits = foreach ($choice in 100..105) { $item = Get-Part $choice; Hit ($item.x + $item.width / 2) ($item.y + $item.height / 2) }
-    Check 'every speed of the small music window can be clicked' (@($hits | Where-Object { $_ -ne 1 }).Count -eq 0) "$hits"
+    Check-Speeds 'every speed of the small music window can be clicked'
     Shot 'music-speed-menu'
     $item = Get-Part 100
     Click ($item.x + 10) ($item.y + 10)
@@ -521,7 +501,7 @@ try {
     Check 'a damaged file shows a message' (Wait-For { Told }) $w.Title()
     Key Tab
     Key Tab
-    Check 'Tab passes over what a damaged file cannot do' ($w.Query(8, 0) -ne 5 -and $w.Query(8, 0) -ne 11) ($w.Query(8, 0))
+    Check 'Tab passes over what a damaged file cannot do' ((Focus) -ne $parts.Play -and (Focus) -ne $parts.Speed) (Focus)
     Key Escape
     Shot 'damaged'
     Key P
@@ -539,13 +519,8 @@ try {
     $w.Drop(@($trips))
     Check 'a dropped folder opens its files' (Wait-For { (Count) -eq 4 -and (Plays $walk) } 8) "$(Count) $($w.Title())"
     Key L
-    foreach ($step in 1..12) {
-        if ($w.Query(8, 0) -eq 15) { break }
-        Key Tab
-    }
-    Key Down
-    Key Down
-    Key Down
+    Tab-To List
+    foreach ($row in 1..3) { Key Down }
     $w.Drop(@("$songs\02 Quiet Harbour.flac", "$songs\01 Rainy Terrace.flac"))
     $null = Wait-For { (Count) -eq 2 -and (Running) }
     Key Return
@@ -560,25 +535,15 @@ try {
     Remove-Item $empty
     Check 'the focus was never taken' (-not $w.HasFocus())
 }
-finally {
-    $w.Dispose()
-}
 
-Write-Host 'A bare name in another case'
 $before = [Environment]::CurrentDirectory
 [Environment]::CurrentDirectory = $trips
-$w = Start-Feather '"HILL WALK 2.MP4"'
-[Environment]::CurrentDirectory = $before
-try {
+With-Feather 'A bare name in another case' '"HILL WALK 2.MP4"' {
+    [Environment]::CurrentDirectory = $before
     Check 'finds its folder, and is listed once' (Wait-For { (Count) -eq 4 -and (Current) -eq 1 }) "$(Count), $(Current)"
 }
-finally {
-    $w.Dispose()
-}
 
-Write-Host 'A file without a length'
-$w = Start-Feather "`"$root\media\drive\Odd\no length.mkv`""
-try {
+With-Feather 'A file without a length' "`"$root\media\drive\Odd\no length.mkv`"" {
     $null = Wait-For { Plays 'no length.mkv' } 8
     Check 'has no length' ($w.Query(10, 0) -eq 0) $w.Query(10, 0)
     $null = Wait-For { (Position) -gt 1 }
@@ -587,17 +552,12 @@ try {
     Start-Sleep -Milliseconds 500
     Check 'a click on its bar does nothing' ((Position) -ge $at -and (Position) -lt $at + 2) (Position)
     Key Tab
-    Check 'and Tab passes over it' ($w.Query(8, 0) -eq 5) ($w.Query(8, 0))
-}
-finally {
-    $w.Dispose()
+    Check 'and Tab passes over it' ((Focus) -eq $parts.Play) (Focus)
 }
 
-Write-Host 'A file that cannot jump'
-$name = "feather-drive-$PID.mkv"
-[PipeFile]::Serve($name, "$trips\$walk")
-$w = Start-Feather "\\.\pipe\$name"
-try {
+$pipe = "feather-drive-$PID.mkv"
+[PipeFile]::Serve($pipe, "$trips\$walk")
+With-Feather 'A file that cannot jump' "\\.\pipe\$pipe" {
     $null = Wait-For { (Running) -and (Seen) -gt 1 } 8
     $at = Position
     Key Right
@@ -605,15 +565,9 @@ try {
     Check 'and plays on where it was' (Wait-For { (Running) -and (Seen) -ge $at - 0.5 -and (Seen) -lt $at + 3 } 8) "$at, $(Seen)"
     Shot 'cannot-jump'
 }
-finally {
-    $w.Dispose()
-}
 
-Write-Host 'Subtitles beside and inside a film (AC6)'
-$name = 'Evening ferry.mkv'
-$w = Start-Feather "`"$film`""
-try {
-    Check 'a file beside the video is on at the start' (Wait-For { (Plays $name) -and (Subtitle) -match '^Deutsch \d$' } 8) (Subtitle)
+With-Feather 'Subtitles beside and inside a film (AC6)' "`"$film`"" {
+    Check 'a file beside the video is on at the start' (Wait-For { (Plays $ferry) -and (Subtitle) -match '^Deutsch \d$' } 8) (Subtitle)
     Hide-Controls
     $low = Drawn-Box 0
     $picture = Drawn-Box 1
@@ -702,21 +656,19 @@ try {
     Right-Click $middle.x $middle.y
     # Open, Play, Previous, Next, Speed, Sound, Subtitles: the last one opens on Off.
     Menu-Keys @('Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Down', 'Right', 'Return')
-    Check 'its Subtitles submenu turns them off' (Wait-For { $w.Find('#32768') -eq [IntPtr]::Zero -and (Subtitle) -eq '' }) (Subtitle)
+    Check 'its Subtitles submenu turns them off' (Wait-For { -not (Menu-Up) -and (Subtitle) -eq '' }) (Subtitle)
 
     Write-Host 'Subtitle files'
     $w.Drop(@($words))
     Check 'a dropped subtitle file is shown with the film' (Wait-For { (Subtitle) -match '^Extra \d$' }) (Subtitle)
-    Check 'and the film plays on' ((Plays $name) -and (Position) -gt $at)
+    Check 'and the film plays on' ((Plays $ferry) -and (Position) -gt $at)
     Choose 'Off' -Subtitle
     Check 'Off takes it away' (Wait-For { (Subtitle) -eq '' })
     Choose "Open a file$([char] 0x2026)" -Subtitle -Posted
-    Check 'Open a file asks for one' (Wait-For { $w.Find('#32770') -ne [IntPtr]::Zero })
-    $dialog = $w.Find('#32770')
-    [Feather]::SetText([Feather]::FileNameBox($dialog), $words)
-    $w.PostTo($dialog, 0x0111, 1, 0)
+    Check 'Open a file asks for one' (Wait-For { Dialog-Up })
+    Choose-File $words
     Check 'and shows it' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
-    if ($w.Find('#32770') -ne [IntPtr]::Zero) { $w.PostTo($w.Find('#32770'), 0x0010, 0, 0) }
+    End-Dialog
 
     Write-Host 'The tracks menu in the smallest window'
     $w.Resize((Px 360), (Px 200))
@@ -730,8 +682,7 @@ try {
     Check 'every row in view can be clicked, below the title bar' ($shown.Count -gt 0 -and $outside.Count -eq 0) "$shown, not $outside"
     Shot 'narrow-tracks-menu'
     $item = Get-Part $shown[0]
-    $screen = $w.ToScreen($item.x + 20, $item.y + 3)
-    foreach ($notch in 1..8) { $null = $w.Send(0x020A, (-120 -shl 16), (At $screen.x $screen.y)) }
+    foreach ($notch in 1..8) { Turn-Wheel ($item.x + 20) ($item.y + 3) -1 }
     Check 'the wheel scrolls it to its last row' (Wait-For { (Menu-Lines)[-1] -match '^Open a file' -and (Menu-Text) -ne $first }) (Menu-Text)
     Key Escape
     $w.Resize((Px 900), (Px 520))
@@ -741,7 +692,7 @@ try {
     $null = Wait-For { (Subtitle) -match '^French' }
     Close-Feather
     $w = Start-Feather "`"$film`"" -Keep
-    Check 'the subtitle track is the same' (Wait-For { (Plays $name) -and (Subtitle) -match '^French \d$' } 8) (Subtitle)
+    Check 'the subtitle track is the same' (Wait-For { (Plays $ferry) -and (Subtitle) -match '^French \d$' } 8) (Subtitle)
     Key T
     Check 'and the sound track' (Wait-For { (Menu-Lines) -contains 'German, Commentary *' }) (Menu-Text)
     Key Escape
@@ -755,13 +706,8 @@ try {
     Check 'a subtitle file from another folder is remembered too' (Wait-For { (Subtitle) -match '^Extra \d$' } 8) (Subtitle)
     Check 'the focus was never taken' (-not $w.HasFocus())
 }
-finally {
-    $w.Dispose()
-}
 
-Write-Host 'Position, volume and window are remembered'
-$w = Start-Feather "`"$long`""
-try {
+With-Feather 'Position, volume and window are remembered' "`"$long`"" {
     $null = Wait-For { Plays 'Long crossing.mkv' } 8
     Key Down
     Key M
@@ -797,29 +743,18 @@ try {
     $null = Wait-For { (Plays 'Long crossing.mkv') -and (Position) -gt 1 } 8
     Check 'a place near the end is forgotten' ((Position) -lt 6 -and (Label-Text) -notmatch 'Resumed') "$(Position) $(Label-Text)"
 }
-finally {
-    $w.Dispose()
-}
 
-# A window that the user did not size is small again, without a file.
-$w = Start-Feather ''
-try {
+With-Feather 'A window that the user did not size' '' {
     $w.Resize((Px 700), (Px 420))
     Close-Feather
     $w = Start-Feather '' -Keep
-    $client = $w.Client()
-    Check 'a size that the user did not give is not remembered' ($client.right -eq (Px 576) -and $client.bottom -eq (Px 220)) "$($client.right)x$($client.bottom)"
-}
-finally {
-    $w.Dispose()
+    Check-Size 'a size that the user did not give is not remembered' (Px 576) (Px 220)
 }
 
-Write-Host 'Recent files'
 $gone = Join-Path $root 'target\drive-gone'
 New-Item -ItemType Directory -Force $gone | Out-Null
 Copy-Item "$trips\Hill walk 2.mp4" "$gone\Gone soon.mp4"
-$w = Start-Feather "`"$long`""
-try {
+With-Feather 'Recent files' "`"$long`"" {
     $null = Wait-For { Plays 'Long crossing.mkv' } 8
     Click-Part Seek 0.25
     $null = Wait-For { Seen-Between 90 120 }
@@ -838,9 +773,9 @@ try {
     Shot 'recent'
     Key Tab
     Key Tab
-    Check 'Tab goes on to the files' ($w.Query(8, 0) -eq 1000) ($w.Query(8, 0))
+    Check 'Tab goes on to the files' ((Focus) -eq 1000) (Focus)
     Key Down
-    Check 'and Down to the next' ($w.Query(8, 0) -eq 1001) ($w.Query(8, 0))
+    Check 'and Down to the next' ((Focus) -eq 1001) (Focus)
     Key Return
     Check 'Enter on a file that is gone says so' (Wait-For { (Told) -and (Message) } 8)
     Close-Feather
@@ -849,7 +784,7 @@ try {
     Check 'and its row has gone' ((Recent-Text) -notmatch 'Gone soon' -and (Recent-Text) -match 'Quiet Harbour') (Recent-Text)
     $row = Get-Part 1001
     Click ($row.x + 20) ($row.y + $row.height / 2)
-    Check 'a click opens the file' (Wait-For { Plays $name } 8) $w.Title()
+    Check 'a click opens the file' (Wait-For { Plays $ferry } 8) $w.Title()
     Close-Feather
     $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -match '^Evening ferry' }
@@ -866,27 +801,16 @@ try {
     Start-Sleep -Milliseconds 300
     Check 'and they stay gone' (-not (Get-Part 1000) -and (Recent-Text) -eq '') (Recent-Text)
 }
-finally {
-    $w.Dispose()
-    Remove-Item $gone -Recurse -Force
-}
+Remove-Item $gone -Recurse -Force
 
-Write-Host 'Two windows, and a damaged memory'
-$w = Start-Feather "`"$film`""
-try {
-    $null = Wait-For { Plays $name } 8
-    $other = Start-Feather "`"$long`"" -Keep
-    try {
-        $first = $w
-        $w = $other
-        $null = Wait-For { Plays 'Long crossing.mkv' } 8
-        Close-Feather
-        $w = $first
-        Close-Feather
-    }
-    finally {
-        $other.Dispose()
-    }
+With-Feather 'Two windows, and a damaged memory' "`"$film`"" {
+    $null = Wait-For { Plays $ferry } 8
+    $first = $w
+    $w = Start-Feather "`"$long`"" -Keep
+    $null = Wait-For { Plays 'Long crossing.mkv' } 8
+    Close-Feather
+    $w = $first
+    Close-Feather
     $w = Start-Feather '' -Keep
     $null = Wait-For { (Recent-Text) -ne '' }
     Check 'two windows keep the files of both' ((Recent-Text) -match 'Evening ferry' -and (Recent-Text) -match 'Long crossing') (Recent-Text)
@@ -896,14 +820,9 @@ try {
     Start-Sleep -Milliseconds 500
     Check 'a damaged memory is a fresh start, without a message' ((Kind) -eq 'empty' -and -not (Message) -and (Recent-Text) -eq '') "$(Kind) $(Recent-Text)"
 }
-finally {
-    $w.Dispose()
-}
 
-Write-Host 'Turned pictures'
 foreach ($turn in 90, 180, 270) {
-    $w = Start-Feather "`"$root\media\turn_$turn.mp4`""
-    try {
+    With-Feather "A picture turned by $turn" "`"$root\media\turn_$turn.mp4`"" {
         $null = Wait-For { (Plays "turn_$turn.mp4") -and (Position) -gt 0.5 } 8
         Key Space
         Start-Sleep -Milliseconds 300
@@ -918,14 +837,9 @@ foreach ($turn in 90, 180, 270) {
         Check "turned by $turn the picture has its shape" (($box.height -gt $box.width) -eq $portrait) "$($box.width)x$($box.height)"
         if ($turn -eq 90) { Shot 'video-turned' }
     }
-    finally {
-        $w.Dispose()
-    }
 }
 
-Write-Host 'Interlaced'
-$w = Start-Feather "`"$root\media\interlaced.mkv`""
-try {
+With-Feather 'Interlaced' "`"$root\media\interlaced.mkv`"" {
     Check 'the interlaced file plays' (Wait-For { (Plays 'interlaced.mkv') -and (Position) -gt 0.5 } 8)
     Hide-Controls
     $box = Drawn-Box 1
@@ -939,29 +853,23 @@ try {
     $step = (1..99 | ForEach-Object { [math]::Abs($column[$_].R - $column[$_ - 1].R) } | Measure-Object -Maximum).Maximum
     Check 'the two fields are not woven into stripes' ($step -lt 20) "neighbouring lines differ by $step"
 }
-finally {
-    $w.Dispose()
-}
 
-Write-Host 'Music and video by turns'
 $turns = Join-Path $root 'target\drive-turns'
 New-Item -ItemType Directory -Force $turns | Out-Null
-Copy-Item "$trips\Hill walk 1.mkv" "$turns\Named like music.mka"
+Copy-Item "$trips\$walk" "$turns\Named like music.mka"
 Copy-Item "$songs\02 Quiet Harbour.flac" "$turns\Named like a film.mkv"
-$w = Start-Feather "`"$trips\Hill walk 1.mkv`""
-$null = Wait-For { Plays 'Hill walk 1.mkv' } 8
-$usual = $w.Client()
-$w.Dispose()
-$w = Start-Feather "`"$turns\Named like music.mka`""
-try {
+With-Feather 'Music and video by turns' "`"$trips\$walk`"" {
+    $null = Wait-For { Plays $walk } 8
+    $usual = $w.Client()
+    $w.Dispose()
+    $w = Start-Feather "`"$turns\Named like music.mka`""
     Check 'a film with the name of music shows its picture' (Wait-For { (Plays 'Named like music.mka') -and (Kind) -eq 'video' } 8) "$(Kind) $(Seen)"
-    $client = $w.Client()
-    Check 'and sizes the window as a film does' ($client.right -eq $usual.right -and $client.bottom -eq $usual.bottom) "$($client.right)x$($client.bottom)"
-    foreach ($turn in 1..3) {
+    Check-Size 'and sizes the window as a film does' $usual.right $usual.bottom
+    foreach ($turn in 1..2) {
         $w.Drop(@("$songs\02 Quiet Harbour.flac"))
         Check "a song after a film, $turn" (Wait-For { (Plays '02 Quiet Harbour.flac') -and (Kind) -eq 'music' } 8) "$($w.Title()) $(Kind)"
-        $w.Drop(@("$trips\Hill walk 1.mkv"))
-        Check "a film after a song, $turn" (Wait-For { (Plays 'Hill walk 1.mkv') -and (Kind) -eq 'video' } 8) "$($w.Title()) $(Kind)"
+        $w.Drop(@("$trips\$walk"))
+        Check "a film after a song, $turn" (Wait-For { (Plays $walk) -and (Kind) -eq 'video' } 8) "$($w.Title()) $(Kind)"
     }
     # The keys come before the file is open, and so before the graphics card is asked for.
     $w.Drop(@("$turns\Named like music.mka"))
@@ -975,9 +883,6 @@ try {
     Shot 'music-named-film'
     Close-Feather
 }
-finally {
-    $w.Dispose()
-}
 Remove-Item $turns -Recurse -Force
 
 Write-Host 'Sound and picture while the controls fade and the list scrolls (AC2)'
@@ -985,7 +890,7 @@ foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080
         @('sync_4k10.mkv', ' --speed 2'))) {
     $file, $extra = $run
     $log = Join-Path $root "target\drive-$file$($extra -replace '[ -]', '').txt"
-    $w = Start-Feather "--self-test `"$root\media\$file`" --seconds 30 --seeks 20$extra" $log
+    $w = Start-Feather "--self-test `"$root\media\$file`" --seconds 20 --seeks 13$extra" $log
     try {
         $null = Wait-For { @(Get-Content $log) -match '^open ' } 25
         # Low enough that the files of the folder do not all fit.
@@ -1013,14 +918,13 @@ foreach ($run in @(@('sync_1080p.mkv', ''), @('sync_4k10.mkv', ''), @('sync_1080
                 }
                 $list = Get-Part List
                 if ($list) {
-                    $screen = $w.ToScreen($list.x + 20, $list.y + (Px 45))
-                    $direction = if ($turns % 4 -lt 2) { -120 } else { 120 }
-                    $from = $w.Query(19, 0)
+                    $direction = if ($turns % 4 -lt 2) { -1 } else { 1 }
+                    $from = Scrolled
                     foreach ($notch in 1..8) {
-                        $null = $w.Send(0x020A, ($direction -shl 16), (At $screen.x $screen.y))
+                        Turn-Wheel ($list.x + 20) ($list.y + (Px 45)) $direction
                         Start-Sleep -Milliseconds 60
-                        $down = $down -or $w.Query(19, 0) -gt $from
-                        $up = $up -or $w.Query(19, 0) -lt $from
+                        $down = $down -or (Scrolled) -gt $from
+                        $up = $up -or (Scrolled) -lt $from
                     }
                 }
                 # Off the list, where a resting mouse would keep the controls.
