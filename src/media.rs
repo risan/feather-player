@@ -402,9 +402,7 @@ impl Media {
 
         let (media, info) = Media::open_any(None, remotes, stop)?;
 
-        if !info.has_video {
-            media.remotes[0].stream.keep_less();
-        }
+        media.remotes[0].stream.settle(info.has_video);
 
         Ok((media, info))
     }

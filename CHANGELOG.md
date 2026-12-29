@@ -1,5 +1,10 @@
 # Changelog
 
+## Not released yet
+
+Better:
+- A link never takes more memory for what comes in than it should.
+
 ## 0.4.0
 
 New:
