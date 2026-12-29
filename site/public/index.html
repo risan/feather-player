@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Feather Player: a light video and music player for Windows</title>
-<meta name="description" content="Feather Player is a free video and music player for Windows. It plays nearly any file, opens at once, and plays a song in about 7 MB of memory. One small file, nothing to install.">
+<meta name="description" content="Feather Player is a free video and music player for Windows. It plays nearly any file, opens at once, and plays a song in about 8 MB of memory. One small file, nothing to install.">
 <link rel="canonical" href="https://feather.risanb.com/">
 <meta name="theme-color" content="#a3d8f6">
 <link rel="icon" href="/favicon.ico" sizes="32x32">
@@ -33,7 +33,7 @@
   "description": "A free, light video and music player for Windows.",
   "applicationCategory": "MultimediaApplication",
   "operatingSystem": "Windows",
-  "softwareVersion": "0.2.0",
+  "softwareVersion": "0.3.0",
   "downloadUrl": "https://github.com/risan/feather-player/releases/latest/download/feather-player.exe",
   "license": "https://github.com/risan/feather-player/blob/main/LICENSE",
   "sameAs": "https://github.com/risan/feather-player",
@@ -96,17 +96,17 @@
         <p class="sub">Each dot is 1 MB of memory in a PC with 8 GB. The amber ones are Feather Player.</p>
         <div class="uses" id="uses">
           <button type="button" data-mb="5" aria-pressed="false">Waiting for a file <b>5 MB</b></button>
-          <button type="button" data-mb="7" aria-pressed="true">Playing a song <b>7 MB</b></button>
+          <button type="button" data-mb="8" aria-pressed="true">Playing a song <b>8 MB</b></button>
           <button type="button" data-mb="46" aria-pressed="false">Playing a Full HD film <b>46 MB</b></button>
           <button type="button" data-mb="98" aria-pressed="false">Playing a 4K film <b>98 MB</b></button>
         </div>
       </div>
-      <div class="field"><canvas id="field" role="img" aria-label="8,192 dots, of which 7 are amber"></canvas><p id="found" aria-hidden="true"></p></div>
+      <div class="field"><canvas id="field" role="img" aria-label="8,192 dots, of which 8 are amber"></canvas><p id="found" aria-hidden="true"></p></div>
       <div class="wide">
         <ul class="facts">
           <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle class="t" cx="12" cy="13.5" r="7.5"/><circle cx="12" cy="13.5" r="7.5"/><path d="M9.5 2.8h5M12 2.8V6m5.8 1.7 1.4-1.4"/><path class="mv-turn" d="M12 13.5V9.3"/></svg><b>0.03 seconds</b> from the start to a window on the screen</li>
           <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="t" d="M6 21.2V4.6a1.8 1.8 0 0 1 1.8-1.8h6.4L19 7.6v13.6z"/><path d="M14 2.8v5h5M7.8 2.8h6.4L19 7.6v11.8a1.8 1.8 0 0 1-1.8 1.8H6.8A1.8 1.8 0 0 1 5 19.4V4.6a1.8 1.8 0 0 1 1.8-1.8z"/><path d="M10 12.5v5l4-2.5z"/></svg><b>One file of 18 MB</b> with all its decoders inside</li>
-          <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="t" d="m3.5 17 5-5 4 4 3-3 5 5v1.2a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1z"/><rect x="2.8" y="4" width="18.4" height="16" rx="2.2"/><path d="m3.2 17 5.3-5 4 4 3-3 5.3 4.6"/><circle cx="15.8" cy="8.5" r="1.5"/></svg><b>Less than one picture</b> A Full HD picture takes 8 MB before it is compressed. A song plays in 7.</li>
+          <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="t" d="m3.5 17 5-5 4 4 3-3 5 5v1.2a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1z"/><rect x="2.8" y="4" width="18.4" height="16" rx="2.2"/><path d="m3.2 17 5.3-5 4 4 3-3 5.3 4.6"/><circle cx="15.8" cy="8.5" r="1.5"/></svg><b>No more than one picture</b> A Full HD picture takes 8 MB before it is compressed. A song plays in 8.</li>
           <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle class="t" cx="12" cy="13" r="5"/><path d="M12 3v8.5M7 6.2a8.5 8.5 0 1 0 10 0"/></svg><b>Closed means closed</b> No service and no helper stays behind</li>
         </ul>
         <p class="fine">Private memory, measured on Windows 11 with a GeForce RTX 5070 Ti. Most of the memory for video belongs to the graphics driver, and 4K changes from run to run, from 86 to 112 MB. Your PC will differ.</p>
@@ -146,6 +146,7 @@
             <dt>Old films too</dt><dd>MPEG-2, MPEG-4, VC-1, VP8, ProRes, and interlaced video</dd>
             <dt>Damaged files</dt><dd>play as far as they can, and a clear message says what is wrong</dd>
             <dt>Phone videos</dt><dd>stand upright</dd>
+            <dt>Always on top</dt><dd>Ctrl+T keeps the film over your other windows</dd>
           </dl>
         </div>
         <div>
@@ -154,7 +155,8 @@
             <dt>Music</dt><dd>MP3, FLAC, AAC, Opus, Vorbis, ALAC, WAV, WMA, APE and more</dd>
             <dt>Film sound</dt><dd>AC-3 and DTS, with no codec pack to look for</dd>
             <dt>Covers and tags</dt><dd>with title, artist and album</dd>
-            <dt>Album after album</dt><dd>the next song of the folder starts by itself</dd>
+            <dt>Album after album</dt><dd>the next song starts by itself, and R repeats a song or the folder</dd>
+            <dt>Your media keys</dt><dd>work from any program, and Windows shows the song and its cover</dd>
             <dt>Speed</dt><dd>0.5 to 2 times, at the same pitch</dd>
           </dl>
         </div>
@@ -171,10 +173,11 @@
         <div>
           <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="t" d="M12 2.8 4.5 5.6v5.6c0 4.7 3 8.3 7.5 10z"/><path d="M12 2.8 4.5 5.6v5.6c0 4.7 3 8.3 7.5 10 4.5-1.7 7.5-5.3 7.5-10V5.6zM8.8 11.8l2.3 2.3 4.2-4.4"/></svg>Good manners</h3>
           <dl>
-            <dt>No installer</dt><dd>to remove it, delete the file</dd>
+            <dt>No installer</dt><dd>to remove it, take it out of “Open with” if you put it there, and delete the file</dd>
             <dt>No account, no tracking</dt><dd>what it remembers is one text file on your PC</dd>
             <dt>Updates when you say so</dt><dd>one click, and only if the file is signed</dd>
             <dt>Out of the way</dt><dd>the controls leave when your mouse rests</dd>
+            <dt>Made for screen readers too</dt><dd>every control has a name, and says what changes</dd>
             <dt>Open source</dt><dd>free under the MIT license</dd>
           </dl>
         </div>
@@ -186,7 +189,7 @@
         <h2>Questions</h2>
         <div>
           <details id="warning"><summary>Why does Windows warn me about it?</summary><p>Windows says “Windows protected your PC” about new programs without a paid certificate, and Feather Player has none. Click <b>More info</b>, then <b>Run anyway</b>. To check the file first, compare it with the <a href="https://github.com/risan/feather-player/releases/latest/download/SHA256SUMS.txt">published checksum</a>.</p></details>
-          <details><summary>How do I open my films with a double click?</summary><p>Put the program in a folder where it can stay. Right click a film in Explorer, choose <b>Open with</b>, then <b>Choose another app</b>, and pick <b>feather-player.exe</b>.</p></details>
+          <details><summary>How do I open my films with a double click?</summary><p>Put the program in a folder where it can stay. Right click its window and choose <b>Offer Feather in “Open with”</b>. Then right click a film in Explorer, choose <b>Open with</b>, then <b>Choose another app</b>, pick <b>Feather Player</b> and press <b>Always</b>.</p></details>
           <details><summary>What can it not do yet?</summary><p>It does not play streams from the web or the menus of DVD and Blu-ray. It does not show picture subtitles, or the colours and styles of ASS.</p></details>
           <details><summary>Does it send anything?</summary><p>Once a day it asks GitHub for the newest version, and sends nothing else. You can turn that off in the right click menu.</p></details>
           <details><summary>What does it cost?</summary><p>Nothing. It is <a href="https://github.com/risan/feather-player">open source</a> under the MIT license, and it includes the decoders of FFmpeg under the LGPL.</p></details>
@@ -202,7 +205,7 @@
     <a class="button" href="https://github.com/risan/feather-player/releases/latest/download/feather-player.exe"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 20h16"/></svg>Download for Windows</a>
   </div>
   <div class="wide foot">
-    <span>Feather Player 0.2.0, made by <a href="https://risanb.com">Risan Bagja</a></span>
+    <span>Feather Player 0.3.0, made by <a href="https://risanb.com">Risan Bagja</a></span>
     <nav aria-label="Project">
       <a href="https://github.com/risan/feather-player#readme">Guide</a>
       <a href="https://github.com/risan/feather-player/releases">Releases</a>

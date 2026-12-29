@@ -44,7 +44,7 @@ button that does nothing is worse than no button.
 ## Picture
 - Click: play or pause, at once. Double click: full screen, and the first click is undone.
 - Dragging the picture moves the window. Right click opens a menu at the mouse with every command and its
-  key: Open, Play, Previous, Next, Speed, Files, Full screen, Show in Explorer, Keys. The subtitles
+  key: Open, Play, Previous, Next, Speed, Repeat, Files, Full screen, Always on top, Show in Explorer, Keys. The subtitles
   submenu ends with `Earlier by 0.1 s`, `Later by 0.1 s` and, when they are moved, `Reset the delay of +0.3 s`.
 
 ## Keys
@@ -52,7 +52,7 @@ Space or K play, Left / Right 5 s, Ctrl Left / Right 60 s, Home start, End
 5 s before the end, 0 to 9 that tenth of the file (without a modifier), Up / Down volume, M mute, F or
 F11 or Alt Enter full screen, Esc closes a menu, then the list, then full screen, N or Page Down next, P or
 Page Up previous, `[` `]` speed, Backspace normal speed, `,` `.` one picture back or on, which pauses a
-video that plays, L list, Ctrl O open, Ctrl W or Ctrl Q close, F1 or `?` the sheet of the keys, media keys of the keyboard. Tab and Shift
+video that plays, L list, R repeat (file, folder, off), Ctrl T always on top, Ctrl O open, Ctrl W or Ctrl Q close, F1 or `?` the sheet of the keys, media keys of the keyboard. Tab and Shift
 Tab move the focus with a visible ring; Space or Enter presses it; arrows move in menus, the list and
 the bars. Without focus the arrows mean seek and volume.
 
@@ -67,6 +67,8 @@ it and does nothing else. The buttons of the title bar still work, and a right c
   list below the controls, and shrinks back when the list closes.
 - Click plays, wheel scrolls, the playing file is marked and scrolled into view. A long name ends in `…`
   and shows whole in a tooltip.
+- Repeat is off in a new window and is not remembered. `This file` starts it again. `The folder` goes on with the next file of
+  the same kind, so videos too, and after the last comes the first.
 - At the end, music goes on with the next music file. A video stops on its last picture and the play
   button starts it again. The last file stops. Changing the speed there keeps the picture.
 - Only a normal end goes on: a file that was cut off, or whose sound failed, stays with its message. A
@@ -112,6 +114,17 @@ it and does nothing else. The buttons of the title bar still work, and a right c
   `Update to 0.2.0`.
 - The daily check comes 5 s after the start, at most once a day over all windows, also after one that
   failed. A window that stays open looks every hour whether a day has passed.
+
+## Windows
+- The media controls of Windows show the title (or the name of the file), the artist, the album and the cover, and whether it
+  plays. Their buttons do what those of the window do. A file that cannot be played and the empty window are not there.
+- One press of a media key can come both to the window and through these controls. The second within half a second is dropped.
+- A screen reader gets each control with the name of its tooltip, its key, its value and what it can do, the open menu, the list
+  and the sheet of the keys. It hears where the focus goes, and every label that has no control of its own.
+- Always on top is for this window alone and is not remembered. Windows gives it only to a window that is in front: the
+  label says what is true after.
+- `Offer Feather in "Open with"` writes to the registry of this user, and nothing else does. It has a check mark while the
+  entry opens this very program. It never makes Feather the default: Windows lets only the user do that.
 
 ## Limits
 - AC3 and AC4 stay true with all of this: 20 MB empty and with music, also with a cover, 200 ms to start.

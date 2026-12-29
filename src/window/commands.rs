@@ -1,6 +1,7 @@
 //! What the keys and the controls do.
 
-use windows::Win32::Foundation::{LPARAM, LRESULT};
+use windows::Media::SystemMediaTransportControlsButton as Button;
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::SystemServices::{
     APPCOMMAND_MEDIA_NEXTTRACK, APPCOMMAND_MEDIA_PAUSE, APPCOMMAND_MEDIA_PLAY,
     APPCOMMAND_MEDIA_PLAY_PAUSE, APPCOMMAND_MEDIA_PREVIOUSTRACK, APPCOMMAND_MEDIA_STOP,
@@ -9,13 +10,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_ME
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, KEY_LABEL, TOOLTIP_TIMER};
-use crate::frame::Windowed;
+use crate::frame::{self, Windowed};
 use crate::input::{self, Arrows, Command};
 use crate::layout::{self, Kind, MenuKind, Part, SPEEDS};
 use crate::memory::Change;
 use crate::player::Session;
-use crate::playlist::Previous;
-use crate::shell;
+use crate::playlist::{Previous, Repeat};
+use crate::sys;
+use crate::{overlay, paint, shell};
 
 /// How far before the end the End key goes, in seconds.
 const BEFORE_END: f64 = 5.0;
@@ -78,19 +80,50 @@ impl App {
         true
     }
 
+    /// Whether this press of a media key was acted on already. `acts` is whether it would do something.
+    pub(super) fn came_already(&self, command: Command, by_overlay: bool, acts: bool) -> bool {
+        let mut keys = self.media_keys.borrow_mut();
+
+        keys.came_already(command, by_overlay, acts, sys::now())
+    }
+
     pub(super) fn media_key(&self, lparam: LPARAM) -> Option<LRESULT> {
-        let command = match ((lparam.0 >> 16) & 0x0fff) as u32 {
-            key if key == APPCOMMAND_MEDIA_PLAY_PAUSE.0 => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_PLAY.0 && self.is_stopped() => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_PAUSE.0 && !self.is_stopped() => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_STOP.0 && !self.is_stopped() => Command::TogglePlay,
-            key if key == APPCOMMAND_MEDIA_NEXTTRACK.0 => Command::Next,
-            key if key == APPCOMMAND_MEDIA_PREVIOUSTRACK.0 => Command::Previous,
+        let stopped = self.is_stopped();
+        let (command, acts) = match ((lparam.0 >> 16) & 0x0fff) as u32 {
+            key if key == APPCOMMAND_MEDIA_PLAY_PAUSE.0 => (Command::TogglePlay, true),
+            key if key == APPCOMMAND_MEDIA_PLAY.0 => (Command::TogglePlay, stopped),
+            key if key == APPCOMMAND_MEDIA_PAUSE.0 => (Command::TogglePlay, !stopped),
+            key if key == APPCOMMAND_MEDIA_STOP.0 => (Command::TogglePlay, !stopped),
+            key if key == APPCOMMAND_MEDIA_NEXTTRACK.0 => (Command::Next, true),
+            key if key == APPCOMMAND_MEDIA_PREVIOUSTRACK.0 => (Command::Previous, true),
             _ => return None,
         };
-        self.command(command);
+
+        if !self.came_already(command, false, acts) {
+            if !acts {
+                return None;
+            }
+
+            self.command(command);
+        }
 
         Some(LRESULT(1))
+    }
+
+    /// Does what a button of the media controls of Windows says.
+    pub(super) fn overlay_button(&self, wparam: WPARAM) {
+        let stopped = self.is_stopped();
+        let (command, acts) = match overlay::button(wparam) {
+            Button::Play => (Command::TogglePlay, stopped),
+            Button::Pause => (Command::TogglePlay, !stopped),
+            Button::Next => (Command::Next, true),
+            Button::Previous => (Command::Previous, true),
+            _ => return,
+        };
+
+        if !self.came_already(command, true, acts) && acts {
+            self.command(command);
+        }
     }
 
     /// The file waits for the user: it is paused or at its end.
@@ -127,6 +160,11 @@ impl App {
     fn say(&self, text: String, part: Part) {
         self.refresh();
 
+        // A bar that has the focus says itself where it stands.
+        if self.ui.borrow().focus != Some(part) {
+            self.announce(&text);
+        }
+
         if self.playing().0 != Kind::Video
             || self.ui.borrow().shown && self.layout().part(part).is_some()
         {
@@ -144,6 +182,11 @@ impl App {
     /// not to be seen.
     pub(super) fn show_volume(&self) {
         self.refresh();
+
+        if self.ui.borrow().focus != Some(Part::Volume) {
+            self.announce(&self.volume_text());
+        }
+
         let kind = self.playing().0;
         let bar = self.layout().part(Part::Volume).is_some();
         let mut ui = self.ui.borrow_mut();
@@ -278,6 +321,8 @@ impl App {
                 ui.keys = true;
                 ui.menu = None;
                 ui.tooltip = None;
+                drop(ui);
+                self.announce(&paint::keys_text());
             }
             Command::Focus(back) => self.move_focus(back),
             Command::Press => {
@@ -308,6 +353,25 @@ impl App {
             Command::NextSound => self.next_sound(),
             Command::NextSubtitle => self.next_subtitle(),
             Command::Shift(seconds) => self.shift_subtitles(seconds),
+            Command::OnTop => {
+                frame::set_on_top(self.window, !frame::is_on_top(self.window));
+                // Windows takes it only from a window that is in front.
+                let text = match frame::is_on_top(self.window) {
+                    true => "Always on top",
+                    false => "Not on top",
+                };
+                self.label(text.into(), None, KEY_LABEL);
+            }
+            Command::Repeat(repeat) => {
+                self.repeat.set(repeat);
+                let text = match repeat {
+                    Repeat::Off => "Repeat off",
+                    Repeat::File => "Repeat this file",
+                    Repeat::Folder => "Repeat the folder",
+                };
+                self.label(text.into(), None, KEY_LABEL);
+            }
+            Command::NextRepeat => self.command(Command::Repeat(self.repeat.get().next())),
         }
 
         self.refresh();
@@ -350,7 +414,7 @@ impl App {
     }
 
     /// Scrolls the list so that the file at `index` is seen.
-    fn reveal(&self, index: usize) {
+    pub(super) fn reveal(&self, index: usize) {
         if let Some(list) = self.layout().list {
             let count = self.playlist.borrow().files.len();
             let mut ui = self.ui.borrow_mut();

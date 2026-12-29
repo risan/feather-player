@@ -6,6 +6,8 @@ mod input;
 mod layout;
 pub mod media;
 mod memory;
+mod openwith;
+mod overlay;
 mod paint;
 mod player;
 mod playlist;

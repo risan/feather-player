@@ -34,19 +34,30 @@ const KEYS: [[(&str, &str); 7]; 3] = [
         ("F", "Full screen"),
         ("N, P", "Next, previous file"),
         ("L", "Files in this folder"),
-        ("Ctrl O", "Open a file"),
-        ("Ctrl W", "Close the window"),
+        ("Ctrl O, W", "Open a file, close"),
+        ("Ctrl T", "Always on top"),
     ],
     [
         ("T", "Sound and subtitles"),
-        ("S", "Next subtitles"),
-        ("A", "Next sound track"),
+        ("S, A", "Next subtitles, sound"),
+        ("R", "Repeat"),
         ("G, H", "Subtitles earlier, later"),
         ("Backspace", "Normal speed"),
         ("Esc", "Close or leave"),
         ("F1", "These keys"),
     ],
 ];
+
+/// The sheet as text, for a screen reader.
+pub fn keys_text() -> String {
+    let lines: Vec<String> = KEYS
+        .iter()
+        .flatten()
+        .map(|(key, does)| format!("{key}: {does}"))
+        .collect();
+
+    lines.join("\n")
+}
 
 impl Painter {
     pub(super) fn speeds(&self, view: &View, layout: &Layout, highlighted: usize) {
@@ -197,28 +208,24 @@ impl Painter {
             return Ok(None);
         };
         let volume;
-        let (name, key) = match part {
-            Part::Play if playback.stopped => ("Play", "Space"),
-            Part::Play => ("Pause", "Space"),
-            Part::Previous => ("Previous file", "P"),
-            Part::Next => ("Next file", "N"),
-            Part::Mute if view.muted => ("Unmute", "M"),
-            Part::Mute => ("Mute", "M"),
-            Part::Volume => {
+        let on = match part {
+            Part::Play => !playback.stopped,
+            Part::Mute => view.muted,
+            Part::Time => view.time_left,
+            _ => view.full_screen,
+        };
+        let (name, key) = match (part, layout::words(part, on)) {
+            (Part::Volume, (_, key)) => {
                 volume = layout::volume_text(view.volume, view.muted);
-                (volume.as_str(), "\u{2191} \u{2193}")
+                (volume.as_str(), key)
             }
             // Without a length it only says where the file is.
-            Part::Time if playback.duration.is_none() || !layout.length => return Ok(None),
-            Part::Time if view.time_left => ("Show the length", ""),
-            Part::Time => ("Show the time left", ""),
-            Part::Speed => ("Speed", "[ ]"),
-            Part::Files => ("Files in this folder", "L"),
-            Part::Tracks => ("Sound and subtitles", "T"),
-            Part::FullScreen if view.full_screen => ("Leave full screen", "F"),
-            Part::FullScreen => ("Full screen", "F"),
-            Part::Update if !view.update_hint.is_empty() => (view.update_hint, ""),
-            _ => return Ok(None),
+            (Part::Time, _) if playback.duration.is_none() || !layout.length => return Ok(None),
+            (Part::Update, _) if !view.update_hint.is_empty() => (view.update_hint, ""),
+            // These say it themselves.
+            (Part::Seek | Part::Open | Part::Minimize | Part::Maximize | Part::Close, _)
+            | (_, ("", _)) => return Ok(None),
+            (_, words) => words,
         };
         let name_width = self.width(name, &self.formats.small)?;
         let key_width = match key {

@@ -226,6 +226,7 @@
       tell("At the end of a song, the next one starts by itself.");
       await click(wait, ".files");
       await move(wait, [75, 60], 0.6);
+      state.repeat = 0;
       player.go(214 - 1.5);
       await wait(2.5);
     },
@@ -458,7 +459,8 @@
     " ": "plays and pauses", k: "plays and pauses too", ArrowLeft: "goes back 5 seconds", ArrowRight: "goes on 5 seconds",
     ArrowUp: "makes it louder", ArrowDown: "makes it softer", Home: "goes to the start", m: "mutes", f: "fills the screen",
     n: "opens the next file", p: "opens the file before", l: "lists the files of the folder", s: "takes the next subtitles",
-    a: "takes the next sound track", t: "opens the menu of sound and subtitles", g: "shows subtitles earlier",
+    a: "takes the next sound track", t: "opens the menu of sound and subtitles, or keeps the window on top with Ctrl",
+    r: "repeats the file, then the folder", g: "shows subtitles earlier",
     h: "shows subtitles later", ",": "goes back one picture", ".": "goes on one picture", "[": "plays slower", "]": "plays faster",
     Backspace: "plays at normal speed", o: "opens a file, with Ctrl", w: "closes the window, with Ctrl",
     End: "goes to the last 5 seconds", F1: "shows all of these keys",

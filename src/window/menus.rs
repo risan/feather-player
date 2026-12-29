@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 
-use super::{App, KEY_LABEL};
+use super::{App, KEY_LABEL, NOTICE};
 use crate::frame;
 use crate::input::Command;
 use crate::layout::{self, Action, Kind, Layout, Part, Row};
 use crate::memory::Change;
+use crate::openwith;
 use crate::shell::{self, Chosen, MenuState, RecentChoice};
 
 impl App {
@@ -263,7 +264,9 @@ impl App {
             next: layout::usable(Part::Next, &situation),
             list: self.ui.borrow().list,
             full_screen: self.windowed.get().is_some(),
+            on_top: frame::is_on_top(self.window),
             speed: self.speed.get(),
+            repeat: self.repeat.get(),
             tracks: self.rows(),
             delay: self
                 .with_session(|session| session.shared.state().subtitles.offset)
@@ -271,6 +274,7 @@ impl App {
             update: offered.button(),
             can_check: !self.checking.get(),
             daily: self.memory.borrow().updates,
+            open_with: openwith::is_on(),
         };
         {
             let mut ui = self.ui.borrow_mut();
@@ -299,6 +303,15 @@ impl App {
             Some(Chosen::Update) => self.press_update(offered),
             Some(Chosen::CheckForUpdates) => self.check_for_updates(),
             Some(Chosen::CheckDaily) => self.toggle_daily(),
+            Some(Chosen::OpenWith) => {
+                let on = !state.open_with;
+                let text = match (openwith::set(on), on) {
+                    (true, true) => "Feather is in \"Open with\" now",
+                    (true, false) => "Feather left \"Open with\"",
+                    (false, _) => "Windows did not take the change",
+                };
+                self.label(text.into(), None, NOTICE);
+            }
             None => {}
         }
 

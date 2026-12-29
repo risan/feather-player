@@ -18,6 +18,10 @@ const LIBRARIES: [&str; 10] = [
 // The parts of Windows that FFmpeg uses.
 const SYSTEM: [&str; 3] = ["bcrypt", "ole32", "user32"];
 
+// Loaded when they are first used, because most windows never need them: only the process that looks for
+// updates uses the network, and only a screen reader asks for the elements of the window.
+const LATE: [&str; 2] = ["winhttp.dll", "uiautomationcore.dll"];
+
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let ffmpeg = root.join("third_party/ffmpeg-static");
@@ -54,10 +58,13 @@ fn main() {
         println!("cargo:rustc-link-lib={library}");
     }
 
-    // Only the process that looks for updates needs it.
     println!("cargo:rustc-link-lib=delayimp");
-    println!("cargo:rustc-link-arg=/DELAYLOAD:winhttp.dll");
-    // A test that uses no network has nothing to load late.
+
+    for library in LATE {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:{library}");
+    }
+
+    // A test that uses none of them has nothing to load late.
     println!("cargo:rustc-link-arg=/IGNORE:4199");
     // Libraries come from Windows alone. People start a download in the folder where a page may have
     // dropped a file with the name of one.

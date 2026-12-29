@@ -3,11 +3,12 @@
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 
 use super::App;
+use crate::frame;
 use crate::layout::{self, Kind, Layout, MenuKind, Part, Rect, SPEEDS};
 use crate::render::{Drawn, Renderer};
 
 /// The number of a part, as `drive.ps1` knows it.
-fn number(part: Part) -> isize {
+pub(super) fn number(part: Part) -> isize {
     match part {
         Part::Minimize => 1,
         Part::Maximize => 2,
@@ -33,7 +34,12 @@ fn number(part: Part) -> isize {
 
 impl App {
     /// Where a choice of the open menu is, when it is in view.
-    fn choice_rectangle(&self, layout: &Layout, kind: MenuKind, index: usize) -> Option<Rect> {
+    pub(super) fn choice_rectangle(
+        &self,
+        layout: &Layout,
+        kind: MenuKind,
+        index: usize,
+    ) -> Option<Rect> {
         match kind {
             MenuKind::Speed => {
                 let menu = layout.speed_menu()?;
@@ -164,7 +170,9 @@ impl App {
             | isize::from(ui.shown) << 6
             | isize::from(ui.label.is_some()) << 7
             | isize::from(ui.time_left) << 9
-            | isize::from(self.maximized()) << 10;
+            | isize::from(self.maximized()) << 10
+            | isize::from(frame::is_on_top(self.window)) << 11
+            | (self.repeat.get() as isize) << 12;
         let playlist = self.playlist.borrow();
 
         LRESULT(match what.0 {

@@ -273,6 +273,34 @@ pub fn speed_text(speed: f64) -> String {
     format!("{speed}\u{d7}")
 }
 
+/// What a control does, and the key that does the same. `on` is whether it plays, is muted, fills the
+/// screen or shows the time left, for a control that switches this.
+pub fn words(part: Part, on: bool) -> (&'static str, &'static str) {
+    match part {
+        Part::Play if on => ("Pause", "Space"),
+        Part::Play => ("Play", "Space"),
+        Part::Previous => ("Previous file", "P"),
+        Part::Next => ("Next file", "N"),
+        Part::Mute if on => ("Unmute", "M"),
+        Part::Mute => ("Mute", "M"),
+        Part::Volume => ("Volume", "\u{2191} \u{2193}"),
+        Part::Seek => ("Position", "\u{2190} \u{2192}"),
+        Part::Time if on => ("Show the length", ""),
+        Part::Time => ("Show the time left", ""),
+        Part::Speed => ("Speed", "[ ]"),
+        Part::Files | Part::List => ("Files in this folder", "L"),
+        Part::Tracks => ("Sound and subtitles", "T"),
+        Part::FullScreen if on => ("Leave full screen", "F"),
+        Part::FullScreen => ("Full screen", "F"),
+        Part::Open => ("Open file", "Ctrl O"),
+        Part::Minimize => ("Minimize", ""),
+        Part::Maximize if on => ("Restore", ""),
+        Part::Maximize => ("Maximize", ""),
+        Part::Close => ("Close", ""),
+        Part::Update | Part::Choice(_) | Part::Recent(_) => ("", ""),
+    }
+}
+
 pub fn volume_text(volume: f32, muted: bool) -> String {
     match muted {
         true => "Muted".into(),

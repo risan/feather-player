@@ -12,6 +12,7 @@
 - Slice 3 of `../release/brief.md` (`feat/update`) is built: updates. The findings of its external review are fixed or rejected.
 - 0.2.0 is an audit of all of it: less work for the processor, a smaller set of tests, the newest libraries, a sheet of the
   keys, the volume as a number, a check for updates that always answers, a new icon and a new homepage.
+- 0.3.0 adds what Windows sees of Feather: the media controls, screen readers, always on top and "Open with", and repeat.
 
 ## Build and check (Windows toolchain, from PowerShell)
 - A fresh clone: `scripts\build-ffmpeg.ps1` (about 7 minutes with 6 compilers), then `cargo build --release`.
@@ -96,6 +97,16 @@
 - Installed copies trust only `PUBLIC_KEY` in `src/update.rs`. Changing it, the names of the release files,
   the tag `v1.2.3` or the signed comment `feather-player 1.2.3` cuts them off from updates.
 
+- The media controls cost 0.7 to 1 MB while something plays: libraries of Windows and up to 7 of its threads, some of which end
+  after 40 s. They are made with the first file, never for the empty window or the self-test. The cover goes to them as a BMP
+  written straight into their stream, because an encoder would cost more.
+- UI Automation is loaded late and only when a program asks for the elements of the window (`WM_GETOBJECT`). A screen reader
+  adds about 2 MB. Its calls come on the UI thread, also while Feather waits in a call to Windows: `src/window/access.rs`
+  borrows nothing for writing there, and what an element is told to do waits for a message.
+- Windows makes a window topmost only when it is in front, and reports no error otherwise.
+- `scripts\system.ps1` checks all of this from outside in 20 s. It leaves "Open with" out, because that is the registry of the
+  user. `SHAssocEnumHandlers` offered the entry when a test put a registry of its own in place of the user's (2026-12-29).
+
 ## Shape
 - `native/media.c`: demux, packet queues, decode, seek, resample, speed, tags, cover. One thread owns it.
 - `src/player.rs`: the shared state and the decode thread (`Decoder`, one round at a time). `src/audio.rs`: the time keeping thread
@@ -110,7 +121,8 @@
   tracks menu and the right click menus, `window/query.rs` answers `drive.ps1`. `window/ui.rs` holds what
   mouse and keyboard hold, and `Ui::settle` is the one place that drops it when the file, list or size changes. `frame.rs`
   title bar and size, `shell.rs` dialog, drop, menu and Explorer, `playlist.rs` folder order,
-  `folder.rs` the thread that reads folders, `input.rs` keys.
+  `folder.rs` the thread that reads folders, `input.rs` keys. `window/access.rs` is what a screen reader sees,
+  `overlay.rs` the media controls of Windows, `openwith.rs` the entry in "Open with".
 - `src/subtitle.rs`: the parser of SRT, ASS, WebVTT and mov_text (our own, no FFmpeg subtitle
   decoder). `src/tracks.rs`: names of tracks and which one is on. `src/memory.rs`: what is remembered,
   and the thread that writes it. Subtitle files are read on threads of their own.
@@ -136,6 +148,8 @@
 - 0.2.0 on 2026-12-29 (`drive.ps1` 312 of 312, `update.ps1` 98 of 98), with 0.1.0 on the same day in brackets: empty 4.9 MB (4.9),
   MP3 7.1 (7.0), FLAC 6.4 (6.3), big cover 7.5 (7.2), music named MP4 9.1 (9.5), 10,000 names 8.9 (9.1), music after a video 9.0
   (9.1), 1080p 46.3 (46.5), 4K 85.9 (86.1), 1080p on the processor 71.6 (69.5). Start 20 to 31 ms median (24).
+- 0.3.0 on 2026-12-29: empty 4.9 MB, MP3 8.0, FLAC 7.0, big cover 8.3, music named MP4 10.1, 10,000 names 10.1, music after a
+  video 10.0, 1080p 46.5, 4K 88.7. Start 25 to 30 ms median. After a minute an MP3 is at 7.8 MB, with 0.2.0 at 7.2.
 - Processor, share of one core: a moving mouse over music 0.6 to 1.3 % (9 to 14), music 0.6 (0.6 to 0.9), 1080p 1.3 to 2.5 (1.3 to
   1.9), a minimized video 0 to 2.2 (2.2 to 4.4). Context switches with 1080p: 779 a second (1150).
 - 4K jumps by 12 MB from run to run, from 86 to 112, with the DLLs too (77 to 102): the graphics driver keeps up to three

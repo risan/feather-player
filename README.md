@@ -6,7 +6,7 @@
 
 <p align="center">
   A light video and music player for Windows.<br>
-  Plays music in about 7 MB of memory.
+  Plays music in about 8 MB of memory.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 1. **[Download feather-player.exe](https://github.com/risan/feather-player/releases/latest/download/feather-player.exe)** and put it in a folder that you will keep. There is nothing to install.
 2. **Open it** and drop a file or a folder on the window, or press **Ctrl+O**.
-3. To open files with a double click, right click one in Explorer, choose **Open with**, then **Choose another app**, and pick `feather-player.exe`.
+3. To open files with a double click, right click the window and choose **Offer Feather in "Open with"**. Then right click a file in Explorer, choose **Open with**, then **Choose another app**, pick **Feather Player** and press **Always**.
 
 You need 64-bit Windows 10 or 11.
 
@@ -36,7 +36,10 @@ You need 64-bit Windows 10 or 11.
 - **Plays nearly any file** with the decoders of FFmpeg, and lets the graphics card do the work where it can: H.264, HEVC, VP9 and AV1.
 - **Subtitles** in SRT, ASS and WebVTT, inside the file or beside it, with a shift for those that come too soon or too late.
 - **Sound tracks and subtitles** change without a break.
-- **The files of the folder** are the list. Music goes on to the next song by itself.
+- **The files of the folder** are the list. Music goes on to the next song by itself, and a file or the folder can repeat.
+- **Media keys** work while another program is in front, and the media panel of Windows shows the title and the cover.
+- **Always on top**, for a film beside your work.
+- **Screen readers** can read and use every control.
 - **Picks up again** where you stopped in a long film.
 - **Speed** from 0.5 to 2 times, with the voices at their own pitch.
 - **Damaged files** play as far as they can, and a clear message says what is wrong.
@@ -61,6 +64,8 @@ It does not play streams from the web, or the menus of a DVD or Blu-ray. It does
 | T | Menu of sound and subtitles |
 | G, H | Subtitles earlier or later |
 | L | Files in the folder |
+| R | Repeat the file, then the folder, then off |
+| Ctrl+T | Always on top |
 | Ctrl+O | Open a file |
 | Ctrl+W | Close the window |
 | F1 or `?` | Show the keys |
@@ -69,7 +74,8 @@ It does not play streams from the web, or the menus of a DVD or Blu-ray. It does
 
 - **Updates** are looked for once a day by asking GitHub, and nothing else is sent. When there is one, a button appears in the title bar. Feather Player installs it only when you click, and only if it is signed with the key of Feather Player. Turn the check off in the right click menu.
 - **What it remembers** (volume, window, and the last 50 files with their place) is one text file in `%LOCALAPPDATA%\Feather Player`. Nothing leaves your PC.
-- **Memory**, measured on one PC with a GeForce RTX 5070 Ti as the private working set: 5 MB while it waits, 6 to 7 MB for music, 46 MB for 1080p video, and 86 to 112 MB for 4K, which changes from run to run. Most of the memory for video belongs to the graphics driver.
+- **The registry** stays as it is until you choose **Offer Feather in "Open with"**. Choose it again before you delete the program, to take the entry away.
+- **Memory**, measured on one PC with a GeForce RTX 5070 Ti as the private working set: 5 MB while it waits, 7 to 8 MB for music, 46 MB for 1080p video, and 86 to 112 MB for 4K, which changes from run to run. Most of the memory for video belongs to the graphics driver.
 
 ## Build from source
 

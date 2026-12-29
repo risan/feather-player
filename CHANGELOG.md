@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+New:
+- **Media controls of Windows.** The panel that comes with the volume keys shows the title, the artist and the cover. Its buttons and the media keys work while another program is in front.
+- **Screen readers** read every control, menu and file, and hear what changes.
+- **Always on top** with **Ctrl+T** or in the right click menu.
+- **Repeat** the file or the folder with **R** or in the right click menu.
+- **"Open with"**: the right click menu can add Feather Player to that menu of Explorer, and take it away again.
+
 ## 0.2.0
 
 New:
