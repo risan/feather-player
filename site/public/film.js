@@ -1,10 +1,13 @@
-// The film of the demo: a feather comes down over a lake at dusk. Each picture depends only on the
-// time, so the seek bar can go anywhere.
+// The film of the demo: feathers come down over a lake, one a minute, while it gets dark. Each picture
+// depends only on the time, so the seek bar can go anywhere.
 "use strict";
 
 window.film = (() => {
-  const LENGTH = 62;
-  let feather = null;
+  const LENGTH = 480;
+  /** Seconds that one feather takes to fall, land and drift away. */
+  const FALL = 62;
+  /** The drawn feather of each canvas, in its size. */
+  const feathers = new WeakMap();
 
   const hash = (n) => {
     const s = Math.sin(n * 127.1) * 43758.5453;
@@ -49,15 +52,19 @@ window.film = (() => {
     const w = canvas.width;
     const h = canvas.height;
     const t = Math.min(LENGTH, Math.max(0, time));
-    const late = ease(6, 58, t);
+    const late = ease(0, LENGTH, t);
+    const fall = t % FALL;
     const c = Object.fromEntries(Object.keys(DAY).map((key) => [key, mix(DAY[key], NIGHT[key], late)]));
     const water = h * 0.735;
     const drift = t * 0.0075;
 
-    if (!feather || feather.size !== Math.round(w * 0.4)) {
-      const size = Math.round(w * 0.4);
-      feather = { size, picture: makeFeather(size) };
+    const size = Math.round(Math.min(w, h * 1.78) * 0.4);
+
+    if (!feathers.has(canvas) || feathers.get(canvas).size !== size) {
+      feathers.set(canvas, { size, picture: makeFeather(size) });
     }
+
+    const feather = feathers.get(canvas);
 
     const sky = pen.createLinearGradient(0, 0, 0, water);
     sky.addColorStop(0, rgb(c.top));
@@ -150,19 +157,19 @@ window.film = (() => {
       pen.fillRect(sunX + beside * w - long / 2, y, long, Math.max(1, h * 0.0022 * (0.6 + near * 1.6)));
     }
 
-    const at = place(t);
+    const at = place(fall);
     const x = at.x * w;
     const y = at.y * h;
     const rest = 0.785 * h;
 
     // Rings on the water from where it lands.
-    if (t > 51.5) {
+    if (fall > 51.5) {
       for (let i = 0; i < 4; i++) {
-        const age = t - 52.2 - i * 0.9;
+        const age = fall - 52.2 - i * 0.9;
 
         if (age > 0) {
           const wide = w * 0.05 * Math.pow(age, 0.72) + w * 0.05;
-          pen.strokeStyle = `rgba(255,220,176,${0.5 * Math.exp(-age * 0.36)})`;
+          pen.strokeStyle = `rgba(255,220,176,${0.5 * Math.exp(-age * 0.36) * (1 - ease(59, FALL, fall))})`;
           pen.lineWidth = Math.max(1, w * 0.0012);
           pen.beginPath();
           pen.ellipse(x, rest + h * 0.012, wide, wide * 0.16, 0, 0, 7);
@@ -171,9 +178,11 @@ window.film = (() => {
       }
     }
 
+    const gone = ease(59, FALL, fall);
+
     const put = (sink, alpha) => {
       pen.save();
-      pen.globalAlpha = alpha;
+      pen.globalAlpha = alpha * (1 - gone);
       pen.translate(x, sink);
       pen.scale(1, sink > y ? -0.45 : 1);
       pen.rotate(at.angle - 0.22 * (1 - at.afloat));
@@ -204,5 +213,17 @@ window.film = (() => {
     pen.fillRect(0, 0, w, h);
   };
 
-  return { LENGTH, draw };
+  /** Gives a canvas as many pixels as it has on the screen, up to a limit that a slow PC can draw. */
+  const fit = (canvas) => {
+    const scale = Math.min(1.5, devicePixelRatio);
+    const w = Math.round(canvas.clientWidth * scale);
+    const h = Math.round(canvas.clientHeight * scale);
+
+    if (w && (canvas.width !== w || canvas.height !== h)) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  };
+
+  return { LENGTH, FALL, draw, fit };
 })();

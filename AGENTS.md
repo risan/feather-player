@@ -38,4 +38,7 @@ CI runs the format, the lints and the tests that need no films.
 ## Homepage
 `site/public` is served at https://feather.risanb.com by a Cloudflare Worker without a build step. In
 `site`, `npm ci`, then `npm run check` for a dry run and `npm run deploy` to publish. `player.js` draws
-the player and `film.js` its film: keep them like the program. Keep the numbers true to `measure.ps1`.
+the player and `film.js` its film: keep them like the program. `page.js` moves the rest: the tour, the
+memory dots and the keyboard. Keep the numbers true to `measure.ps1`. The icon is `assets/logo.svg`; for
+32 pixels and less, `assets/logo-small.svg`. A new one also goes into both `.ico` files, `favicon.svg`
+and `apple-touch-icon.png`.

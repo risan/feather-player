@@ -1,51 +1,55 @@
-// A drawing of Feather Player that works: the same controls and keys as the program.
+// A drawing of Feather Player that works: the same controls, words and keys as the program. page.js
+// shows its features with it, through `window.player`.
 "use strict";
 
-(() => {
+window.player = (() => {
   const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const big = document.getElementById("feather");
-
-  if (big) {
-    big.append(makeFeather(Math.min(1500, Math.round(big.clientWidth * Math.min(2, devicePixelRatio)))));
-  }
-
   const root = document.getElementById("player");
   const icon = (paths) => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
   const ICONS = {
     play: icon('<path class="solid" d="M7 4.5v15l12-7.5z"/>'),
     pause: icon('<path class="solid" d="M6.5 5h3v14h-3zM14.5 5h3v14h-3z"/>'),
     before: icon('<path class="solid" d="M18 5.5v13L8.5 12z"/><path d="M6 5.5v13"/>'),
-    after: icon('<path class="solid" d="M6 5.5v13l9.500-6.500z"/><path d="M18 5.500v13"/>'),
-    loud: icon('<path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM15.500 9a4.200 4.200 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/>'),
-    mute: icon('<path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM16 9.500l5 5m0-5-5 5"/>'),
-    words: icon('<rect x="3" y="5.500" width="18" height="13" rx="2.500"/><path d="M10.500 10.500a2 2 0 1 0 0 3M17 10.500a2 2 0 1 0 0 3"/>'),
-    list: icon('<path d="M9 6.500h11M9 12h11M9 17.500h11M4.500 6.500h.01M4.500 12h.01M4.500 17.500h.01"/>'),
-    full: icon('<path d="M14 4.500h5.500V10M10 19.500H4.500V14M19.500 4.500l-6.500 6.500M4.500 19.500 11 13"/>'),
+    after: icon('<path class="solid" d="M6 5.5v13l9.5-6.5z"/><path d="M18 5.5v13"/>'),
+    loud: icon('<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>'),
+    mute: icon('<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5m0-5-5 5"/>'),
+    words: icon('<rect x="3" y="5.5" width="18" height="13" rx="2.5"/><path d="M10.5 10.5a2 2 0 1 0 0 3M17 10.5a2 2 0 1 0 0 3"/>'),
+    list: icon('<path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/>'),
+    full: icon('<path d="M14 4.5h5.5V10M10 19.5H4.5V14M19.5 4.5l-6.5 6.5M4.5 19.5 11 13"/>'),
   };
 
+  // The covers of two made-up songs.
+  const RAIN = `<svg viewBox="0 0 120 120" aria-hidden="true"><path fill="#1d2b44" d="M0 0h120v120H0z"/><path fill="#2f4668" d="M0 74 34 52l30 16 24-14 32 20v46H0z"/><path fill="#16203a" d="M0 92h120v28H0z"/><path stroke="#0c1326" stroke-width="2" d="M12 0c20 22 70 26 108 8"/><g fill="#ffb84a"><circle cx="34" cy="26" r="9"/><circle cx="66" cy="31" r="11"/><circle cx="98" cy="25" r="8"/></g><path stroke="#9fc3ea" stroke-opacity=".55" stroke-width="1.5" stroke-linecap="round" d="m20 44-6 16m26-8-6 16m22-20-6 16m28-10-6 16m20-24-6 16m22-4-6 16M28 78l-6 16m36-12-6 16m34-18-6 16"/></svg>`;
+  const HARBOUR = `<svg viewBox="0 0 120 120" aria-hidden="true"><path fill="#f6c89a" d="M0 0h120v120H0z"/><circle cx="82" cy="44" r="16" fill="#fff1d6"/><path fill="#5d93b4" d="M0 66h120v54H0z"/><path fill="#33617f" d="M0 66c20-14 34-14 52 0z"/><path fill="#1c3550" d="M36 82h44l-8 12H45z"/><path fill="#fffaf0" d="M56 36v42H38z"/><path fill="#ffb84a" d="M60 44v34h14z"/><path stroke="#cfe6f3" stroke-width="2" stroke-linecap="round" d="M14 102h22m46 0h24M54 110h20"/></svg>`;
+
+  // In the order of Explorer.
   const FILES = [
+    { name: "01 Rainy Terrace.flac", title: "Rainy Terrace", from: "The Paper Lanterns · Small Hours", kind: "FLAC · 48 kHz · 24-bit", length: 214, cover: RAIN },
+    { name: "02 Quiet Harbour.flac", title: "Quiet Harbour", from: "The Paper Lanterns · Small Hours", kind: "FLAC · 48 kHz · 24-bit", length: 247, cover: HARBOUR },
     { name: "Evening flight.mkv", film: true, length: film.LENGTH },
-    { name: "01 Rainy Terrace.flac", title: "Rainy Terrace", from: "The Paper Lanterns · Small Hours", kind: "FLAC · 48 kHz · 24-bit", length: 214, cover: "linear-gradient(160deg,#24333f,#56707a 55%,#c9b28b)" },
-    { name: "02 Quiet Harbour.flac", title: "Quiet Harbour", from: "The Paper Lanterns · Small Hours", kind: "FLAC · 48 kHz · 24-bit", length: 247, cover: "linear-gradient(165deg,#8db1d6,#58808f 50%,#1f3a2b)" },
   ];
+  const FILM = 2;
+  const EMPTY = { name: "Feather Player", length: 0 };
+
+  // They come again with each feather.
   const WORDS = {
     English: [
-      [0, 13, "Long films go on where you stopped."],
-      [14, 20.500, "This player works.\nPress the space bar, or click the picture."],
-      [21.500, 28, "Drag the bar below,\nor jump 5 seconds with the arrow keys."],
-      [29, 35, "Comma and full stop go one picture back or on."],
-      [36, 42, "S changes the subtitles. L shows the other files."],
-      [43, 49, "The square brackets change the speed."],
-      [53, 60, "And it lands."],
+      [3, 9, "There. Do you see it?"],
+      [10, 16, "It has been falling\nsince we sat down."],
+      [18, 24, "Nobody told it to hurry."],
+      [27, 33, "This player works, by the way.\nPress the space bar."],
+      [35, 41, "Drag the bar below,\nor jump with the arrow keys."],
+      [43, 49, "Wait for it."],
+      [53, 58, "And it lands."],
     ],
     Indonesian: [
-      [0, 13, "Film panjang berlanjut dari tempat Anda berhenti."],
-      [14, 20.500, "Pemutar ini berfungsi.\nTekan spasi, atau klik gambarnya."],
-      [21.500, 28, "Geser bilah di bawah,\natau lompat 5 detik dengan tombol panah."],
-      [29, 35, "Koma dan titik: mundur atau maju satu gambar."],
-      [36, 42, "S mengganti subtitle. L menampilkan berkas lain."],
-      [43, 49, "Kurung siku mengubah kecepatan."],
-      [53, 60, "Dan mendarat."],
+      [3, 9, "Itu dia. Kamu lihat?"],
+      [10, 16, "Dia sudah melayang\nsejak kita duduk."],
+      [18, 24, "Tidak ada yang menyuruhnya buru-buru."],
+      [27, 33, "Omong-omong, pemutar ini berfungsi.\nTekan spasi."],
+      [35, 41, "Geser bilah di bawah,\natau lompat dengan tombol panah."],
+      [43, 49, "Tunggu sebentar."],
+      [53, 58, "Dan mendarat."],
     ],
   };
   const TRACKS = ["Off", ...Object.keys(WORDS)];
@@ -53,12 +57,20 @@
   const FRAME = 1 / 24;
 
   root.innerHTML = `
-    <canvas></canvas>
-    <div class="song" hidden><i></i><div><strong></strong><small></small><small></small></div></div>
-    <div class="words"></div>
+    <div class="view">
+      <canvas></canvas>
+      <div class="song" hidden><i></i><div><strong></strong><small></small><small></small></div></div>
+      <div class="empty" hidden>
+        <p><button type="button" class="open">Open file</button><kbd>Ctrl O</kbd> or drop it here</p>
+        <button type="button" class="recent"><span>Evening flight.mkv</span><em></em></button>
+        <button type="button" class="recent"><span>02 Quiet Harbour.flac</span><em>04:07</em></button>
+        <button type="button" class="recent"><span>01 Rainy Terrace.flac</span><em>03:34</em></button>
+      </div>
+      <div class="words"></div>
+    </div>
     <div class="label" role="status" hidden></div>
     <div class="list" hidden></div>
-    <div class="bar caption"><b></b><i>${icon('<path d="M7 12h10"/>')}</i><i>${icon('<rect x="7" y="7" width="10" height="10" rx="1"/>')}</i><i>${icon('<path d="m7.500 7.500 9 9m0-9-9 9"/>')}</i></div>
+    <div class="bar caption"><b></b><i>${icon('<path d="M7 12h10"/>')}</i><i>${icon('<rect x="7" y="7" width="10" height="10" rx="1"/>')}</i><i>${icon('<path d="m7.5 7.5 9 9m0-9-9 9"/>')}</i></div>
     <div class="bar controls">
       <div class="seek" role="slider" tabindex="0" aria-label="Position" aria-valuemin="0"><span></span><u></u><em hidden></em></div>
       <div class="row">
@@ -69,7 +81,7 @@
         <div class="loud" role="slider" tabindex="0" aria-label="Volume" aria-valuemin="0" aria-valuemax="100"><span></span></div>
         <div class="time"></div>
         <button type="button" class="speed" aria-label="Speed" title="Speed  [ ]" aria-expanded="false"></button>
-        <button type="button" class="cc" aria-label="Subtitles" title="Subtitles  S" aria-expanded="false">${ICONS.words}</button>
+        <button type="button" class="cc" aria-label="Sound and subtitles" title="Sound and subtitles  T" aria-expanded="false">${ICONS.words}</button>
         <button type="button" class="files" aria-label="Files in this folder" title="Files in this folder  L" aria-expanded="false">${ICONS.list}</button>
         <button type="button" class="full" aria-label="Full screen" title="Full screen  F">${ICONS.full}</button>
       </div>
@@ -81,19 +93,28 @@
   const canvas = $("canvas");
   const seek = $(".seek");
   const loud = $(".loud");
-  const state = { file: 0, time: 15, playing: !still, volume: 0.7, muted: false, speed: 1, track: 1, seen: false, active: 0, held: false };
-  const file = () => FILES[state.file];
+  const state = { file: FILM, time: 128, playing: !still, volume: 0.7, muted: false, speed: 1, track: 1, shift: 0, seen: false, active: 0, held: false };
+  /** Where the film stopped, as the empty window says it. */
+  let kept = 312;
+
+  const file = () => FILES[state.file] ?? EMPTY;
   const clock = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const clamp = (v, high) => Math.min(high, Math.max(0, v));
 
+  /** The words on the picture at a time of the film. */
+  const wordsAt = (time, track, shift = 0) => {
+    const at = (time - shift) % film.FALL;
+    return track ? (WORDS[TRACKS[track]].find(([from, to]) => at >= from && at < to)?.[2] ?? "") : "";
+  };
+
   let labelEnd = 0;
-  const say = (text) => {
+  const say = (text, time = 1000) => {
     $(".label").textContent = text;
     $(".label").hidden = false;
     clearTimeout(labelEnd);
     labelEnd = setTimeout(() => {
       $(".label").hidden = true;
-    }, 1000);
+    }, time);
   };
 
   const menuOpen = () => !$(".speeds").hidden || !$(".tracks").hidden;
@@ -108,21 +129,27 @@
   // A finger leaves its hover behind.
   const onControls = matchMedia("(hover: hover)").matches ? ".bar :focus-visible, .row > :hover, .seek:hover" : ".bar :focus-visible";
 
+  const face = (selector, name) => {
+    if ($(selector).dataset.face !== name) {
+      $(selector).dataset.face = name;
+      $(selector).innerHTML = ICONS[name];
+    }
+  };
+
   // Everything but the picture.
   const show = () => {
     const { length, name } = file();
-    const share = (state.time / length) * 100;
-    const word = file().film && state.track ? WORDS[TRACKS[state.track]].find(([from, to]) => state.time >= from && state.time < to) : null;
+    const share = length ? (state.time / length) * 100 : 0;
     const quiet = file().film && state.playing && !menuOpen() && !state.held && performance.now() - state.active > 2000 && !root.querySelector(onControls);
 
     $(".caption b").textContent = name;
-    $(".words").textContent = word ? word[2] : "";
+    $(".words").textContent = file().film ? wordsAt(state.time, state.track, state.shift) : "";
     $(".seek span").style.width = `${share}%`;
     $(".seek u").style.left = `${share}%`;
     seek.setAttribute("aria-valuemax", Math.round(length));
     seek.setAttribute("aria-valuenow", Math.round(state.time));
     seek.setAttribute("aria-valuetext", `${clock(state.time)} of ${clock(length)}`);
-    $(".time").innerHTML = `${clock(state.time)} <span>/ ${clock(length)}</span>`;
+    $(".time").innerHTML = length ? `${clock(state.time)} <span>/ ${clock(length)}</span>` : "";
     $(".loud span").style.width = `${state.muted ? 0 : state.volume * 100}%`;
     loud.setAttribute("aria-valuenow", Math.round(state.volume * 100));
     $(".speed").textContent = `${state.speed}×`;
@@ -130,64 +157,72 @@
     $(".cc").setAttribute("aria-expanded", !$(".tracks").hidden);
     $(".cc").hidden = !file().film;
     $(".files").setAttribute("aria-expanded", !$(".list").hidden);
-    $(".before").disabled = state.file === 0 && state.time < 3;
-    $(".after").disabled = state.file === FILES.length - 1;
-    root.classList.toggle("quiet", quiet);
+    $(".before").disabled = !length || (state.file === 0 && state.time < 3);
+    $(".after").disabled = !length || state.file === FILES.length - 1;
+    root.classList.toggle("quiet", Boolean(quiet));
+    root.classList.toggle("listed", !$(".list").hidden);
+    root.classList.toggle("bare", !length);
+    root.classList.toggle("plain", !file().film);
 
-    const face = state.playing ? "pause" : "play";
-
-    if ($(".play").dataset.face !== face) {
-      $(".play").dataset.face = face;
-      $(".play").innerHTML = ICONS[face];
-      $(".play").setAttribute("aria-label", state.playing ? "Pause" : "Play");
-      $(".play").title = `${state.playing ? "Pause" : "Play"}  Space`;
-    }
-
-    const horn = state.muted || !state.volume ? "mute" : "loud";
-
-    if ($(".mute").dataset.face !== horn) {
-      $(".mute").dataset.face = horn;
-      $(".mute").innerHTML = ICONS[horn];
-    }
+    face(".play", state.playing ? "pause" : "play");
+    $(".play").setAttribute("aria-label", state.playing ? "Pause" : "Play");
+    $(".play").title = `${state.playing ? "Pause" : "Play"}  Space`;
+    face(".mute", state.muted || !state.volume ? "mute" : "loud");
 
     start();
   };
 
   const draw = () => {
     if (file().film) {
-      const scale = Math.min(1.5, devicePixelRatio);
-      const w = Math.round(root.clientWidth * scale);
-      const h = Math.round(root.clientHeight * scale);
-
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
-
+      film.fit(canvas);
       film.draw(canvas, state.time);
     }
   };
 
-  const open = (index) => {
-    state.file = index;
-    state.time = 0;
-    state.playing = true;
-    closeMenus();
-    const song = file();
-    canvas.hidden = !song.film;
-    $(".song").hidden = Boolean(song.film);
+  const view = () => {
+    const now = file();
+    canvas.hidden = !now.film;
+    $(".song").hidden = !now.title;
+    $(".empty").hidden = now !== EMPTY;
 
-    if (!song.film) {
-      $(".song i").style.background = song.cover;
-      $(".song strong").textContent = song.title;
-      $(".song small").textContent = song.from;
-      $(".song small:last-child").textContent = song.kind;
+    if (now.title) {
+      $(".song i").innerHTML = now.cover;
+      $(".song strong").textContent = now.title;
+      $(".song small").textContent = now.from;
+      $(".song small:last-child").textContent = now.kind;
     }
 
+    closeMenus();
     fillList();
     wake();
     draw();
     show();
+  };
+  const leave = () => {
+    if (file().film && state.time > 30) {
+      kept = state.time;
+    }
+  };
+  const open = (index, time = 0) => {
+    leave();
+    state.file = index;
+    state.time = time;
+    state.playing = true;
+    state.shift = 0;
+    view();
+  };
+  const resume = () => {
+    open(FILM, kept);
+    say(`Resumed at ${clock(kept)}  Home: from start`, 4000);
+  };
+  const empty = () => {
+    leave();
+    state.file = -1;
+    state.time = 0;
+    state.playing = false;
+    $(".list").hidden = true;
+    $(".recent em").textContent = `${clock(kept)} of ${clock(film.LENGTH)}`;
+    view();
   };
   const go = (time) => {
     state.time = clamp(time, file().length);
@@ -195,6 +230,10 @@
     show();
   };
   const toggle = () => {
+    if (!file().length) {
+      return;
+    }
+
     if (!state.playing && state.time >= file().length) {
       state.time = 0;
     }
@@ -203,8 +242,10 @@
     show();
   };
   const jump = (by) => {
-    go(state.time + by);
-    say(`${by > 0 ? "+" : "−"}${Math.abs(by)} s  ${clock(state.time)}`);
+    if (file().length) {
+      go(state.time + by);
+      say(`${by > 0 ? "+" : "−"}${Math.abs(by)} s  ${clock(state.time)}`);
+    }
   };
   const setVolume = (to) => {
     state.volume = Math.round(clamp(to, 1) * 100) / 100;
@@ -223,11 +264,19 @@
     fillMenus();
     show();
   };
+  const faster = (by) => setSpeed(SPEEDS[clamp(SPEEDS.indexOf(state.speed) + by, SPEEDS.length - 1)]);
   const setTrack = (track) => {
     state.track = track;
     say(track ? `Subtitles: ${TRACKS[track]}` : "Subtitles off");
     fillMenus();
     show();
+  };
+  const shift = (by) => {
+    if (file().film && state.track) {
+      state.shift = Math.round((state.shift + by) * 10) / 10;
+      say(`Subtitles ${state.shift < 0 ? "−" : "+"}${Math.abs(state.shift).toFixed(1)} s`);
+      show();
+    }
   };
   const step = (by) => {
     state.playing = false;
@@ -270,14 +319,17 @@
     });
     return button;
   };
+  const heading = (text) => {
+    const line = document.createElement("p");
+    line.textContent = text;
+    return line;
+  };
   function fillMenus() {
-    const heading = document.createElement("p");
-    heading.textContent = "Subtitles";
     $(".speeds").replaceChildren(...SPEEDS.map((speed) => choice(`${speed}×`, speed === state.speed, () => setSpeed(speed))));
-    $(".tracks").replaceChildren(heading, ...TRACKS.map((name, i) => choice(name, i === state.track, () => setTrack(i))));
+    $(".tracks").replaceChildren(heading("Subtitles"), ...TRACKS.map((name, i) => choice(name, i === state.track, () => setTrack(i))));
   }
   function fillList() {
-    $(".list").replaceChildren(...FILES.map((entry, i) => {
+    $(".list").replaceChildren(heading(`Evening · ${FILES.length} files`), ...FILES.map((entry, i) => {
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = entry.name;
@@ -324,7 +376,7 @@
   slide(loud, setVolume);
   seek.addEventListener("pointermove", (event) => {
     const share = place(event);
-    $(".seek em").hidden = false;
+    $(".seek em").hidden = !file().length;
     $(".seek em").textContent = clock(share * file().length);
     $(".seek em").style.left = `${Math.min(97, Math.max(3, share * 100))}%`;
   });
@@ -332,14 +384,25 @@
     $(".seek em").hidden = true;
   });
 
-  $(".play").addEventListener("click", toggle);
-  $(".before").addEventListener("click", previous);
-  $(".after").addEventListener("click", next);
-  $(".mute").addEventListener("click", mute);
-  $(".speed").addEventListener("click", () => menu(".speeds"));
-  $(".cc").addEventListener("click", () => menu(".tracks"));
-  $(".files").addEventListener("click", list);
-  $(".full").addEventListener("click", full);
+  const [recentFilm, recentHarbour, recentRain] = root.querySelectorAll(".recent");
+  const clicks = [
+    [$(".play"), toggle],
+    [$(".before"), previous],
+    [$(".after"), next],
+    [$(".mute"), mute],
+    [$(".speed"), () => menu(".speeds")],
+    [$(".cc"), () => menu(".tracks")],
+    [$(".files"), list],
+    [$(".full"), full],
+    [$(".open"), () => open(FILM)],
+    [recentFilm, resume],
+    [recentHarbour, () => open(1)],
+    [recentRain, () => open(0)],
+  ];
+
+  for (const [button, act] of clicks) {
+    button.addEventListener("click", act);
+  }
 
   for (const surface of [canvas, $(".song")]) {
     surface.addEventListener("click", () => {
@@ -358,13 +421,16 @@
     m: mute,
     f: full,
     s: () => setTrack((state.track + 1) % TRACKS.length),
+    t: () => file().film && menu(".tracks"),
+    g: () => shift(-0.1),
+    h: () => shift(0.1),
     l: list,
     n: next,
     p: previous,
     ",": () => step(-1),
     ".": () => step(1),
-    "[": () => setSpeed(SPEEDS[Math.max(0, SPEEDS.indexOf(state.speed) - 1)]),
-    "]": () => setSpeed(SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(state.speed) + 1)]),
+    "[": () => faster(-1),
+    "]": () => faster(1),
     Backspace: () => setSpeed(1),
     Home: () => go(0),
     ArrowLeft: () => jump(-5),
@@ -417,7 +483,8 @@
       if (state.time >= file().length) {
         state.time = file().length;
 
-        if (!file().film && state.file < FILES.length - 1) {
+        // Music goes on with the next song, and a film stops on its last picture.
+        if (file().title && FILES[state.file + 1]?.title) {
           open(state.file + 1);
         } else {
           state.playing = false;
@@ -442,10 +509,12 @@
     start();
   }).observe(root);
   document.addEventListener("visibilitychange", start);
-  new ResizeObserver(draw).observe(root);
+  new ResizeObserver(draw).observe(canvas);
 
   fillMenus();
   fillList();
   wake();
   show();
+
+  return { root, state, FILM, TRACKS, open, empty, go, wake, press: (key) => KEYS[key](), wordsAt, clock };
 })();
