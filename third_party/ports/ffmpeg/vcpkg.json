@@ -1,6 +1,6 @@
 {
   "name": "ffmpeg",
-  "version": "9.1.0.60",
+  "version": "9.1.0.69",
   "description": "The parts of FFmpeg that Feather Player uses",
   "homepage": "https://ffmpeg.org",
   "license": "LGPL-2.1-or-later",
