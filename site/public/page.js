@@ -489,12 +489,17 @@
     ...Object.fromEntries([..."0123456789"].map((digit) => [digit, digit === "0" ? "goes to the start too" : `goes to ${digit}0 % of the file`])),
   };
   const ROWS = [
-    ["F1:1.2", ..."1234567890", "Home:1.5", "End:1.5"],
-    ["Tab:1.5", ..."qwertyuiop[]", "Backspace:1.5:⌫"],
+    ["F1:1.2", ..."1234567890", "Home:1.75", "End:1.4"],
+    ["Tab:1.5", ..."qwertyuiop[]", "Backspace:1.5"],
     ["Caps:1.8", ..."asdfghjkl;'", "Enter:2.2"],
-    ["Shift:2.3", ..."zxcvbnm,./", "ArrowUp:1:↑", "Shift:1.7"],
-    ["Control:1.5:Ctrl", "Meta:1.2:⊞", "Alt:1.2", " :6.3:Space", "Alt:1.2", "ArrowLeft:1:←", "ArrowDown:1:↓", "ArrowRight:1.6:→"],
+    ["Shift:2.3", ..."zxcvbnm,./", "ArrowUp", "Shift:1.7"],
+    ["Control:1.5:Ctrl", "Meta:1.2", "Alt:1.2", " :6.3:Space", "Alt:1.2", "ArrowLeft", "ArrowDown", "ArrowRight:1.6"],
   ];
+  // Drawn, because the font has none of these signs.
+  const SIGNS = {
+    ArrowLeft: "M20 12H4m6-6-6 6 6 6", ArrowRight: "M4 12h16m-6-6 6 6-6 6", ArrowUp: "M12 20V4m-6 6 6-6 6 6", ArrowDown: "M12 4v16m-6-6 6 6 6-6",
+    Backspace: "M21 5H9l-6 7 6 7h12zM12 9.5l5 5m0-5-5 5", Meta: "M4 4h7v7H4zm9 0h7v7h-7zm-9 9h7v7H4zm9 0h7v7h-7z",
+  };
   const caps = new Map();
 
   for (const row of ROWS) {
@@ -503,7 +508,13 @@
     for (const entry of row) {
       const [name, wide = 1, text = name] = entry.length > 1 ? entry.split(":") : [entry];
       const cap = document.createElement("span");
-      cap.textContent = text.length === 1 ? text.toUpperCase() : text;
+
+      if (name in SIGNS) {
+        cap.innerHTML = `<svg class="sign" viewBox="0 0 24 24"><path d="${SIGNS[name]}"/></svg>`;
+      } else {
+        cap.textContent = text.length === 1 ? text.toUpperCase() : text;
+      }
+
       cap.style.flexGrow = wide;
       cap.classList.toggle("used", name in DOES);
       cap.dataset.key = name;
@@ -528,7 +539,7 @@
   const explain = (name) => {
     if (name in DOES) {
       const cap = document.createElement("kbd");
-      cap.textContent = caps.get(name).textContent;
+      cap.innerHTML = caps.get(name).innerHTML;
       $("#does").replaceChildren(cap, ` ${DOES[name]}.`);
     }
   };
@@ -641,7 +652,7 @@
     [".", ".", ".", ",", ","],
     ["ArrowRight", "ArrowRight", "ArrowRight", "ArrowLeft", "ArrowLeft"],
   ];
-  const keySteps = makeSteps(screen, trio);
+  const keySteps = makeSteps(picture, trio);
   /** Marks the keys of a tip, or of none. */
   const mark = (index) => {
     pick(tips, index);
@@ -683,7 +694,7 @@
       pause(true, trio);
     }
 
-    // On a phone, the screen may be above what is seen.
+    // On a phone, the film may be above what is seen.
     screen.scrollIntoView({ block: "nearest" });
     show(index);
   }));
@@ -703,9 +714,9 @@
     return shown.playing;
   }, trio);
   show(0);
-  new ResizeObserver(showScreen).observe(trio);
+  new ResizeObserver(showScreen).observe(picture);
 
-  // The laptop is a picture, so this says to a screen reader what a visitor changed.
+  // The keyboard and its film are a picture, so this says to a screen reader what a visitor changed.
   const heard = document.createElement("p");
   heard.className = "unseen";
   heard.setAttribute("role", "status");
@@ -736,12 +747,12 @@
   });
   board.addEventListener("pointerover", (event) => {
     if (event.pointerType === "mouse") {
-      explain(event.target.dataset.key);
+      explain(event.target.closest("[data-key]")?.dataset.key);
     }
   });
   // A click and not the first touch, which may be the start of a scroll.
   board.addEventListener("click", (event) => {
-    const name = event.target.dataset.key;
+    const name = event.target.closest("[data-key]")?.dataset.key;
 
     if (name in DOES) {
       press(name);
@@ -749,7 +760,7 @@
     }
   });
 
-  screen.addEventListener("dblclick", () => take(() => whole()));
+  $(".win", screen).addEventListener("dblclick", () => take(() => whole()));
 
   // The other keys act once for each press, as in the program.
   const HELD = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "g", "h", "[", "]", ",", "."];
@@ -806,6 +817,63 @@
   });
   addEventListener("keyup", (event) => {
     up(event.key.length === 1 ? event.key.toLowerCase() : event.key);
+  });
+
+  // ---- The strips of film with all features ----
+  // A finger leaves its hover behind.
+  const looked = matchMedia("(hover: hover)").matches ? ":hover, :focus-visible" : ":focus-visible";
+  all(".strip").forEach((strip, index) => {
+    const stock = strip.firstElementChild;
+    const speed = index ? -26 : 26;
+    let at = 0;
+    /** Seconds until it moves on after somebody moved it. */
+    let rest = 0;
+    let held = false;
+
+    // The same film again, so that it has no end.
+    for (const part of [...stock.children]) {
+      const copy = part.cloneNode(true);
+      copy.setAttribute("aria-hidden", "true");
+      stock.append(copy);
+    }
+
+    animate(strip, (time) => {
+      const round = stock.offsetWidth / 2;
+      rest = Math.max(0, rest - time);
+
+      if (held || rest || strip.matches(looked)) {
+        at = strip.scrollLeft;
+        stock.style.translate = "";
+        return;
+      }
+
+      at = (at + speed * time + round) % round;
+      strip.scrollLeft = at;
+      // What is left of a pixel, or a slow strip would move in jerks.
+      stock.style.translate = `${strip.scrollLeft - at}px`;
+    });
+
+    for (const name of ["wheel", "touchstart", "touchmove", "keydown"]) {
+      strip.addEventListener(name, () => {
+        rest = 2;
+      }, { passive: true });
+    }
+
+    // A mouse pulls it, as a finger does by itself.
+    strip.addEventListener("pointerdown", (event) => {
+      if (event.pointerType === "mouse") {
+        held = true;
+        strip.setPointerCapture(event.pointerId);
+      }
+    });
+    strip.addEventListener("pointermove", (event) => {
+      if (held) {
+        strip.scrollLeft -= event.movementX;
+      }
+    });
+    strip.addEventListener("lostpointercapture", () => {
+      held = false;
+    });
   });
 
   // ---- The lake at night ----

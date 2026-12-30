@@ -225,39 +225,54 @@ kbd {
 .tips b { display: block; margin-top: 0.5rem; font-weight: 700; font-size: 1.125rem; line-height: 1.3; }
 .tips b + span { display: block; margin-top: 0.125rem; color: var(--soft); text-wrap: pretty; }
 .caps { display: inline-flex; gap: 0.375rem; }
-.caps kbd { min-width: 2.375rem; color: var(--blue); font-size: 1.0625rem; font-weight: 750; line-height: 2.125rem; box-shadow: 0 0 0 1px #14203a26, 0 3px 0 #a9bad5; transition: transform 70ms, box-shadow 70ms, background 120ms; }
-.tips button:hover kbd { background: var(--pale); }
-.laptop { min-width: 0; }
-.lid { margin-inline: 1.75rem; padding: 0.5rem 0.5rem 0.625rem; border-radius: 1rem 1rem 0 0; background: var(--ink); }
-.deck { padding: 0.75rem 0.75rem 0.625rem; border-radius: 0.375rem 0.375rem 1.25rem 1.25rem; background: #c9d6ea; box-shadow: 0 0.375rem 0 #a9bad5, 0 1.75rem 2rem -1rem #14203a59; }
-.screen { position: relative; scroll-margin-block: 1.5rem; aspect-ratio: 16 / 8.6; border-radius: 0.5rem; overflow: hidden; background: linear-gradient(150deg, #7cc3f2, #cfeafa 70%, #ffe1bd); }
-.screen .win { position: absolute; inset: 7% 9%; border-radius: 0.5rem; overflow: hidden; background: #121110; color: #fff; box-shadow: 0 0.75rem 1.75rem #14203a59; transition: inset 320ms cubic-bezier(0.3, 0, 0.1, 1), border-radius 320ms; }
-.screen.whole .win { inset: 0; border-radius: 0; }
+.caps kbd, .does kbd, .board span { background: #2b2e3b; color: #8a90a6; box-shadow: inset 0 1px 0 #ffffff14, 0 2px 0 #0b0c12; transition: transform 70ms, box-shadow 70ms, background 120ms, color 120ms; }
+.caps kbd, .does kbd, .board .used { background: #3b3f51; color: #fff; }
+.caps kbd { min-width: 2.25rem; padding: 0; font-size: 1.0625rem; font-weight: 700; line-height: 2rem; }
+.sign { width: 1.05em; height: 1.05em; vertical-align: -0.16em; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+/* A film window and a keyboard in one scene. The film can fill all of it, behind the keyboard. */
+.middle { min-width: 0; }
+.screen { --board: 12rem; position: relative; scroll-margin-block: 1.5rem; padding: 52% 1rem 1rem; border-radius: 1rem; overflow: hidden; background: linear-gradient(#8fd0f5, #cfeafa 50%, #ffe1bd); }
+.screen .win { position: absolute; inset: 1.25rem 11% calc(var(--board) + 2.25rem); border-radius: 0.5rem; overflow: hidden; background: #121110; color: #fff; box-shadow: 0 1rem 2rem -0.25rem #14203a80; transition: inset 420ms cubic-bezier(0.3, 0, 0.1, 1), border-radius 420ms; }
 .screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .screen .label { position: absolute; left: 0.75rem; top: 0.75rem; padding: 0.25rem 0.75rem; border-radius: 5px; background: #000c; font-size: 1rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: pre; }
-.screen .words { position: absolute; inset: auto 6% 1.75rem; text-align: center; white-space: pre-line; font-weight: 650; font-size: 1.0625rem; line-height: 1.35; text-shadow: 0 0 2px #000, 0 0 3px #000, 0 1px 3px #000; }
-.screen .line { position: absolute; inset: auto 0.875rem 0.75rem; height: 0.25rem; border-radius: 2px; background: #ffffff66; }
+.screen .words { position: absolute; inset: auto 6% 1.75rem; text-align: center; white-space: pre-line; font-weight: 650; font-size: 1.0625rem; line-height: 1.35; text-shadow: 0 0 2px #000, 0 0 3px #000, 0 1px 3px #000; transition: bottom 420ms cubic-bezier(0.3, 0, 0.1, 1); }
+.screen .line { position: absolute; inset: auto 0.875rem 0.75rem; height: 0.25rem; border-radius: 2px; background: #ffffff66; transition: bottom 420ms cubic-bezier(0.3, 0, 0.1, 1); }
 .screen .line i { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
-.board { display: grid; gap: 0.3125rem; }
-.board div { display: flex; gap: 0.3125rem; }
-.board span { flex: 1 1 0; min-width: 0; display: grid; place-items: center; height: 2.375rem; border-radius: 0.3125rem; background: #eef3fa; color: #8090ae; font-size: 0.75rem; font-weight: 600; box-shadow: 0 3px 0 #a9bad5; overflow: hidden; transition: transform 70ms, box-shadow 70ms, background 120ms; }
-.board .used { cursor: pointer; background: #fff; color: var(--blue); font-size: 0.875rem; font-weight: 750; }
-.tips button[aria-pressed="true"] kbd, .board .used.now { background: var(--peach); color: var(--ink); }
+.screen.whole .win { inset: 0; border-radius: 0; }
+.screen.whole .line { bottom: calc(var(--board) + 1.875rem); }
+.screen.whole .words { bottom: calc(var(--board) + 2.875rem); }
+.board { position: relative; display: grid; gap: 0.25rem; height: var(--board); padding: 0.625rem; border-radius: 0.75rem; background: #171922; box-shadow: inset 0 1px 0 #ffffff24, 0 1rem 1.75rem -0.375rem #0b0c1299; }
+.board div { display: flex; gap: 0.25rem; }
+.board span { flex: 1 1 0; min-width: 0; display: grid; place-items: center; border-radius: 0.3125rem; font-size: 0.6875rem; font-weight: 550; overflow: hidden; }
+.board .used { cursor: pointer; font-size: 0.8125rem; font-weight: 650; }
+.board .used:hover, .tips button:hover kbd { background: #4b5068; }
+.tips button[aria-pressed="true"] kbd, .board .used.now { color: var(--amber); box-shadow: inset 0 0 0 1.5px var(--amber), 0 2px 0 #0b0c12; }
 .tips button kbd.down, .board .used.down { background: var(--amber); color: var(--ink); }
-.caps .down, .board .down { transform: translateY(3px); box-shadow: 0 0 0 1px #14203a26; }
-/* It says what the last key does, where a laptop has its touchpad. */
-.does { align-content: center; width: min(100%, 25rem); min-height: 3.25rem; margin: 0.875rem auto 0; padding: 0.25rem 0.75rem; border-radius: 0.5rem; background: #dbe4f1; text-align: center; font-size: 0.9688rem; line-height: 1.45; text-wrap: balance; }
-.calm { margin-top: 1.5rem; text-align: center; font-size: 1rem; }
+.caps kbd.down, .board .down { transform: translateY(2px); box-shadow: none; }
+.does { min-height: 1.75rem; margin-top: 0.75rem; text-align: center; }
+.calm { margin-top: 0.5rem; text-align: center; font-size: 1rem; }
 
-/* All features, as the credits at the end of a film */
-.credits { padding-block: 4.5rem; background: #121110; color: #f3f1ec; }
-.credits h2 { text-align: center; }
-.credits h3 { display: flex; align-items: center; justify-content: center; gap: 0.625rem; margin-block: 2.25rem 0.625rem; color: var(--amber); font-size: 1.125rem; font-weight: 700; }
-.credits h3 .ic { --tone: #ffb84a4d; }
-.credits dl { display: grid; grid-template-columns: 1fr 1fr; gap: 0.3125rem 1.5rem; line-height: 1.4; }
-.credits dt { text-align: right; font-weight: 650; text-wrap: balance; }
-.credits dd { color: #b9b4aa; }
-.credits :focus-visible { outline-color: var(--amber); }
+/* All features, on two strips of film that pull past each other */
+.films { padding-block: 1rem 5rem; overflow: clip; }
+.films .wide { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.5rem 2rem; }
+.strip { margin-top: 1.25rem; overflow-x: auto; scrollbar-width: none; cursor: grab; user-select: none; -webkit-user-select: none; }
+.strip:active { cursor: grabbing; }
+.strip:focus-visible { outline-offset: -4px; border-radius: 0; }
+/* The holes at both edges move with the film. One frame is as wide as eight of them. */
+.stock { --frame: 15rem; display: flex; width: max-content; padding-block: 1.375rem; background: #15161d; position: relative; }
+.stock::before, .stock::after { content: ""; position: absolute; inset: 0.4375rem 0 auto; height: 0.5rem; background: #fff; mask: linear-gradient(90deg, #0000 25%, #000 0 75%, #0000 0) 0 0 / calc(var(--frame) / 10) 100%; }
+.stock::after { inset: auto 0 0.4375rem; }
+.scenes, .scenes dl { display: flex; }
+.scenes h3, .scenes dl > div { width: calc(var(--frame) - 0.375rem); margin-inline: 0.1875rem; padding: 0.875rem 1rem; border-radius: 0.375rem; background: var(--tint); line-height: 1.35; }
+.scenes h3 { display: flex; flex-direction: column; justify-content: space-between; gap: 0.75rem; width: calc(var(--frame) * 0.7 - 0.375rem); background: var(--tone); font: 800 1.25rem/1.1 var(--display); letter-spacing: -0.03em; }
+.scenes h3 .ic { width: 2rem; height: 2rem; --tone: #fff; }
+.scenes dt { font-weight: 700; }
+.scenes dd { margin-top: 0.125rem; font-size: 0.9688rem; }
+.scenes dd::first-letter { text-transform: uppercase; }
+.strip:nth-child(2) .scenes:nth-child(odd) { --tint: #d9eefb; --tone: #6db7ee; }
+.strip:nth-child(2) .scenes:nth-child(even) { --tint: #ffe3dd; --tone: #ff9c8b; }
+.strip:nth-child(3) .scenes:nth-child(odd) { --tint: #ffebd0; --tone: #ffb84a; }
+.strip:nth-child(3) .scenes:nth-child(even) { --tint: #e6e5fa; --tone: #aeacf0; }
 
 /* Questions */
 .asked { padding-block: 4rem; background: var(--pale); }
@@ -297,8 +312,9 @@ footer :focus-visible { outline-color: #fff; }
   .spot { grid-template-columns: 1fr; }
   .uses { grid-template-columns: repeat(4, minmax(0, 8rem)); margin-inline: -0.75rem; }
   .trio { grid-template-columns: 1fr 1fr; gap: 2rem; align-items: start; }
-  .laptop { grid-column: 1 / -1; order: -1; width: min(100%, 40rem); margin-inline: auto; }
+  .middle { grid-column: 1 / -1; order: -1; width: min(100%, 40rem); margin-inline: auto; }
   .tips:first-child button { text-align: left; }
+  .calm { margin-top: 1.5rem; }
   .facts { grid-template-columns: 1fr 1fr; }
   .asked > div { grid-template-columns: 1fr; }
 }
@@ -326,17 +342,19 @@ footer :focus-visible { outline-color: #fff; }
   .tips { align-content: start; }
   .tips b { font-size: 1rem; }
   .tips b + span { font-size: 0.9375rem; }
-  .lid { margin-inline: 0.75rem; padding: 0.3125rem 0.3125rem 0.375rem; border-radius: 0.625rem 0.625rem 0 0; }
+  .screen { --board: 11rem; padding: 56% 0.5rem 0.5rem; border-radius: 0.75rem; }
+  .screen .win { inset: 0.875rem 9% calc(var(--board) + 1.375rem); }
   .screen .words { font-size: 0.8125rem; bottom: 1.25rem; }
   .screen .label { font-size: 0.8125rem; left: 0.5rem; top: 0.5rem; }
-  .deck { padding: 0.375rem; border-radius: 0.25rem 0.25rem 0.75rem 0.75rem; }
-  .does { min-height: 3rem; margin-top: 0.5rem; font-size: 0.875rem; }
-  .credits { padding-block: 3.5rem; }
-  .credits dl { grid-template-columns: 2fr 3fr; gap: 0.5rem 0.875rem; font-size: 0.9375rem; line-height: 1.35; }
-  .board { gap: 0.1875rem; }
+  .screen.whole .line { bottom: calc(var(--board) + 1.125rem); }
+  .screen.whole .words { bottom: calc(var(--board) + 1.875rem); }
+  .board { gap: 0.1875rem; padding: 0.375rem; border-radius: 0.5rem; }
   .board div { gap: 0.1875rem; }
-  .board span { height: 2rem; font-size: 0; border-radius: 0.1875rem; box-shadow: 0 2px 0 #a9bad5; }
+  .board span { font-size: 0; border-radius: 0.1875rem; }
   .board .used { font-size: 0.6875rem; }
+  .does { min-height: 3.1em; font-size: 0.9375rem; }
+  .films { padding-bottom: 3.5rem; }
+  .stock { --frame: 13.5rem; }
   .last { padding-block: 4rem 9rem; }
 }
 @media (max-width: 22.5rem) {
@@ -348,7 +366,7 @@ footer :focus-visible { outline-color: #fff; }
 /* A small phone with large letters. */
 @media (max-width: 17rem) {
   .chapters, .uses, .trio { grid-template-columns: 1fr 1fr; }
-  .deck { padding: 4px; }
+  .board { padding: 4px; }
   .board, .board div { gap: 2px; }
 }
 @media (prefers-reduced-motion: reduce) {
