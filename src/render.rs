@@ -22,8 +22,9 @@ use windows::core::{Interface, Result};
 
 use crate::layout::{self, Kind, Rect, Shape};
 use crate::media::Picture;
-use crate::paint::{Painter, Playback, Report, Scene, View};
+use crate::paint::{Film, Painter, Playback, Report, Scene, View};
 use crate::player::{Clock, Shared, Shown, State};
+use crate::snapshot;
 use crate::sys::{self, Event, SECOND, Timer};
 use crate::video::{Blitter, Gpu};
 
@@ -65,6 +66,8 @@ struct Control {
     generation: u64,
     view: Arc<View>,
     redraw: bool,
+    /// The picture that shows is to be saved, with this as the name of its film.
+    save: Option<String>,
     drawn: Drawn,
 }
 
@@ -112,6 +115,7 @@ impl Renderer {
                 // No view of a window is like this one, so the first starts the drawing.
                 view: Arc::default(),
                 redraw: false,
+                save: None,
                 drawn: Drawn::default(),
             }),
             wake,
@@ -170,6 +174,12 @@ impl Renderer {
         control.size = size;
         control.dpi = dpi;
         drop(control);
+        self.link.wake.set();
+    }
+
+    /// Saves the picture that shows. The notice of its file says how that went.
+    pub fn save_picture(&self, film: String) {
+        self.link.control().save = Some(film);
         self.link.wake.set();
     }
 
@@ -236,6 +246,7 @@ fn playback(state: &State) -> Playback {
         tags: state.tags.clone(),
         cover: state.cover.clone(),
         said: state.said(),
+        chapters: state.chapters.clone(),
         tracks: has_tracks(state),
     }
 }
@@ -388,16 +399,20 @@ impl<'a> Screen<'a> {
             };
             let at = blitter.draw(&self.gpu.context, picture, &back_buffer, self.size, area)?;
             let dips = |value: i32| value as f32 * 96.0 / dpi;
-            drawn = Some(Rect::new(
-                dips(at.left),
-                dips(at.top),
-                dips(at.right - at.left),
-                dips(at.bottom - at.top),
-            ));
+            let (_, _, width, height) = picture.visible();
+            drawn = Some(Film {
+                area: Rect::new(
+                    dips(at.left),
+                    dips(at.top),
+                    dips(at.right - at.left),
+                    dips(at.bottom - at.top),
+                ),
+                pixels: (width, height),
+            });
         }
 
         let mut report = Report {
-            picture: drawn.unwrap_or_default(),
+            picture: drawn.map(|film| film.area).unwrap_or_default(),
             ..Report::default()
         };
 
@@ -775,10 +790,12 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
     let mut alpha = 0.0;
     let mut faded = sys::now();
     let mut awake = EXECUTION_STATE(0);
+    let mut saver = snapshot::Saver::default();
 
     while !link.quit.load(Ordering::Relaxed) {
         let mut dirty = false;
         let hidden;
+        let save;
 
         {
             let mut control = link.control();
@@ -800,6 +817,7 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
 
             dirty |= std::mem::take(&mut control.redraw) || control.dpi != dpi;
             dpi = control.dpi;
+            save = control.save.take();
             hidden = control.size.0 == 0 || control.size.1 == 0;
 
             if control.size != size && !hidden {
@@ -808,6 +826,12 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
                 screen.resize(size)?;
                 dirty = true;
             }
+        }
+
+        if let Some(film) = save
+            && let (Some(picture), Some(shared)) = (&playing.picture, &playing.shared)
+        {
+            saver.save(&target.gpu, picture, &film, shared);
         }
 
         let looked = sys::now();

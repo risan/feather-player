@@ -1,4 +1,5 @@
 //! Text subtitles: SRT, ASS/SSA and WebVTT, from a file or from the packets of one, and mov_text.
+//! Picture subtitles come decoded, and are kept here too.
 //! All of it is untrusted. Only text and italics come out, and every length has a bound.
 
 use std::borrow::Cow;
@@ -33,11 +34,37 @@ const SAME_START: usize = 32;
 const STACK: usize = 4;
 
 /// What one cue says, with its line breaks.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Text {
     pub text: String,
     /// The parts in italics, counted in UTF-16 units, as DirectWrite counts.
     pub italic: Vec<Range<u32>>,
+    /// What a picture subtitle shows instead of text.
+    pub image: Option<Image>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Image {
+    /// The size of the screen that the parts have their places on.
+    pub screen: (u32, u32),
+    pub parts: Vec<ImagePart>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImagePart {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    /// A number of `colours` for each pixel, which takes a quarter of the memory of its colour.
+    pub pixels: Vec<u8>,
+    /// Blue, green, red and alpha, the first three already times the alpha. 256 of them.
+    pub colours: Vec<[u8; 4]>,
+}
+
+/// Whether FFmpeg's codec of this name makes pictures.
+pub fn is_picture(codec: &str) -> bool {
+    ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].contains(&codec)
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +146,7 @@ impl Builder {
         (!self.text.is_empty()).then_some(Text {
             text: self.text,
             italic: self.italic,
+            image: None,
         })
     }
 }
@@ -567,6 +595,9 @@ impl Cues {
             + 2 * size_of::<usize>()
             + text.text.capacity()
             + text.italic.capacity() * size_of::<Range<u32>>()
+            + text.image.iter().flat_map(|image| &image.parts).fold(0, |all, part| {
+                all + size_of::<ImagePart>() + part.pixels.len() + size_of_val(&part.colours[..])
+            })
     }
 
     /// Takes a cue of a file, unless there is no room for it.
@@ -580,7 +611,76 @@ impl Cues {
     /// read again when playback goes back to them.
     pub fn add_streamed(&mut self, start: f64, end: f64, text: Text, position: f64, bytes: usize) {
         self.insert(start, end, text);
+        self.make_room(position, bytes);
+    }
 
+    /// Takes what a picture subtitle shows from `start` on. Each one takes the place of the one
+    /// before, and one without parts only ends that. An `end` of infinity waits for the next one.
+    pub fn show(&mut self, start: f64, end: f64, text: Text, position: f64, bytes: usize) {
+        if !start.is_finite() || end <= start {
+            return;
+        }
+
+        let at = self.list.partition_point(|cue| cue.start < start);
+
+        if let Some(before) = at.checked_sub(1).map(|before| &mut self.list[before])
+            && before.end >= start
+        {
+            // The same again, for a player that starts here.
+            if *before.text == text {
+                before.end = end;
+                return;
+            }
+
+            before.end = start;
+            self.longest = self.longest.max(start - before.start);
+        }
+
+        if self.list.get(at).is_some_and(|cue| cue.start == start) {
+            // Read before, with an end that is known by now.
+            if *self.list[at].text == text {
+                return;
+            }
+
+            let gone = self.list.remove(at);
+            self.bytes -= Self::cost(&gone.text);
+        }
+
+        if text
+            .image
+            .as_ref()
+            .is_none_or(|image| image.parts.is_empty())
+        {
+            return;
+        }
+
+        if end.is_finite() {
+            self.longest = self.longest.max(end - start);
+        }
+
+        self.bytes += Self::cost(&text);
+        let text = Arc::new(text);
+        self.list.insert(at, Cue { start, end, text });
+        self.make_room(position, bytes);
+    }
+
+    /// Playback leaves `from` for `target`, and reads on from there. A picture whose end was not read
+    /// yet stays only when `target` is where it shows.
+    pub fn leave(&mut self, from: f64, target: f64) {
+        let mut gone = 0;
+        self.list.retain(|cue| {
+            let stays = cue.end.is_finite() || (cue.start <= target && target <= from);
+
+            if !stays {
+                gone += Self::cost(&cue.text);
+            }
+
+            stays
+        });
+        self.bytes -= gone;
+    }
+
+    fn make_room(&mut self, position: f64, bytes: usize) {
         while (self.list.len() > CUES || self.bytes > bytes) && self.list.len() > 1 {
             let last = self.list.len() - 1;
             let first_is_further = position - self.list[0].start > self.list[last].start - position;
@@ -635,7 +735,7 @@ impl Cues {
         let mut shown: Vec<Arc<Text>> = self.list[..started]
             .iter()
             .rev()
-            .take_while(|cue| cue.start >= time - self.longest)
+            .take_while(|cue| cue.end.is_infinite() || cue.start >= time - self.longest)
             .filter(|cue| cue.end > time)
             .take(STACK)
             .map(|cue| cue.text.clone())
@@ -818,7 +918,7 @@ mod tests {
     fn words(text: &str) -> Text {
         Text {
             text: text.into(),
-            italic: Vec::new(),
+            ..Text::default()
         }
     }
 
@@ -890,6 +990,102 @@ mod tests {
 
         cues.add_streamed(30.0, 31.0, words("alone"), 30.0, 0);
         assert_eq!(cues.list().len(), 1);
+    }
+
+    /// A picture of one row of `width` pixels, or none.
+    fn picture(width: u32) -> Text {
+        let part = ImagePart {
+            left: 0,
+            top: 0,
+            width,
+            height: 1,
+            pixels: vec![1; width as usize],
+            colours: vec![[0; 4]; 256],
+        };
+        let parts = Vec::from_iter((width > 0).then_some(part));
+
+        Text {
+            image: Some(Image {
+                screen: (1920, 1080),
+                parts,
+            }),
+            ..Text::default()
+        }
+    }
+
+    /// The width of the picture that shows, and 0 for none.
+    fn width(cues: &Cues, time: f64) -> u32 {
+        let shown = cues.at(time);
+        assert!(shown.len() < 2);
+
+        shown
+            .first()
+            .map_or(0, |text| text.image.as_ref().unwrap().parts[0].width)
+    }
+
+    #[test]
+    fn a_picture_shows_until_the_next_one() {
+        let mut cues = Cues::default();
+        let show = |cues: &mut Cues, start: f64, width: u32| {
+            cues.show(start, f64::INFINITY, picture(width), start, BYTES);
+        };
+
+        show(&mut cues, 1.0, 10);
+        assert_eq!((width(&cues, 0.9), width(&cues, 500.0)), (0, 10));
+        // The same again changes nothing.
+        show(&mut cues, 2.0, 10);
+        assert_eq!(cues.list().len(), 1);
+        show(&mut cues, 3.0, 20);
+        show(&mut cues, 4.0, 0);
+        assert_eq!((width(&cues, 2.9), width(&cues, 3.0)), (10, 20));
+        assert_eq!(width(&cues, 4.0), 0);
+
+        // Read again after a seek back: each keeps its end.
+        show(&mut cues, 1.0, 10);
+        assert_eq!((width(&cues, 2.9), width(&cues, 3.5)), (10, 20));
+        show(&mut cues, 3.0, 20);
+        assert_eq!((width(&cues, 3.5), width(&cues, 4.5)), (20, 0));
+
+        // One that says its own end.
+        cues.show(6.0, 7.0, picture(30), 6.0, BYTES);
+        assert_eq!((width(&cues, 6.5), width(&cues, 7.5)), (30, 0));
+    }
+
+    #[test]
+    fn a_picture_without_an_end_does_not_stay_after_a_jump() {
+        let open = || {
+            let mut cues = Cues::default();
+            cues.show(1.0, 2.0, picture(5), 1.0, BYTES);
+            cues.show(10.0, f64::INFINITY, picture(10), 10.0, BYTES);
+
+            cues
+        };
+
+        // Another speed or sound track goes to where it plays already.
+        let mut cues = open();
+        cues.leave(12.0, 12.0);
+        assert_eq!(width(&cues, 12.0), 10);
+
+        for target in [5.0, 60.0] {
+            let mut cues = open();
+            cues.leave(12.0, target);
+            assert_eq!((width(&cues, 12.0), width(&cues, 1.5)), (0, 5));
+            assert_eq!(cues.bytes, Cues::cost(&picture(5)));
+        }
+    }
+
+    #[test]
+    fn pictures_over_a_limit_drop_what_is_furthest_from_where_it_plays() {
+        let mut cues = Cues::default();
+        let room = Cues::cost(&picture(5000)) * 3;
+
+        for second in 0..50 {
+            let start = f64::from(second);
+            cues.show(start, start + 0.5, picture(5000), start, room);
+        }
+
+        assert_eq!((cues.list().len(), width(&cues, 49.1)), (3, 5000));
+        assert!(cues.bytes <= room);
     }
 
     #[test]

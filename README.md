@@ -34,8 +34,10 @@ You need 64-bit Windows 10 or 11.
 ## What it does
 
 - **Plays nearly any file** with the decoders of FFmpeg, and lets the graphics card do the work where it can: H.264, HEVC, VP9 and AV1.
-- **Subtitles** in SRT, ASS and WebVTT, inside the file or beside it, with a shift for those that come too soon or too late.
-- **Sound tracks and subtitles** change without a break.
+- **Subtitles** in SRT, ASS and WebVTT, inside the file or beside it, with a shift for those that come too soon or too late. Those that are pictures, as on a Blu-ray or a DVD, show too.
+- **Chapters** are marked on the seek bar, with their names.
+- **Sound tracks and subtitles** change without a break. Sound that is late, as with some wireless headphones, can be moved.
+- **Saves the picture** that shows as a PNG file.
 - **The files of the folder** are the list. Music goes on to the next song by itself, and a file or the folder can repeat.
 - **Media keys** work while another program is in front, and the media panel of Windows shows the title and the cover.
 - **Always on top**, for a film beside your work.
@@ -45,7 +47,7 @@ You need 64-bit Windows 10 or 11.
 - **Speed** from 0.5 to 2 times, with the voices at their own pitch.
 - **Damaged files** play as far as they can, and a clear message says what is wrong.
 
-It does not play live streams or playlists from the web, or the menus of a DVD or Blu-ray. It does not show picture subtitles or the styles of ASS yet.
+It does not play live streams or playlists from the web, or the menus of a DVD or Blu-ray. It does not show the styles of ASS yet.
 
 ## Keys
 
@@ -58,14 +60,15 @@ It does not play live streams or playlists from the web, or the menus of a DVD o
 | Up, Down, or the wheel | Volume |
 | M | Mute |
 | F, F11 or a double click | Full screen |
-| N, P | Next and previous file |
+| N, P | Next and previous file (with Shift: chapter) |
 | `,` `.` | One picture back or on (pauses first) |
 | `[` `]` | Slower or faster (Backspace: normal) |
 | S, A | Next subtitles, next sound track |
 | T | Menu of sound and subtitles |
-| G, H | Subtitles earlier or later |
+| G, H | Subtitles earlier or later (with Shift: the sound) |
 | L | Files in the folder |
 | R | Repeat the file, then the folder, then off |
+| Ctrl+S | Save the picture in `Pictures\Feather Player` |
 | Ctrl+T | Always on top |
 | Ctrl+O | Open a file |
 | Ctrl+V | Play the copied link |

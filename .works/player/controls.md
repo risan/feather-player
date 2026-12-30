@@ -44,15 +44,16 @@ button that does nothing is worse than no button.
 ## Picture
 - Click: play or pause, at once. Double click: full screen, and the first click is undone.
 - Dragging the picture moves the window. Right click opens a menu at the mouse with every command and its
-  key: Open, Play, Previous, Next, Speed, Repeat, Files, Full screen, Always on top, Show in Explorer, Keys. The subtitles
+  key: Open, Play, Previous, Next, Speed, Repeat, Chapters, Files, Full screen, Save the picture, Always on top, Show in Explorer, Keys. The subtitles
   submenu ends with `Earlier by 0.1 s`, `Later by 0.1 s` and, when they are moved, `Reset the delay of +0.3 s`.
+  The sound submenu of a film ends the same way, in steps of 0.05 s.
 
 ## Keys
 Space or K play, Left / Right 5 s, Ctrl Left / Right 60 s, Home start, End
 5 s before the end, 0 to 9 that tenth of the file (without a modifier), Up / Down volume, M mute, F or
 F11 or Alt Enter full screen, Esc closes a menu, then the list, then full screen, N or Page Down next, P or
 Page Up previous, `[` `]` speed, Backspace normal speed, `,` `.` one picture back or on, which pauses a
-video that plays, L list, R repeat (file, folder, off), Ctrl T always on top, Ctrl O open, Ctrl W or Ctrl Q close, F1 or `?` the sheet of the keys, media keys of the keyboard. Tab and Shift
+video that plays, L list, R repeat (file, folder, off), Shift N and Shift P next and previous chapter, Shift G and Shift H the sound of a film earlier and later, Ctrl S save the picture, Ctrl T always on top, Ctrl O open, Ctrl W or Ctrl Q close, F1 or `?` the sheet of the keys, media keys of the keyboard. Tab and Shift
 Tab move the focus with a visible ring; Space or Enter presses it; arrows move in menus, the list and
 the bars. Without focus the arrows mean seek and volume.
 

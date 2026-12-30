@@ -11,6 +11,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -- --test-threads=2     # needs media/, made by scripts/make-media.sh in WSL
 scripts\drive.ps1                           # every control, about 7 minutes, on a quiet PC
+scripts\film.ps1                            # picture subtitles, chapters, moved sound, saved pictures, 1 minute
 scripts\system.ps1                          # media controls, screen reader, on top, repeat, 20 seconds
 scripts\update.ps1                          # an update from one build to the next, with a local server
 scripts\measure.ps1                         # memory and start time, on a quiet PC

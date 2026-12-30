@@ -66,6 +66,7 @@ fn codec_text(codec: &str) -> String {
         "mov_text" => "Text".into(),
         "hdmv_pgs_subtitle" => "PGS".into(),
         "dvd_subtitle" => "DVD".into(),
+        "dvb_subtitle" => "DVB".into(),
         "eac3" => "E-AC-3".into(),
         "ac3" => "AC-3".into(),
         codec if codec.starts_with("pcm_") => "PCM".into(),
@@ -258,7 +259,7 @@ pub struct Subtitle {
     pub source: Source,
     pub described: Described,
     pub name: String,
-    /// Text, which Feather can show.
+    /// Feather can show it.
     pub supported: bool,
     /// Flagged as forced or as the default.
     pub flagged: bool,
@@ -275,6 +276,14 @@ impl Subtitle {
             supported,
             flagged,
             cues: Cues::default(),
+        }
+    }
+
+    /// The stream that is read only while it is on, for pictures take more memory than text.
+    fn picture_stream(&self) -> Option<i32> {
+        match self.source {
+            Source::Stream(stream) if subtitle::is_picture(&self.described.codec) => Some(stream),
+            _ => None,
         }
     }
 }
@@ -313,6 +322,31 @@ impl Subtitles {
         self.list.get(self.on?)
     }
 
+    /// The stream of picture subtitles that is on.
+    pub fn picture_stream(&self) -> Option<i32> {
+        self.shown()?.picture_stream()
+    }
+
+    /// This stream has no decoder that can show it.
+    pub fn refuse(&mut self, stream: i32) {
+        if let Some(index) = self.find(&Source::Stream(stream)) {
+            self.list[index].supported = false;
+
+            if self.on == Some(index) {
+                self.on = None;
+            }
+        }
+    }
+
+    /// Playback goes from one time of the file to another.
+    pub fn leave(&mut self, from: f64, target: f64) {
+        for subtitle in &mut self.list {
+            subtitle
+                .cues
+                .leave(from - self.offset, target - self.offset);
+        }
+    }
+
     /// Turns on what a file opens with, unless the user chose since. `searched` says that the files
     /// beside the video are all there.
     pub fn start(&mut self, searched: bool) {
@@ -345,8 +379,8 @@ impl Subtitles {
         }
     }
 
-    /// What is on can be shown. A choice of the user is remembered now, and the files that are off
-    /// give up their cues, to be read again when they are chosen.
+    /// What is on can be shown. A choice of the user is remembered now, and the files and the pictures
+    /// that are off give up their cues, to be read again when they are chosen.
     fn confirm(&mut self) {
         self.kept = self.on;
 
@@ -359,7 +393,10 @@ impl Subtitles {
         }
 
         for (index, subtitle) in self.list.iter_mut().enumerate() {
-            if Some(index) != self.on && matches!(subtitle.source, Source::File(_)) {
+            let read_again =
+                matches!(subtitle.source, Source::File(_)) || subtitle.picture_stream().is_some();
+
+            if Some(index) != self.on && read_again {
                 subtitle.cues = Cues::default();
             }
         }
@@ -427,13 +464,22 @@ impl Subtitles {
         let streams = self
             .list
             .iter()
-            .filter(|one| one.supported && matches!(one.source, Source::Stream(_)))
+            .filter(|one| {
+                one.supported
+                    && matches!(one.source, Source::Stream(_))
+                    && one.picture_stream().is_none()
+            })
             .count();
         let bytes = subtitle::BYTES.min(STREAM_BYTES / streams.max(1));
 
         if let Some(index) = self.find(&Source::Stream(stream)) {
             let cues = &mut self.list[index].cues;
-            cues.add_streamed(start, end, text, position, bytes);
+
+            if text.image.is_none() {
+                cues.add_streamed(start, end, text, position, bytes);
+            } else if self.on == Some(index) {
+                cues.show(start, end, text, position, subtitle::BYTES);
+            }
         }
     }
 
@@ -502,6 +548,7 @@ pub fn beside(video: &str, candidate: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subtitle::{Image, ImagePart};
 
     fn track(language: &str, title: &str, codec: &str, channels: i32) -> Described {
         Described {
@@ -553,9 +600,9 @@ mod tests {
         assert_eq!(named(&by_nothing), ["German", "German 2"]);
     }
 
-    /// A subtitle stream, which is text unless it is PGS.
+    /// A subtitle stream, which Feather knows unless it is teletext.
     fn stream(number: i32, language: &str, codec: &str, flagged: bool) -> Subtitle {
-        let supported = codec != "hdmv_pgs_subtitle";
+        let supported = codec != "dvb_teletext";
         let described = track(language, "", codec, 0);
 
         Subtitle::new(Source::Stream(number), described, supported, flagged)
@@ -566,7 +613,7 @@ mod tests {
         let mut subtitles = Subtitles::default();
         subtitles.add([
             stream(2, "eng", "subrip", false),
-            stream(3, "eng", "hdmv_pgs_subtitle", false),
+            stream(3, "eng", "dvb_teletext", false),
             stream(4, "ind", "subrip", true),
         ]);
         assert_eq!(subtitles.list[0].name, "English SRT");
@@ -582,7 +629,7 @@ mod tests {
         subtitles.choose(subtitles.next());
         assert_eq!(subtitles.next(), Some(2));
 
-        // A picture subtitle cannot be chosen, and a late search changes nothing that the user did.
+        // Teletext cannot be chosen, and a late search changes nothing that the user did.
         subtitles.choose(Some(1));
         subtitles.start(true);
         assert_eq!((subtitles.on, subtitles.asked), (Some(0), 2));
@@ -701,7 +748,7 @@ mod tests {
                 let second = f64::from(second);
                 let text = Text {
                     text: words.clone(),
-                    italic: Vec::new(),
+                    ..Text::default()
                 };
                 subtitles.hear(stream, second, second + 1.0, text, second);
             }
@@ -710,6 +757,49 @@ mod tests {
         let all: usize = subtitles.list.iter().map(|one| one.cues.bytes()).sum();
         assert!(all <= STREAM_BYTES, "{all}");
         assert!(all > STREAM_BYTES / 2, "{all}");
+    }
+
+    #[test]
+    fn a_picture_track_is_read_only_while_it_is_on() {
+        let picture = |start: f64| Text {
+            image: Some(Image {
+                screen: (1920, 1080),
+                parts: vec![ImagePart {
+                    left: 0,
+                    top: 0,
+                    width: 1,
+                    height: 1,
+                    pixels: vec![start as u8],
+                    colours: vec![[0; 4]; 256],
+                }],
+            }),
+            ..Text::default()
+        };
+        let mut subtitles = Subtitles::default();
+        subtitles.add([
+            stream(2, "eng", "subrip", false),
+            stream(3, "eng", "hdmv_pgs_subtitle", false),
+        ]);
+        assert_eq!(subtitles.picture_stream(), None);
+        subtitles.hear(3, 1.0, f64::INFINITY, picture(1.0), 1.0);
+        assert!(subtitles.list[1].cues.is_empty());
+
+        subtitles.choose(Some(1));
+        assert_eq!(subtitles.picture_stream(), Some(3));
+        subtitles.hear(3, 1.0, f64::INFINITY, picture(1.0), 1.0);
+        subtitles.hear(3, 5.0, f64::INFINITY, picture(5.0), 5.0);
+        // Shown two seconds later than the file says, so 6 s of the film is 4 s of the subtitles.
+        subtitles.offset = 2.0;
+        subtitles.leave(6.0, 3.0);
+        assert_eq!(subtitles.list[1].cues.list().len(), 1);
+
+        subtitles.choose(Some(0));
+        assert!(subtitles.list[1].cues.is_empty());
+
+        subtitles.choose(Some(1));
+        subtitles.refuse(3);
+        assert_eq!((subtitles.on, subtitles.next()), (None, Some(0)));
+        assert!(!subtitles.list[1].supported);
     }
 
     #[test]
@@ -782,7 +872,7 @@ mod tests {
             subtitles.add([
                 stream(2, "", "subrip", flagged == 0),
                 stream(3, "", "subrip", flagged == 1),
-                stream(4, "", "hdmv_pgs_subtitle", flagged == 2),
+                stream(4, "", "dvb_teletext", flagged == 2),
             ]);
             file(&mut subtitles, "film.srt");
 
@@ -796,7 +886,7 @@ mod tests {
         assert_eq!(start(&offers(1), None, true), Some(1));
         assert_eq!(start(&offers(none), None, true), Some(3));
         assert_eq!(start(&offers(1), Some(&file), true), Some(3));
-        // A picture subtitle that is flagged, or that was chosen, cannot be shown.
+        // Teletext that is flagged, or that was chosen, cannot be shown.
         assert_eq!(start(&offers(2), None, true), Some(3));
         assert_eq!(start(&offers(1), Some(&Choice::Track(4)), true), Some(1));
         // The files beside the video are not all known yet: a chosen one may still come.

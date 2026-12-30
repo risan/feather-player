@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HGLOBAL, HWND, POINT};
@@ -20,8 +21,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::input::{Command, SUBTITLE_STEP};
-use crate::layout::{Action, Row, SPEEDS, speed_text};
+use crate::chapters::Chapter;
+use crate::input::{Command, SOUND_STEP, SUBTITLE_STEP};
+use crate::layout::{Action, Row, SPEEDS, clock_text, speed_text};
 use crate::playlist::{MUSIC, Repeat, VIDEO};
 use crate::sys::Com;
 use crate::update::Version;
@@ -177,6 +179,11 @@ pub struct MenuState {
     pub tracks: Vec<Row>,
     /// How many seconds later than usual the subtitles show.
     pub delay: f64,
+    /// The same for the sound, of a film that has some.
+    pub sound_delay: Option<f64>,
+    pub chapters: Arc<Vec<Chapter>>,
+    /// The one that plays.
+    pub chapter: Option<usize>,
     /// The words of the update button, and whether it can be pressed.
     pub update: Option<(String, bool)>,
     /// No check for updates is under way.
@@ -191,6 +198,7 @@ pub struct MenuState {
 pub enum Chosen {
     Command(Command),
     Track(Action),
+    Chapter(usize),
     ShowInExplorer,
     /// What the update button does.
     Update,
@@ -222,8 +230,10 @@ impl<T> Items<T> {
         }
 
         self.0.push(does);
+        // One alone would underline the next letter. Names of tracks and chapters can have it.
+        let text = HSTRING::from(text.replace('&', "&&"));
         // SAFETY: the menu is live and the text is copied.
-        unsafe { AppendMenuW(menu, flags, self.0.len(), &HSTRING::from(text)) }
+        unsafe { AppendMenuW(menu, flags, self.0.len(), &text) }
     }
 }
 
@@ -249,23 +259,42 @@ fn add_submenu(menu: HMENU, title: &str, fill: impl FnOnce(HMENU) -> Result<()>)
     }
 }
 
-fn add_delay(items: &mut Items<Chosen>, menu: HMENU, delay: f64) -> Result<()> {
-    let shift = |seconds| Chosen::Command(Command::Shift(seconds));
-    separate(menu)?;
-    let step = SUBTITLE_STEP;
-    items.add(menu, "Earlier by 0.1 s\tG", shift(-step), true, false)?;
-    items.add(menu, "Later by 0.1 s\tH", shift(step), true, false)?;
+/// The items that move the subtitles, or the sound with Shift.
+fn add_delay(items: &mut Items<Chosen>, menu: HMENU, delay: f64, sound: bool) -> Result<()> {
+    let (step, digits, keys) = match sound {
+        true => (SOUND_STEP, 2, "Shift+"),
+        false => (SUBTITLE_STEP, 1, ""),
+    };
+    let shift = |seconds| {
+        Chosen::Command(match sound {
+            true => Command::ShiftSound(seconds),
+            false => Command::Shift(seconds),
+        })
+    };
+    let earlier = format!("Earlier by {step} s\t{keys}G");
+    items.add(menu, &earlier, shift(-step), true, false)?;
+    let later = format!("Later by {step} s\t{keys}H");
+    items.add(menu, &later, shift(step), true, false)?;
 
     if delay != 0.0 {
-        let text = format!("Reset the delay of {delay:+.1} s");
+        let text = format!("Reset the delay of {delay:+.digits$} s");
         items.add(menu, &text, shift(-delay), true, false)?;
     }
 
     Ok(())
 }
 
-/// Adds one submenu for the sound tracks and one for the subtitles, when the file has them.
+/// Adds one submenu for the sound and one for the subtitles, when the file has them.
 fn add_tracks(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()> {
+    // Only several sound tracks have rows, and one alone can be moved too.
+    if let Some(delay) = state.sound_delay
+        && state.tracks.first() != Some(&Row::Heading("Sound"))
+    {
+        add_submenu(menu, "Sound", |submenu| {
+            add_delay(items, submenu, delay, true)
+        })?;
+    }
+
     for group in state.tracks.split(|row| *row == Row::Separator) {
         let Some((Row::Heading(name), rows)) = group.split_first() else {
             continue;
@@ -286,8 +315,14 @@ fn add_tracks(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Resu
                 }
             }
 
-            if subtitles {
-                add_delay(items, submenu, state.delay)?;
+            let delay = match subtitles {
+                true => Some(state.delay),
+                false => state.sound_delay,
+            };
+
+            if let Some(delay) = delay {
+                separate(submenu)?;
+                add_delay(items, submenu, delay, !subtitles)?;
             }
 
             Ok(())
@@ -361,6 +396,21 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
             )
         })
     })?;
+
+    if !state.chapters.is_empty() {
+        add_submenu(menu, "Chapters\tShift+N, P", |submenu| {
+            let chapters = state.chapters.iter().enumerate();
+
+            for (index, chapter) in chapters {
+                let text = format!("{}\t{}", chapter.name, clock_text(chapter.start));
+                let on = state.chapter == Some(index);
+                items.add(submenu, &text, Chosen::Chapter(index), true, on)?;
+            }
+
+            Ok(())
+        })?;
+    }
+
     add_tracks(items, menu, state)?;
     separate(menu)?;
     items.add(
@@ -374,6 +424,13 @@ fn fill(items: &mut Items<Chosen>, menu: HMENU, state: &MenuState) -> Result<()>
         menu,
         &format!("{full}\tF"),
         command(Command::FullScreen),
+        state.video,
+        false,
+    )?;
+    items.add(
+        menu,
+        "Save the picture\tCtrl+S",
+        command(Command::SavePicture),
         state.video,
         false,
     )?;
@@ -578,12 +635,18 @@ mod tests {
             repeat: Repeat::Off,
             tracks: vec![
                 Row::Heading("Sound"),
-                item("English", Action::Sound(0)),
+                item("English & more", Action::Sound(0)),
                 Row::Separator,
                 Row::Heading("Subtitles"),
                 item("Off", Action::Subtitle(None)),
             ],
             delay: 0.3,
+            sound_delay: Some(-0.1),
+            chapters: Arc::new(vec![Chapter {
+                start: 65.0,
+                name: "The bridge".into(),
+            }]),
+            chapter: Some(0),
             update: Some(("Update to 0.2.0".into(), true)),
             can_check: true,
             daily: true,
@@ -611,11 +674,24 @@ mod tests {
                 "The folder",
                 Chosen::Command(Command::Repeat(Repeat::Folder)),
             ),
-            ("English", Chosen::Track(Action::Sound(0))),
+            ("The bridge\t01:05", Chosen::Chapter(0)),
+            ("English && more", Chosen::Track(Action::Sound(0))),
+            (
+                "Later by 0.05 s\tShift+H",
+                Chosen::Command(Command::ShiftSound(0.05)),
+            ),
+            (
+                "Reset the delay of -0.10 s",
+                Chosen::Command(Command::ShiftSound(0.1)),
+            ),
             ("Off", Chosen::Track(Action::Subtitle(None))),
             (
                 "Reset the delay of +0.3 s",
                 Chosen::Command(Command::Shift(-0.3)),
+            ),
+            (
+                "Save the picture\tCtrl+S",
+                Chosen::Command(Command::SavePicture),
             ),
             ("Show in Explorer", Chosen::ShowInExplorer),
             ("Update to 0.2.0", Chosen::Update),

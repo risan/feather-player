@@ -316,11 +316,45 @@ def ass(language):
     return (head + "".join(lines)).encode()
 
 
-# Picture subtitles with nothing in them: Feather lists them and cannot show them.
-def pgs():
-    def segment(seconds, kind, content):
-        return b"PG" + struct.pack(">IIBH", seconds * 90000, 0, kind, len(content)) + content
+def segment(seconds, kind, content):
+    return b"PG" + struct.pack(">IIBH", round(seconds * 90000), 0, kind, len(content)) + content
 
+
+# A picture subtitle of a Blu-ray for each (start, end): a white box with a black edge on a screen of
+# 1920 x 1080. Without an end it stays until the next one.
+def boxes(times):
+    left, top, width, height = 660, 960, 600, 80
+
+    # A row is runs of one colour: here long ones of a length of 14 bits, and an end.
+    def run(length, number):
+        return struct.pack(">BHB", 0, 0xC000 | length, number)
+
+    edge = run(width, 1) + b"\0\0"
+    middle = run(10, 1) + run(width - 20, 2) + run(10, 1) + b"\0\0"
+    rows = edge * 10 + middle * (height - 20) + edge * 10
+    window = struct.pack(">BBHHHH", 1, 0, left, top, width, height)
+    # Number, Y, Cr, Cb and alpha.
+    colours = bytes([0, 0]) + bytes([1, 16, 128, 128, 255]) + bytes([2, 235, 128, 128, 255])
+    picture = struct.pack(">HBB", 0, 0, 0xC0) + (len(rows) + 4).to_bytes(3, "big")
+    picture += struct.pack(">HH", width, height) + rows
+    # ffmpeg counts from the first one, so an empty one is at the start.
+    out = segment(0, 0x16, struct.pack(">HHBHBBBB", 1920, 1080, 0x10, 99, 0x80, 0, 0, 0)) + segment(0, 0x80, b"")
+
+    for number, (start, end) in enumerate(times):
+        shown = struct.pack(">HHBHBBBB", 1920, 1080, 0x10, 2 * number, 0x80, 0, 0, 1)
+        shown += struct.pack(">HBBHH", 0, 0, 0, left, top)
+        out += segment(start, 0x16, shown) + segment(start, 0x17, window) + segment(start, 0x14, colours)
+        out += segment(start, 0x15, picture) + segment(start, 0x80, b"")
+
+        if end:
+            nothing = struct.pack(">HHBHBBBB", 1920, 1080, 0x10, 2 * number + 1, 0, 0, 0, 0)
+            out += segment(end, 0x16, nothing) + segment(end, 0x17, window) + segment(end, 0x80, b"")
+
+    return out
+
+
+# Picture subtitles with nothing in them.
+def pgs():
     out = b""
 
     for seconds in (1, 5):
@@ -338,6 +372,14 @@ write("english.srt", srt("English", "\n<i>over two lines</i>"))
 write("signs.ass", ass("Signs"))
 write("french.vtt", vtt("French"))
 write("picture.sup", pgs())
+write("boxes.sup", boxes([(2, 4), (6, None), (8, 9), (21, 25)]))
+write(
+    "chapters.txt",
+    b";FFMETADATA1\n"
+    b"[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=10\ntitle=Harbour\n"
+    b"[CHAPTER]\nTIMEBASE=1/1\nSTART=10\nEND=20\n"
+    b"[CHAPTER]\nTIMEBASE=1/1\nSTART=20\nEND=40\ntitle=Bridge \\& lake\n",
+)
 write("drive/Film/Evening ferry.de.srt", srt("Deutsch"))
 write("drive/Other/extra words.srt", srt("Extra"))
 PY
@@ -352,6 +394,14 @@ make "drive/Film/Evening ferry.mkv" -f lavfi -i "gradients=size=1280x720:rate=30
     -metadata:s:a:0 language=eng -metadata:s:a:1 language=deu -metadata:s:a:1 title=Commentary \
     -metadata:s:s:0 language=eng -metadata:s:s:1 language=deu -metadata:s:s:1 title=Signs \
     -metadata:s:s:2 language=fra -metadata:s:s:3 language=jpn
+# Picture subtitles of a Blu-ray, a DVD and television, on a film that is cut at the top and the bottom,
+# with chapters. Its sound begins at 20 s, at once and as loud as it stays.
+make pictures.mkv -f lavfi -i "gradients=size=1920x800:rate=24:c0=0x23507a:c1=0x5b2a3a:speed=0.01" \
+    -f lavfi -i "aevalsrc=exprs=0.05*gte(t\,20)|0.05*gte(t\,20):sample_rate=48000" -i boxes.sup \
+    -fix_sub_duration -i boxes.sup -i chapters.txt \
+    -map 0 -map 1 -map 2 -map 3 -map 3 -map_chapters 4 -t 40 -c:v libx264 -preset veryfast \
+    -pix_fmt yuv420p -g 48 -c:a flac -c:s:0 copy -c:s:1 dvdsub -c:s:2 dvbsub -default_mode passthrough -disposition 0 \
+    -metadata:s:s:0 language=eng -metadata:s:s:1 language=eng -metadata:s:s:2 language=eng
 make hostile_cues.mkv -f lavfi -i "$(picture 320x180 10)" "${SILENCE[@]}" -i hostile.srt -t 20 \
     -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a flac -c:s copy
 # The subtitles that MP4 has.

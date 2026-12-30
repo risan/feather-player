@@ -129,6 +129,23 @@ function Measure-Playing([string] $file, [string] $decoder) {
     }
 }
 
+# A 1080p film that stands on a picture subtitle, after a picture of it was saved.
+function Measure-Film {
+    Measure-Memory "`"$media\pictures.mkv`"" -prepare {
+        if (-not (Wait-For { Plays 'pictures.mkv' } 8)) { throw 'the film never played' }
+        # To the chapter of 20 s. A subtitle shows from 21 s to 25 s.
+        Shift-Key N
+        Shift-Key N
+        Key S
+        if (-not (Wait-For { (Subtitle) -eq '(picture)' })) { throw 'the subtitle does not show' }
+        Key Space
+        Control-Key S
+        if (-not (Wait-For { (Label-Text) -match '^Saved in ' })) { throw 'the picture was not saved' }
+    } -test {
+        if ((Subtitle) -ne '(picture)') { throw 'the subtitle went away' }
+    }
+}
+
 'Start to a visible window (warm, 10 runs)'
 '  empty window      ' + (Measure-Start '')
 '  with a video      ' + (Measure-Start "`"$media\h264_1080p.mkv`"")
@@ -141,6 +158,7 @@ function Measure-Playing([string] $file, [string] $decoder) {
 '  music, 10,000 names  ' + (Measure-Folder)
 '  music after a video  ' + (Measure-VideoThenMusic)
 '  1080p H.264       ' + (Measure-Playing 'sync_1080p.mkv' 'graphics-card')
+'  1080p, picture subtitle  ' + (Measure-Film)
 '  4K HEVC 10-bit    ' + (Measure-Playing 'sync_4k10.mkv' 'graphics-card')
 '  1080p, processor  ' + (Measure-Playing 'h264_10bit.mkv' 'processor')
 Remove-Item $data -Recurse -Force

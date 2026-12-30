@@ -121,6 +121,8 @@ struct App {
     volume: Cell<f32>,
     muted: Cell<bool>,
     speed: Cell<f64>,
+    /// Seconds that the sound of films is played later than their files say.
+    delay: Cell<f64>,
     repeat: Cell<Repeat>,
     slow: Duration,
     /// What is remembered between runs, and the thread that writes it. The self test has neither a
@@ -888,6 +890,7 @@ pub fn run(options: Options) -> Result<i32> {
         // The self test plays at no volume, without touching the volume that Windows remembers.
         muted: Cell::new(testing || memory.muted),
         speed: Cell::new(options.speed),
+        delay: Cell::default(),
         repeat: Cell::default(),
         slow: options.slow,
         memory: RefCell::new(memory),
