@@ -550,11 +550,11 @@ fn check_end(state: &mut State) {
     let mut end = state.end_time;
 
     if let Some(duration) = info.duration {
-        if end < duration - (duration * 0.02).max(1.0) {
+        if state.read_to < duration - (duration * 0.02).max(1.0) {
             state.cut_short = true;
             // A stream that stopped for good has its own message, which says more. When nothing
             // at all was decoded, the file itself is the better explanation.
-            if !state.stream_failed || state.end_time <= 0.0 {
+            if !state.stream_failed || state.read_to <= 0.0 {
                 state.message = Some("The file ends early. It may be cut or damaged".into());
             }
         } else {
@@ -757,7 +757,8 @@ mod tests {
 
     #[test]
     fn a_file_that_ends_early_has_not_completed() {
-        let completed = |end_time| {
+        let completed = |read_to, delay| {
+            let end_time = read_to + delay;
             let mut state = State::for_tests();
             state.info = Some(Info {
                 duration: Some(10.0),
@@ -769,6 +770,7 @@ mod tests {
             state.ready = true;
             state.audio_done = true;
             state.end_time = end_time;
+            state.read_to = read_to;
             state.clock = Clock::stopped(end_time);
             check_end(&mut state);
             assert!(state.ended);
@@ -776,8 +778,11 @@ mod tests {
             state.completed()
         };
 
-        assert!(completed(9.99));
-        assert!(!completed(3.0));
+        assert!(completed(9.99, 0.0));
+        assert!(!completed(3.0, 0.0));
+        // Moved sound says nothing about the file.
+        assert!(completed(9.99, -2.0));
+        assert!(!completed(8.5, 2.0));
     }
 
     /// The picture still comes in from another server.

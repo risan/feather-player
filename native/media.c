@@ -2278,8 +2278,9 @@ int32_t feather_seek(FeatherMedia *m, double seconds) {
         m->next_time[kind] = seconds;
     }
 
-    if (m->picture_decoder) {
-        avcodec_flush_buffers(m->picture_decoder);
+    // A flush leaves the pages of DVB and PGS in their decoders, which would show or hide others here.
+    if (m->format && m->picture_decoder) {
+        feather_select_pictures(m, m->picture_stream);
     }
 
     av_packet_free(&m->sent);
