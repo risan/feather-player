@@ -18,20 +18,18 @@ const KEYS_GAP: f32 = 16.0;
 const KEY_GAP: f32 = 10.0;
 const KEYS_ROW: f32 = 22.0;
 /// The columns of the sheet, the more important keys first. All three fit a fresh window.
-const KEYS: [[(&str, &str); 8]; 3] = [
+const KEYS: [[(&str, &str); 7]; 3] = [
     [
         ("Space, K", "Play or pause"),
-        ("\u{2190} \u{2192}", "Jump 5 seconds"),
-        ("Ctrl \u{2190} \u{2192}", "Jump 60 seconds"),
+        ("\u{2190} \u{2192}", "Jump 5 s, Ctrl 60 s"),
         ("Home, End", "Start, near the end"),
         ("0 to 9", "Tenths of the file"),
-        ("Shift N, P", "Next, previous chapter"),
+        ("Shift P, N", "Chapter back, on"),
         ("Ctrl O, V, W", "File, link, close"),
         (", .", "One picture back, on"),
     ],
     [
-        ("\u{2191} \u{2193}", "Volume, or wheel"),
-        ("M", "Mute"),
+        ("\u{2191} \u{2193}, M", "Volume, mute"),
         ("F", "Full screen"),
         ("N, P", "Next, previous file"),
         ("L", "Files in this folder"),
@@ -46,7 +44,6 @@ const KEYS: [[(&str, &str); 8]; 3] = [
         ("G, H", "Subtitles earlier, later"),
         ("Shift G, H", "Sound earlier, later"),
         ("Backspace", "Normal speed"),
-        ("Esc", "Close or leave"),
         ("F1", "These keys"),
     ],
 ];
