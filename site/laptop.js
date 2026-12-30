@@ -1,21 +1,22 @@
-// A laptop in 3D for the section about the keys. It has no state of its own: it shows what the flat scene in
+// A Windows laptop in 3D for the section about the keys, because that is where the player runs. It has no state of its own: it shows what the flat scene in
 // the page shows, which keys are down, the film, its words and its label. page.js loads it when a visitor
 // comes near, and keeps the flat scene where this one cannot run. Sizes are in centimetres.
 import {
-  BackSide, BoxGeometry, CanvasTexture, DirectionalLight, ExtrudeGeometry, FrontSide, Group, MathUtils, Mesh,
-  MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene,
-  Shape, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
+  BackSide, BoxGeometry, CanvasTexture, CircleGeometry, CylinderGeometry, DirectionalLight, ExtrudeGeometry,
+  FrontSide, Group, MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, PlaneGeometry,
+  PMREMGenerator, Raycaster, Scene, Shape, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
 } from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 
 const WIDE = 31;
 const DEEP = 19.6;
-const THICK = 1;
-const LID = 19.8;
+const THICK = 1.05;
+const LID = 20.2;
 const KEYS = { wide: 29.4, gap: 0.22, deep: 2, top: -DEEP / 2 + 1.75 };
 const FULLY_OPEN = 1.9;
 const CLOSED_TURN = -0.5;
 const TURN = { side: 0.1, pointer: 0.13, tilt: 0.05 };
+const CORNER = 0.45;
 const AMBER = 0xffb84a;
 const FONT = '"Hanken Grotesk", "Segoe UI", sans-serif';
 
@@ -91,8 +92,8 @@ export const makeLaptop = async (scene, canvas) => {
   world.add(sun);
   const camera = new PerspectiveCamera(17, 1, 1, 300);
 
-  const metal = new MeshStandardMaterial({ color: 0xaab2c4, metalness: 0.9, roughness: 0.36 });
-  const pad = new MeshStandardMaterial({ color: 0x9fa8bb, metalness: 0.75, roughness: 0.5 });
+  const metal = new MeshStandardMaterial({ color: 0x3b404d, metalness: 0.6, roughness: 0.46 });
+  const pad = new MeshStandardMaterial({ color: 0x2b2f3b, metalness: 0.4, roughness: 0.5 });
   const black = new MeshBasicMaterial({ color: 0x10121a });
   const laptop = new Group();
   world.add(laptop);
@@ -104,11 +105,32 @@ export const makeLaptop = async (scene, canvas) => {
   };
 
   // ---- The lower half ----
-  add(plate(WIDE, DEEP, THICK, 1.1, 0.16), metal, 0, -THICK, 0);
-  add(plate(WIDE - 4, 0.9, 0.7, 0.3, 0.1), black, 0, -0.35, -DEEP / 2 + 0.55);
-  add(plate(10.1, 5.1, 0.05, 0.5, 0.02), black, 0, -0.03, DEEP / 2 - 3.15);
-  add(plate(10, 5, 0.06, 0.48, 0.02), pad, 0, -0.03, DEEP / 2 - 3.15);
-  add(plate(4.4, 0.7, 0.2, 0.3, 0.05), pad, 0, -0.17, DEEP / 2 - 0.1);
+  add(plate(WIDE, DEEP, THICK, CORNER, 0.12), metal, 0, -THICK, 0);
+
+  // The touchpad lies under the space bar, and a short line parts its two buttons.
+  add(plate(9.2, 4.9, 0.05, 0.25, 0.02), black, -1.4, -0.03, DEEP / 2 - 3.1);
+  add(plate(9.06, 4.76, 0.06, 0.22, 0.02), pad, -1.4, -0.03, DEEP / 2 - 3.1);
+  add(new BoxGeometry(0.07, 0.02, 1), black, -1.4, 0.03, DEEP / 2 - 1.25);
+
+  for (const side of [-1, 1]) {
+    for (const z of [-5.5, -3.4, -1.6]) {
+      add(new BoxGeometry(0.04, 0.4, 1.3), black, (side * WIDE) / 2, -0.5, z);
+    }
+
+    add(new CylinderGeometry(0.4, 0.4, 5, 24).rotateZ(Math.PI / 2), pad, side * 9.6, 0.12, -DEEP / 2 + 0.5);
+  }
+
+  const sticker = sheet(192, 192);
+  const print = sticker.getContext("2d");
+  print.fillStyle = "#1f74d8";
+  print.fillRect(0, 0, 192, 192);
+  print.fillStyle = "#fff";
+
+  for (const [x, y] of [[36, 36], [102, 36], [36, 102], [102, 102]]) {
+    print.fillRect(x, y, 54, 54);
+  }
+
+  add(new PlaneGeometry(1.5, 1.5).rotateX(-Math.PI / 2), new MeshBasicMaterial({ map: textureOf(sticker) }), -13.6, 0.02, DEEP / 2 - 1.8);
 
   // ---- The keys, in the places and widths of the flat ones ----
   const rows = [...scene.querySelectorAll(".board > div")].map((row) => [...row.children]);
@@ -169,7 +191,8 @@ export const makeLaptop = async (scene, canvas) => {
         pen.scale(3.1, 3.1);
         pen.translate(-12, -12);
         pen.lineWidth = 2.6;
-        pen.stroke(new Path2D(path.getAttribute("d")));
+        const sign = new Path2D(path.getAttribute("d"));
+        pen[cap.dataset.key === "Meta" ? "fill" : "stroke"](sign);
       } else {
         const text = cap.textContent;
         pen.font = `${used ? 700 : 500} ${text.length > 1 ? 54 : 84}px ${FONT}`;
@@ -187,8 +210,11 @@ export const makeLaptop = async (scene, canvas) => {
   const lid = new Group();
   lid.position.set(0, 0.12, -DEEP / 2 + 0.5);
   laptop.add(lid);
-  const cover = add(plate(WIDE, LID, 0.5, 1.1, 0.12), metal, 0, 0.02, LID / 2, lid);
-  add(plate(WIDE - 0.36, LID - 0.36, 0.06, 0.95, 0.02), black, 0, -0.03, LID / 2, lid);
+  // It starts above the hinges, which stay in sight.
+  const cover = add(plate(WIDE, LID - 0.35, 0.55, CORNER, 0.12), metal, 0, 0.02, LID / 2 + 0.175, lid);
+  add(plate(WIDE - 0.3, LID - 0.65, 0.06, CORNER - 0.1, 0.02), black, 0, -0.03, LID / 2 + 0.175, lid);
+  add(new CircleGeometry(0.17, 20).rotateX(Math.PI / 2), new MeshBasicMaterial({ color: 0x39415e }), 0, -0.04, LID - 0.5, lid);
+  add(new CircleGeometry(0.08, 16).rotateX(Math.PI / 2), black, 0, -0.045, LID - 0.5, lid);
   const feather = makeFeather(420);
   const ink = feather.getContext("2d");
   ink.setTransform(1, 0, 0, 1, 0, 0);
@@ -196,7 +222,7 @@ export const makeLaptop = async (scene, canvas) => {
   ink.fillStyle = "#f4f7ff";
   ink.fillRect(0, 0, feather.width, feather.height);
   const logo = add(new PlaneGeometry(8, (8 * feather.height) / feather.width).rotateX(-Math.PI / 2).rotateY(0.5),
-    new MeshBasicMaterial({ map: textureOf(feather), transparent: true }), 0, 0.53, LID / 2, lid);
+    new MeshBasicMaterial({ map: textureOf(feather), transparent: true }), 0, 0.59, LID / 2, lid);
   logo.renderOrder = 1;
 
   const SCREEN = { w: 1280, h: 800 };
@@ -206,7 +232,7 @@ export const makeLaptop = async (scene, canvas) => {
   deskTexture.generateMipmaps = false;
   deskTexture.minFilter = deskTexture.magFilter;
   const light = new MeshBasicMaterial({ map: deskTexture, toneMapped: false });
-  const display = add(new PlaneGeometry(29.6, 29.6 / 1.6).rotateX(Math.PI / 2), light, 0, -0.045, LID / 2 + 0.15, lid);
+  const display = add(new PlaneGeometry(28.8, 18).rotateX(Math.PI / 2), light, 0, -0.045, LID - 9.95, lid);
 
   // A soft shadow on the page.
   const blur = sheet(512, 384);
@@ -228,6 +254,66 @@ export const makeLaptop = async (scene, canvas) => {
   /** Where the window of the player is on the screen. */
   let box;
 
+  const drawTaskbar = () => {
+    const { w, h } = SCREEN;
+    const middle = h - 32;
+    const round = (color, x, y, width, height, r) => {
+      art.fillStyle = color;
+      art.beginPath();
+      art.roundRect(x, y, width, height, r);
+      art.fill();
+    };
+    round("#e9f1fcf2", 0, h - 64, w, 64, 0);
+
+    // Start, the search, a folder and the player, which is open.
+    for (const [x, y] of [[0, 0], [19, 0], [0, 19], [19, 19]]) {
+      round("#0f6fd6", w / 2 - 134 + x, middle - 18 + y, 17, 17, 2);
+    }
+
+    art.strokeStyle = "#2b3550";
+    art.lineWidth = 5;
+    art.beginPath();
+    art.arc(w / 2 - 47, middle - 3, 12, 0, Math.PI * 2);
+    art.moveTo(w / 2 - 38, middle + 6);
+    art.lineTo(w / 2 - 29, middle + 15);
+    art.stroke();
+    round("#e2a52e", w / 2 + 19, middle - 17, 18, 12, 4);
+    round("#ffce5c", w / 2 + 19, middle - 12, 42, 28, 4);
+    round("#14203a", w / 2 + 98, middle - 20, 38, 38, 8);
+    art.fillStyle = "#ffb84a";
+    art.beginPath();
+    art.moveTo(w / 2 + 111, middle - 11);
+    art.lineTo(w / 2 + 127, middle - 1);
+    art.lineTo(w / 2 + 111, middle + 9);
+    art.fill();
+    round("#0f6fd6", w / 2 + 107, h - 9, 20, 5, 2);
+
+    art.fillStyle = "#2b3550";
+    art.textAlign = "right";
+    art.textBaseline = "alphabetic";
+    art.font = `650 28px ${FONT}`;
+    art.fillText("20:15", w - 24, middle + 9);
+  };
+
+  /** The buttons that each window has in its corner. */
+  const drawCaption = (full) => {
+    const right = box.x + box.w;
+    const y = box.y + 32;
+    art.globalAlpha = 1 - full;
+    art.strokeStyle = "#fff";
+    art.lineWidth = 3.5;
+    art.beginPath();
+    art.moveTo(right - 178, y);
+    art.lineTo(right - 158, y);
+    art.rect(right - 112, y - 9, 18, 18);
+    art.moveTo(right - 47, y - 9);
+    art.lineTo(right - 29, y + 9);
+    art.moveTo(right - 29, y - 9);
+    art.lineTo(right - 47, y + 9);
+    art.stroke();
+    art.globalAlpha = 1;
+  };
+
   const drawDesk = (full) => {
     const state = [line.style.width, words.textContent, label.hidden ? "" : label.textContent, full.toFixed(3), picture.width, picture.height].join("|");
 
@@ -243,18 +329,10 @@ export const makeLaptop = async (scene, canvas) => {
     sky.addColorStop(1, "#ffd9ac");
     art.fillStyle = sky;
     art.fillRect(0, 0, w, h);
-    art.fillStyle = "#f4f8ffd9";
-    art.fillRect(0, h - 52, w, 52);
-
-    for (let i = 0; i < 5; i++) {
-      art.fillStyle = ["#2a6bd3", "#8fa0bd", "#8fa0bd", "#ffb84a", "#8fa0bd"][i];
-      art.beginPath();
-      art.roundRect(w / 2 - 125 + i * 52, h - 40, 28, 28, 7);
-      art.fill();
-    }
+    drawTaskbar();
 
     const at = (small, large) => small + (large - small) * full;
-    box = { x: at(80, 0), y: at(34, 0), w: at(w - 160, w), h: at(((w - 160) * 9) / 16, h) };
+    box = { x: at(90, 0), y: at(36, 0), w: at(w - 180, w), h: at(((w - 180) * 9) / 16, h) };
     art.save();
     art.shadowColor = "#14203a99";
     art.shadowBlur = 40;
@@ -269,6 +347,7 @@ export const makeLaptop = async (scene, canvas) => {
     const pw = picture.width * zoom;
     const ph = picture.height * zoom;
     art.drawImage(picture, box.x + (box.w - pw) / 2, box.y + (box.h - ph) / 2, pw, ph);
+    drawCaption(full);
     const bar = { x: box.x + 28, y: box.y + box.h - 32, w: box.w - 56 };
     art.fillStyle = "#ffffff66";
     art.fillRect(bar.x, bar.y, bar.w, 8);
@@ -338,7 +417,8 @@ export const makeLaptop = async (scene, canvas) => {
     for (const { cap, key, body, sign, depth } of keys) {
       const look = ["down", "now", "used"].find((name) => cap.classList.contains(name)) ?? "plain";
       body.material = CAPS[look === "down" && !cap.classList.contains("used") ? "used" : look];
-      sign.material = INKS[look === "down" && !cap.classList.contains("used") ? "used" : look];
+      const plain = cap.dataset.key === "Meta" ? "used" : "plain";
+      sign.material = INKS[look === "down" && !cap.classList.contains("used") ? "used" : look === "plain" ? plain : look];
       key.position.y = -0.24 * depth;
     }
 
