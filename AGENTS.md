@@ -29,24 +29,26 @@ CI runs the format, the lints and the tests that need no films.
   promise to people who wrote one, so version 1 of the question and the answer must keep working.
 
 ## Release
-1. Raise the version in `Cargo.toml` and `Cargo.lock`, `CHANGELOG.md` and `site/public/index.html`, and
-   merge that with green checks.
+1. Raise the version in `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, and merge that with green checks.
 2. On a quiet PC, on that commit: `scripts\build-release.ps1`, then every test and script above. A plain
    `cargo build --release` puts the folders of this PC into the program, and `sign.ps1` refuses it.
 3. `scripts\sign.ps1 -Key <secret key>` signs the program and collects the files of the release.
 4. Make a draft release with the tag `v1.2.3` on that commit and attach all of these files. The FFmpeg
    source and the notices belong to it: its license asks for them. Publish it only when it is complete,
    because installed copies look at the latest release.
-5. Deploy the homepage. Then let an older copy update itself.
+5. Raise the version in `site/public/index.html` and merge that, which publishes the homepage. Not earlier,
+   or the page names a version that nobody can download. Then let an older copy update itself.
 
 ## Homepage
 `site/public` is the homepage, and any local web server can show it as it is. `build.mjs` puts its styles
 and scripts into the page, so that nobody gets a mix of two versions during a deploy, and a Cloudflare
-Worker serves the result at https://feather.risanb.com. In `site`, `npm ci`, then `npm run check` for a
-dry run and `npm run deploy` to publish. `player.js` draws the player and `film.js` its film: keep them
-like the program. `page.js` moves the rest: the tour, the memory dots, the keyboard and the strips of
-film. `laptop.js` draws the laptop of the keyboard part with three.js. It has no state: it shows what the
-flat scene in the page shows. The page loads it late, and keeps the flat scene where 3D is slow, does not
-work or is not built, as on a plain local server. Keep the numbers true to `measure.ps1`. The icon is
+Worker serves the result at https://feather.risanb.com. A push to `main` that changes `site/` deploys it
+by itself: Cloudflare runs `npm run build` in `site` and publishes `dist`. So do not deploy by hand: wait
+for the check "Workers Builds: feather-site" and look at the live page. Before a merge, `npm ci` and `npm
+run check` in `site` build it and do a dry run. `player.js` draws the player and `film.js` its film: keep
+them like the program. `page.js` moves the rest: the tour, the memory dots, the keyboard and the strips
+of film. `laptop.js` draws the laptop of the keyboard part with three.js. It has no state: it shows what
+the flat scene in the page shows. The page loads it late, and keeps the flat scene where 3D is slow, does
+not work or is not built, as on a plain local server. Keep the numbers true to `measure.ps1`. The icon is
 `assets/logo.svg`; for 32 pixels and less, `assets/logo-small.svg`. A new one also goes into both `.ico`
 files, `favicon.svg` and `apple-touch-icon.png`.
