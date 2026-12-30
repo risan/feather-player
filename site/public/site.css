@@ -240,7 +240,7 @@ kbd {
 .screen .line i { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
 .screen.whole .win { inset: 0; border-radius: 0; background: #1b1a2b; }
 /* The feather lands above the keyboard, and the lake goes on behind it. */
-.screen.whole canvas { height: calc(100% - var(--board) * 0.95); }
+.screen.whole .win canvas { height: calc(100% - var(--board) * 0.95); }
 .screen.whole .line { bottom: calc(var(--board) + 1.875rem); }
 .screen.whole .words { bottom: calc(var(--board) + 2.875rem); }
 .board { position: relative; display: grid; gap: 0.25rem; height: var(--board); padding: 0.625rem; border-radius: 0.75rem; background: #171922; box-shadow: inset 0 1px 0 #ffffff24, 0 1rem 1.75rem -0.375rem #0b0c1299; }
@@ -251,6 +251,14 @@ kbd {
 .tips button[aria-pressed="true"] kbd, .board .used.now { color: var(--amber); box-shadow: inset 0 0 0 1.5px var(--amber), 0 2px 0 #0b0c12; }
 .tips button kbd.down, .board .used.down { background: var(--amber); color: var(--ink); }
 .caps kbd.down, .board .down { transform: translateY(2px); box-shadow: none; }
+/* With the laptop in 3D, the flat scene only lends it the film. */
+.screen.solid { aspect-ratio: 1 / 0.94; padding: 0; border-radius: 0; overflow: visible; background: none; }
+.screen.solid > canvas { inset-inline: -1.25rem; width: calc(100% + 2.5rem); }
+/* It still tells the page when the keys can be seen. */
+.screen.solid .board { position: absolute; inset: 55% 0 22%; height: auto; padding-block: 0; overflow: hidden; visibility: hidden; }
+.screen.solid .win { inset: 0 0 auto; aspect-ratio: 16 / 9; visibility: hidden; transition: none; }
+.screen.solid.whole .win { aspect-ratio: 16 / 10; }
+.screen.solid.whole .win canvas { height: 100%; }
 .does { min-height: 1.75rem; margin-top: 0.75rem; text-align: center; }
 .calm { margin-top: 0.5rem; text-align: center; font-size: 1rem; }
 

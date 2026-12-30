@@ -750,15 +750,14 @@
       explain(event.target.closest("[data-key]")?.dataset.key);
     }
   });
-  // A click and not the first touch, which may be the start of a scroll.
-  board.addEventListener("click", (event) => {
-    const name = event.target.closest("[data-key]")?.dataset.key;
-
+  const tap = (name) => {
     if (name in DOES) {
       press(name);
       setTimeout(up, 160, name);
     }
-  });
+  };
+  // A click and not the first touch, which may be the start of a scroll.
+  board.addEventListener("click", (event) => tap(event.target.closest("[data-key]")?.dataset.key));
 
   $(".win", screen).addEventListener("dblclick", () => take(() => whole()));
 
@@ -818,6 +817,91 @@
   addEventListener("keyup", (event) => {
     up(event.key.length === 1 ? event.key.toLowerCase() : event.key);
   });
+
+  // ---- The laptop, in place of the flat scene ----
+  new IntersectionObserver(async ([entry], observer) => {
+    if (!entry.isIntersecting) {
+      return;
+    }
+
+    observer.disconnect();
+    const canvas = document.createElement("canvas");
+    let laptop;
+
+    try {
+      const { makeLaptop } = await import("/laptop.js");
+      await document.fonts.ready;
+      laptop = await makeLaptop(screen, canvas, () => {
+        const index = tips.findIndex((tip) => tip.getAttribute("aria-pressed") === "true");
+
+        // The tip has pressed its keys under the closed lid, so it starts again.
+        if (index >= 0) {
+          show(index);
+        }
+      });
+    } catch {
+      // The file did not come, or this PC cannot draw it fast: the flat scene stays.
+      return;
+    }
+
+    screen.append(canvas);
+    screen.classList.add("solid");
+    let slow = 0;
+    animate(canvas, (time) => {
+      if (still) {
+        laptop?.settle();
+        return;
+      }
+
+      laptop?.move(time);
+      slow = time >= 0.1 ? slow + 1 : 0;
+
+      // Two seconds with less than 10 pictures each: this PC is too slow for it.
+      if (slow > 20) {
+        flat();
+      }
+    }, trio);
+    // On a page that stands still, each change is one new picture.
+    const settle = () => {
+      if (paused && wanted !== trio) {
+        laptop.settle();
+      }
+    };
+    const changes = new MutationObserver(settle);
+    const flat = () => {
+      changes.disconnect();
+      waiting.delete(settle);
+      canvas.remove();
+      screen.classList.remove("solid");
+      laptop?.dispose();
+      laptop = null;
+    };
+
+    for (const part of [screen, ...all(".tips", trio)]) {
+      changes.observe(part, { subtree: true, childList: true, attributes: true });
+    }
+
+    waiting.add(settle);
+    settle();
+    canvas.addEventListener("webglcontextlost", flat);
+
+    canvas.addEventListener("click", (event) => tap(laptop.keyAt(event)));
+    canvas.addEventListener("dblclick", (event) => {
+      if (laptop.onPlayer(event)) {
+        take(() => whole());
+      }
+    });
+    let over;
+    canvas.addEventListener("pointermove", (event) => {
+      const name = event.pointerType === "mouse" ? laptop.keyAt(event) : over;
+
+      if (name !== over) {
+        over = name;
+        canvas.style.cursor = name in DOES ? "pointer" : "";
+        explain(name);
+      }
+    });
+  }, { rootMargin: "1200px" }).observe(screen);
 
   // ---- The strips of film with all features ----
   // A finger leaves its hover behind.

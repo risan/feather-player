@@ -40,11 +40,13 @@ CI runs the format, the lints and the tests that need no films.
 5. Deploy the homepage. Then let an older copy update itself.
 
 ## Homepage
-`site/public` is the homepage, and any local web server can show it as it is. `build.mjs` puts its
-styles and scripts into the page, so that nobody gets a mix of two versions during a deploy, and a
-Cloudflare Worker serves the result at https://feather.risanb.com. In `site`, `npm ci`, then `npm run
-check` for a dry run and `npm run deploy` to publish. `player.js` draws the player and `film.js` its
-film: keep them like the program. `page.js` moves the rest: the tour, the memory dots, the keyboard and
-the strips of film. Keep the numbers true to `measure.ps1`. The icon is `assets/logo.svg`; for 32 pixels
-and less, `assets/logo-small.svg`. A new one also goes into both `.ico` files, `favicon.svg` and
-`apple-touch-icon.png`.
+`site/public` is the homepage, and any local web server can show it as it is. `build.mjs` puts its styles
+and scripts into the page, so that nobody gets a mix of two versions during a deploy, and a Cloudflare
+Worker serves the result at https://feather.risanb.com. In `site`, `npm ci`, then `npm run check` for a
+dry run and `npm run deploy` to publish. `player.js` draws the player and `film.js` its film: keep them
+like the program. `page.js` moves the rest: the tour, the memory dots, the keyboard and the strips of
+film. `laptop.js` draws the laptop of the keyboard part with three.js. It has no state: it shows what the
+flat scene in the page shows. The page loads it late, and keeps the flat scene where 3D is slow, does not
+work or is not built, as on a plain local server. Keep the numbers true to `measure.ps1`. The icon is
+`assets/logo.svg`; for 32 pixels and less, `assets/logo-small.svg`. A new one also goes into both `.ico`
+files, `favicon.svg` and `apple-touch-icon.png`.

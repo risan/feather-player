@@ -8,6 +8,8 @@
     "deploy": "npm run build && cf deploy ./dist --profile risan"
   },
   "devDependencies": {
-    "cf": "^1.4.0"
+    "cf": "^1.4.0",
+    "esbuild": "0.28.2",
+    "three": "0.188.0"
   }
 }
