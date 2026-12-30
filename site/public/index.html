@@ -127,65 +127,77 @@
           <button type="button" aria-pressed="false"><span class="caps"><kbd data-key="g">G</kbd><kbd data-key="h">H</kbd></span><b>Subtitles that come too soon</b><span>Press H until they fit. G moves them the other way.</span></button>
           <button type="button" aria-pressed="false"><span class="caps"><kbd data-key="f">F</kbd></span><b>The whole screen</b><span>F or a double click. Esc brings the window back.</span></button>
         </div>
-        <div class="laptop" aria-hidden="true">
-          <div class="lid"><div class="screen" id="screen"><div class="win"><canvas></canvas><p class="label" hidden></p><p class="words"></p><div class="line"><i></i></div></div></div></div>
-          <div class="deck"><div class="board" id="board"></div><p class="does" id="does">Press a blue key.</p></div>
+        <div class="middle" aria-hidden="true">
+          <div class="screen" id="screen">
+            <div class="win"><canvas></canvas><p class="label" hidden></p><p class="words"></p><div class="line"><i></i></div></div>
+            <div class="board" id="board"></div>
+          </div>
+          <p class="does" id="does">Press a bright key.</p>
         </div>
         <div class="tips">
           <button type="button" aria-pressed="false"><span class="caps"><kbd data-key="[">[</kbd><kbd data-key="]">]</kbd></span><b>Slower, in the same voice</b><span>From half to double speed. Nobody sounds like a chipmunk.</span></button>
           <button type="button" aria-pressed="false"><span class="caps"><kbd data-key=",">,</kbd><kbd data-key=".">.</kbd></span><b>One picture at a time</b><span>The full stop goes on by one picture, the comma goes back.</span></button>
-          <button type="button" aria-pressed="false"><span class="caps"><kbd data-key="ArrowLeft">←</kbd><kbd data-key="ArrowRight">→</kbd></span><b>Jump around</b><span>5 seconds with the arrows, a whole minute with Ctrl.</span></button>
+          <button type="button" aria-pressed="false"><span class="caps"><kbd data-key="ArrowLeft"><span class="unseen">Left</span><svg class="sign" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m6-6-6 6 6 6"/></svg></kbd><kbd data-key="ArrowRight"><span class="unseen">Right</span><svg class="sign" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></kbd></span><b>Jump around</b><span>5 seconds with the arrows, a whole minute with Ctrl.</span></button>
         </div>
       </div>
       <p class="calm"><button type="button" class="pause" data-pause><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="stop" d="M8.5 5.5v13m7-13v13"/><path class="go" d="M8 5.5v13l10-6.5z"/></svg><span>Pause animations</span></button></p>
     </section>
 
-    <section class="credits" id="features">
+    <section class="films" id="features">
       <div class="wide">
         <h2>Small, not simple</h2>
-        <div>
-          <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect class="t" x="2.8" y="9" width="18.4" height="11" rx="1.6"/><path d="M2.8 9h18.4v9.2a1.8 1.8 0 0 1-1.8 1.8H4.6a1.8 1.8 0 0 1-1.8-1.8zM2.8 9l-.4-2.8 17.8-2.8.5 2.9L2.8 9M7.2 5.5l2.6 2.3m2.6-3.2L15 7"/></svg>Pictures</h3>
-          <dl>
-            <dt>Nearly any file</dt><dd>MKV, MP4, MOV, AVI, WebM, TS, WMV, FLV and more</dd>
-            <dt>Your graphics card does the work</dt><dd>for H.264, HEVC, VP9 and AV1, where it can</dd>
-            <dt>Old films too</dt><dd>MPEG-2, MPEG-4, VC-1, VP8, ProRes, and interlaced video</dd>
-            <dt>Damaged files</dt><dd>play as far as they can, and a clear message says what is wrong</dd>
-            <dt>Phone videos</dt><dd>stand upright</dd>
-            <dt>Links</dt><dd>copy the address of a video on the web and press Ctrl+V</dd>
-            <dt>Always on top</dt><dd>Ctrl+T keeps the film over your other windows</dd>
-          </dl>
+        <button type="button" class="pause" data-pause><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="stop" d="M8.5 5.5v13m7-13v13"/><path class="go" d="M8 5.5v13l10-6.5z"/></svg><span>Pause animations</span></button>
+      </div>
+      <div class="strip" tabindex="0" role="region" aria-label="Pictures and subtitles">
+        <div class="stock">
+          <div class="scenes">
+            <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect class="t" x="2.8" y="9" width="18.4" height="11" rx="1.6"/><path d="M2.8 9h18.4v9.2a1.8 1.8 0 0 1-1.8 1.8H4.6a1.8 1.8 0 0 1-1.8-1.8zM2.8 9l-.4-2.8 17.8-2.8.5 2.9L2.8 9M7.2 5.5l2.6 2.3m2.6-3.2L15 7"/></svg>Pictures</h3>
+            <dl>
+              <div><dt>Nearly any file</dt><dd>MKV, MP4, MOV, AVI, WebM, TS, WMV, FLV and more</dd></div>
+              <div><dt>Your graphics card does the work</dt><dd>for H.264, HEVC, VP9 and AV1, where it can</dd></div>
+              <div><dt>Old films too</dt><dd>MPEG-2, MPEG-4, VC-1, VP8, ProRes, and interlaced video</dd></div>
+              <div><dt>Damaged files</dt><dd>play as far as they can, and a clear message says what is wrong</dd></div>
+              <div><dt>Phone videos</dt><dd>stand upright</dd></div>
+              <div><dt>Links</dt><dd>copy the address of a video on the web and press Ctrl+V</dd></div>
+              <div><dt>Always on top</dt><dd>Ctrl+T keeps the film over your other windows</dd></div>
+            </dl>
+          </div>
+          <div class="scenes">
+            <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect class="t" x="6" y="12" width="12" height="4.6" rx="1.6"/><rect x="2.8" y="4.5" width="18.4" height="15" rx="2.6"/><path class="mv-side" d="M7 12.4h6m2.6 0H17M7 16h2m2.6 0H17"/></svg>Subtitles</h3>
+            <dl>
+              <div><dt>Found by themselves</dt><dd>inside the film, or in a file with its name</dd></div>
+              <div><dt>Or dropped on the film</dt><dd>SRT, ASS and WebVTT</dd></div>
+              <div><dt>In time</dt><dd>shift them by a tenth of a second</dd></div>
+              <div><dt>Never under the controls</dt><dd>they move up while the controls show</dd></div>
+              <div><dt>Your choice is kept</dt><dd>for each of the last 50 files</dd></div>
+            </dl>
+          </div>
         </div>
-        <div>
-          <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle class="t" cx="7" cy="17.5" r="3"/><circle class="t" cx="17" cy="15.5" r="3"/><circle cx="7" cy="17.5" r="3"/><circle cx="17" cy="15.5" r="3"/><path d="M10 17.5V6l10-2v11.5M10 9.8l10-2"/></svg>Sound</h3>
-          <dl>
-            <dt>Music</dt><dd>MP3, FLAC, AAC, Opus, Vorbis, ALAC, WAV, WMA, APE and more</dd>
-            <dt>Film sound</dt><dd>AC-3 and DTS, with no codec pack to look for</dd>
-            <dt>Covers and tags</dt><dd>with title, artist and album</dd>
-            <dt>Album after album</dt><dd>the next song starts by itself, and R repeats a song or the folder</dd>
-            <dt>Your media keys</dt><dd>work from any program, and Windows shows the song and its cover</dd>
-            <dt>Speed</dt><dd>0.5 to 2 times, at the same pitch</dd>
-          </dl>
-        </div>
-        <div>
-          <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect class="t" x="6" y="12" width="12" height="4.6" rx="1.6"/><rect x="2.8" y="4.5" width="18.4" height="15" rx="2.6"/><path class="mv-side" d="M7 12.4h6m2.6 0H17M7 16h2m2.6 0H17"/></svg>Subtitles</h3>
-          <dl>
-            <dt>Found by themselves</dt><dd>inside the film, or in a file with its name</dd>
-            <dt>Or dropped on the film</dt><dd>SRT, ASS and WebVTT</dd>
-            <dt>In time</dt><dd>shift them by a tenth of a second</dd>
-            <dt>Never under the controls</dt><dd>they move up while the controls show</dd>
-            <dt>Your choice is kept</dt><dd>for each of the last 50 files</dd>
-          </dl>
-        </div>
-        <div>
-          <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="t" d="M12 2.8 4.5 5.6v5.6c0 4.7 3 8.3 7.5 10z"/><path d="M12 2.8 4.5 5.6v5.6c0 4.7 3 8.3 7.5 10 4.5-1.7 7.5-5.3 7.5-10V5.6zM8.8 11.8l2.3 2.3 4.2-4.4"/></svg>Good manners</h3>
-          <dl>
-            <dt>No installer</dt><dd>to remove it, take it out of “Open with” if you put it there, and delete the file</dd>
-            <dt>No account, no tracking</dt><dd>what it remembers is one text file on your PC</dd>
-            <dt>Updates when you say so</dt><dd>one click, and only if the file is signed</dd>
-            <dt>Out of the way</dt><dd>the controls leave when your mouse rests</dd>
-            <dt>Made for screen readers too</dt><dd>every control has a name, and says what changes</dd>
-            <dt>Open source</dt><dd>free under the MIT license</dd>
-          </dl>
+      </div>
+      <div class="strip" tabindex="0" role="region" aria-label="Sound and good manners">
+        <div class="stock">
+          <div class="scenes">
+            <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle class="t" cx="7" cy="17.5" r="3"/><circle class="t" cx="17" cy="15.5" r="3"/><circle cx="7" cy="17.5" r="3"/><circle cx="17" cy="15.5" r="3"/><path d="M10 17.5V6l10-2v11.5M10 9.8l10-2"/></svg>Sound</h3>
+            <dl>
+              <div><dt>Music</dt><dd>MP3, FLAC, AAC, Opus, Vorbis, ALAC, WAV, WMA, APE and more</dd></div>
+              <div><dt>Film sound</dt><dd>AC-3 and DTS, with no codec pack to look for</dd></div>
+              <div><dt>Covers and tags</dt><dd>with title, artist and album</dd></div>
+              <div><dt>Album after album</dt><dd>the next song starts by itself, and R repeats a song or the folder</dd></div>
+              <div><dt>Your media keys</dt><dd>work from any program, and Windows shows the song and its cover</dd></div>
+              <div><dt>Speed</dt><dd>0.5 to 2 times, at the same pitch</dd></div>
+            </dl>
+          </div>
+          <div class="scenes">
+            <h3><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="t" d="M12 2.8 4.5 5.6v5.6c0 4.7 3 8.3 7.5 10z"/><path d="M12 2.8 4.5 5.6v5.6c0 4.7 3 8.3 7.5 10 4.5-1.7 7.5-5.3 7.5-10V5.6zM8.8 11.8l2.3 2.3 4.2-4.4"/></svg>Good manners</h3>
+            <dl>
+              <div><dt>No installer</dt><dd>to remove it, take it out of “Open with” if you put it there, and delete the file</dd></div>
+              <div><dt>No account, no tracking</dt><dd>what it remembers is one text file on your PC</dd></div>
+              <div><dt>Updates when you say so</dt><dd>one click, and only if the file is signed</dd></div>
+              <div><dt>Out of the way</dt><dd>the controls leave when your mouse rests</dd></div>
+              <div><dt>Made for screen readers too</dt><dd>every control has a name, and says what changes</dd></div>
+              <div><dt>Open source</dt><dd>free under the MIT license</dd></div>
+            </dl>
+          </div>
         </div>
       </div>
     </section>
