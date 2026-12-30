@@ -766,7 +766,7 @@
   let near = false;
   new IntersectionObserver(([entry]) => {
     near = entry.isIntersecting;
-  }, { threshold: 0.3 }).observe(screen);
+  }).observe(board);
   addEventListener("keydown", (event) => {
     const name = event.key.length === 1 ? event.key.toLowerCase() : event.key;
 
@@ -839,34 +839,43 @@
 
     screen.append(canvas);
     screen.classList.add("solid");
-    const flat = () => {
-      canvas.remove();
-      screen.classList.remove("solid");
-    };
-    canvas.addEventListener("webglcontextlost", flat);
-
-    animate(canvas, (time) => laptop.move(time), trio);
+    animate(canvas, (time) => laptop?.move(time), trio);
     // On a page that stands still, each change is one new picture.
     const settle = () => {
       if (paused && wanted !== trio) {
         laptop.settle();
       }
     };
+    const changes = new MutationObserver(settle);
+
+    for (const part of [screen, ...all(".tips", trio)]) {
+      changes.observe(part, { subtree: true, childList: true, attributes: true });
+    }
+
     waiting.add(settle);
-    new MutationObserver(settle).observe(trio, { subtree: true, childList: true, attributes: true });
     settle();
+    canvas.addEventListener("webglcontextlost", () => {
+      changes.disconnect();
+      waiting.delete(settle);
+      laptop.dispose();
+      laptop = null;
+      canvas.remove();
+      screen.classList.remove("solid");
+    }, { once: true });
 
     canvas.addEventListener("click", (event) => tap(laptop.keyAt(event)));
     canvas.addEventListener("dblclick", (event) => {
-      if (laptop.onScreen(event)) {
+      if (laptop.onPlayer(event)) {
         take(() => whole());
       }
     });
+    let over;
     canvas.addEventListener("pointermove", (event) => {
-      const name = event.pointerType === "mouse" && laptop.keyAt(event);
-      canvas.style.cursor = name in DOES ? "pointer" : "";
+      const name = event.pointerType === "mouse" ? laptop.keyAt(event) : over;
 
-      if (name) {
+      if (name !== over) {
+        over = name;
+        canvas.style.cursor = name in DOES ? "pointer" : "";
         explain(name);
       }
     });

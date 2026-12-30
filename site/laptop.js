@@ -14,6 +14,8 @@ const THICK = 1;
 const LID = 19.8;
 const KEYS = { wide: 29.4, gap: 0.22, deep: 2, top: -DEEP / 2 + 1.75 };
 const FULLY_OPEN = 1.9;
+const CLOSED_TURN = -0.5;
+const TURN = { side: 0.1, pointer: 0.13, tilt: 0.05 };
 const AMBER = 0xffb84a;
 const FONT = '"Hanken Grotesk", "Segoe UI", sans-serif';
 
@@ -66,6 +68,10 @@ const breath = () => new Promise((resolve) => {
 export const makeLaptop = async (scene, canvas) => {
   const renderer = new WebGLRenderer({ canvas, alpha: true, antialias: true, failIfMajorPerformanceCaveat: true });
   const gl = renderer.getContext();
+  let broken = false;
+  renderer.debug.onShaderError = () => {
+    broken = true;
+  };
   const driver = gl.getExtension("WEBGL_debug_renderer_info");
 
   // Without a graphics card this is slow, so the flat scene is better. Chrome does not refuse it by itself.
@@ -128,7 +134,7 @@ export const makeLaptop = async (scene, canvas) => {
     plain: new MeshStandardMaterial({ color: 0x14161f, roughness: 0.7, envMapIntensity: 0.4 }),
     used: new MeshStandardMaterial({ color: 0x262b40, roughness: 0.65, envMapIntensity: 0.5 }),
     now: new MeshStandardMaterial({ color: 0xc9862c, roughness: 0.65, envMapIntensity: 0.5, emissive: AMBER, emissiveIntensity: 0.12 }),
-    down: new MeshStandardMaterial({ color: AMBER, roughness: 0.5, emissive: AMBER, emissiveIntensity: 0.55 }),
+    down: new MeshStandardMaterial({ color: 0xc9862c, roughness: 0.65, envMapIntensity: 0.5, emissive: 0xff8c1a, emissiveIntensity: 0.4 }),
   };
   const keys = [];
 
@@ -181,7 +187,7 @@ export const makeLaptop = async (scene, canvas) => {
   const lid = new Group();
   lid.position.set(0, 0.12, -DEEP / 2 + 0.5);
   laptop.add(lid);
-  add(plate(WIDE, LID, 0.5, 1.1, 0.12), metal, 0, 0.02, LID / 2, lid);
+  const cover = add(plate(WIDE, LID, 0.5, 1.1, 0.12), metal, 0, 0.02, LID / 2, lid);
   add(plate(WIDE - 0.36, LID - 0.36, 0.06, 0.95, 0.02), black, 0, -0.03, LID / 2, lid);
   const feather = makeFeather(420);
   const ink = feather.getContext("2d");
@@ -219,6 +225,8 @@ export const makeLaptop = async (scene, canvas) => {
   const words = scene.querySelector(".words");
   const line = scene.querySelector(".line i");
   let drawn = "";
+  /** Where the window of the player is on the screen. */
+  let box;
 
   const drawDesk = (full) => {
     const state = [line.style.width, words.textContent, label.hidden ? "" : label.textContent, full.toFixed(3), picture.width, picture.height].join("|");
@@ -246,7 +254,7 @@ export const makeLaptop = async (scene, canvas) => {
     }
 
     const at = (small, large) => small + (large - small) * full;
-    const box = { x: at(80, 0), y: at(34, 0), w: at(w - 160, w), h: at(((w - 160) * 9) / 16, h) };
+    box = { x: at(80, 0), y: at(34, 0), w: at(w - 160, w), h: at(((w - 160) * 9) / 16, h) };
     art.save();
     art.shadowColor = "#14203a99";
     art.shadowBlur = 40;
@@ -298,17 +306,25 @@ export const makeLaptop = async (scene, canvas) => {
   await breath();
 
   // ---- Motion ----
-  const pose = { open: 0, full: 0, turn: -0.5, tilt: 0 };
+  const pose = { open: 0, full: 0, turn: CLOSED_TURN, tilt: 0 };
   const pointer = { x: 0, y: 0 };
   const PITCH = 0.62;
   const AIM = new Vector3(0, 8.4, -2);
   const BACK = new Vector3(0, Math.sin(PITCH), Math.cos(PITCH));
   camera.rotation.x = -PITCH;
-  // The corners of the open laptop, turned as far as it ever turns.
-  const top = [LID * Math.sin(FULLY_OPEN), -DEEP / 2 - LID * Math.cos(Math.PI - FULLY_OPEN)];
-  const CORNERS = [-0.2, 0.2].flatMap((turn) => [-WIDE / 2, WIDE / 2].flatMap((x) => [top, [-THICK, DEEP / 2], [-THICK, -DEEP / 2]]
-    .map(([y, z]) => new Vector3(x, y, z).applyAxisAngle(new Vector3(0, 1, 0), turn).sub(AIM).applyAxisAngle(new Vector3(1, 0, 0), PITCH))));
-  let far = 60;
+  const X = new Vector3(1, 0, 0);
+  const Y = new Vector3(0, 1, 0);
+  /** How far away the camera must be, so that all corners are in the picture. */
+  const distance = (angle, turn, tilt) => {
+    const half = Math.tan(MathUtils.degToRad(camera.fov / 2));
+    const edge = [LID * Math.sin(angle), -DEEP / 2 + 0.5 + LID * Math.cos(angle)];
+    return Math.max(...[-WIDE / 2, WIDE / 2].flatMap((x) => [edge, [-THICK, DEEP / 2], [-THICK, -DEEP / 2]].map(([y, z]) => {
+      const corner = new Vector3(x, y, z).applyAxisAngle(Y, turn).applyAxisAngle(X, tilt).sub(AIM).applyAxisAngle(X, PITCH);
+      return corner.z + Math.max(Math.abs(corner.x) / camera.aspect, Math.abs(corner.y)) / half;
+    })));
+  };
+  /** The distance for the open laptop, however it is turned, so that the pointer does not make it grow. */
+  let far = 0;
   let seen = false;
 
   const place = () => {
@@ -316,7 +332,8 @@ export const makeLaptop = async (scene, canvas) => {
     lid.rotation.x = -FULLY_OPEN * smooth;
     laptop.rotation.set(pose.tilt, pose.turn, 0);
     light.color.setScalar(MathUtils.smoothstep(pose.open, 0.55, 0.95));
-    camera.position.copy(AIM).addScaledVector(BACK, far * (1.05 - pose.full * 0.05));
+    const near = Math.max(far, distance(FULLY_OPEN * smooth, pose.turn, pose.tilt));
+    camera.position.copy(AIM).addScaledVector(BACK, near * (1.05 - pose.full * 0.05));
 
     for (const { cap, key, body, sign, depth } of keys) {
       const look = ["down", "now", "used"].find((name) => cap.classList.contains(name)) ?? "plain";
@@ -338,8 +355,8 @@ export const makeLaptop = async (scene, canvas) => {
     const side = chosen ? (chosen.nextElementSibling ? 1 : -1) : 0;
     pose.open = seen ? Math.min(1, pose.open + time / 1.7) : 0;
     near("full", scene.classList.contains("whole") ? 1 : 0, 6);
-    near("turn", (pose.open < 0.4 ? -0.5 : 0) + side * 0.1 + pointer.x * 0.13, 2.6);
-    near("tilt", pointer.y * 0.05, 2.6);
+    near("turn", (pose.open < 0.4 ? CLOSED_TURN : 0) + side * TURN.side + pointer.x * TURN.pointer, 2.6);
+    near("tilt", pointer.y * TURN.tilt, 2.6);
 
     for (const key of keys) {
       key.depth += ((key.cap.classList.contains("down") ? 1 : 0) - key.depth) * share(32);
@@ -350,37 +367,57 @@ export const makeLaptop = async (scene, canvas) => {
 
   // The graphics card gets its programs ready beside the page, which would stand still otherwise.
   await renderer.compileAsync(world, camera);
-  new ResizeObserver(() => {
+  const fit = (w, h) => {
     renderer.setPixelRatio(Math.min(2, devicePixelRatio));
-    renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
-    camera.aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
     camera.updateProjectionMatrix();
-    const half = Math.tan(MathUtils.degToRad(camera.fov / 2));
-    far = Math.max(...CORNERS.map(({ x, y, z }) => z + Math.max(Math.abs(x) / camera.aspect, Math.abs(y)) / half));
+    const most = TURN.side + TURN.pointer;
+    far = Math.max(...[-most, most].flatMap((turn) => [-TURN.tilt, TURN.tilt].map((tilt) => distance(FULLY_OPEN, turn, tilt))));
     place();
-  }).observe(canvas);
+  };
+  // The page hides the flat scene only after a picture that worked.
+  fit(640, 600);
 
-  addEventListener("pointermove", (event) => {
+  if (broken || gl.isContextLost()) {
+    renderer.dispose();
+    throw new Error("The first picture did not work");
+  }
+
+  const sizes = new ResizeObserver(() => {
+    if (canvas.clientWidth && canvas.clientHeight) {
+      fit(canvas.clientWidth, canvas.clientHeight);
+    }
+  });
+  sizes.observe(canvas);
+
+  const follow = (event) => {
     if (event.pointerType === "mouse") {
       const box = canvas.getBoundingClientRect();
       pointer.x = MathUtils.clamp((event.clientX - box.left - box.width / 2) / box.width, -1, 1);
       pointer.y = MathUtils.clamp((event.clientY - box.top - box.height / 2) / box.height, -1, 1);
     }
-  }, { passive: true });
+  };
+  addEventListener("pointermove", follow, { passive: true });
 
   const ray = new Raycaster();
-  const hit = (event, things) => {
+  const solid = [...keys.map(({ body }) => body), cover, display];
+  /** The first thing under the pointer. The lid may cover the keys. */
+  const hit = (event) => {
     const box = canvas.getBoundingClientRect();
     ray.setFromCamera(new Vector2(((event.clientX - box.left) / box.width) * 2 - 1, 1 - ((event.clientY - box.top) / box.height) * 2), camera);
-    return ray.intersectObjects(things, false)[0]?.object;
+    return ray.intersectObjects(solid, false)[0];
   };
-  const bodies = keys.map(({ body }) => body);
 
   return {
     /** Draws the next picture, `time` seconds after the last one. */
     move: (time) => {
       // The lid waits until a visitor can see it open.
-      seen ||= canvas.getBoundingClientRect().top < innerHeight * 0.6;
+      if (!seen) {
+        const { top, bottom, height } = canvas.getBoundingClientRect();
+        seen = Math.min(bottom, innerHeight) - Math.max(top, 0) > Math.min(height * 0.55, innerHeight * 0.5);
+      }
+
       step((speed) => 1 - Math.exp(-speed * time), time);
     },
     /** Goes to the end of all motion at once, for a page that stands still. */
@@ -389,7 +426,17 @@ export const makeLaptop = async (scene, canvas) => {
       pointer.x = pointer.y = 0;
       step(() => 1, 9);
     },
-    keyAt: (event) => hit(event, bodies)?.userData.cap.dataset.key,
-    onScreen: (event) => Boolean(hit(event, [display])),
+    keyAt: (event) => hit(event)?.object.userData.cap?.dataset.key,
+    onPlayer: (event) => {
+      const { object, uv } = hit(event) ?? {};
+      const x = uv?.x * SCREEN.w - box.x;
+      const y = (1 - uv?.y) * SCREEN.h - box.y;
+      return object === display && x >= 0 && x <= box.w && y >= 0 && y <= box.h;
+    },
+    dispose: () => {
+      sizes.disconnect();
+      removeEventListener("pointermove", follow);
+      renderer.dispose();
+    },
   };
 };

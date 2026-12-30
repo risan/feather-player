@@ -28,6 +28,7 @@ page = swap(page, '<link rel="stylesheet" href="/site.css">', `<style>${css}</st
 // files says that there is none, and the page keeps its flat scene.
 const [{ text: laptop }] = buildSync({
   entryPoints: ["laptop.js"], bundle: true, minify: true, format: "esm", target: "es2022", write: false,
+  legalComments: "none", banner: { js: `/*!\nthree.js\n${readFileSync("node_modules/three/LICENSE", "utf8")}*/` },
 }).outputFiles;
 const laptopName = `/laptop-${hash(laptop, "hex").slice(0, 10)}.js`;
 writeFileSync(`dist${laptopName}`, laptop);
