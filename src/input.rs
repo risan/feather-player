@@ -15,6 +15,8 @@ pub const LONG_SEEK_STEP: f64 = 60.0;
 pub const VOLUME_STEP: f32 = 0.05;
 /// Seconds that one press moves the subtitles.
 pub const SUBTITLE_STEP: f64 = 0.1;
+/// Seconds that one press moves the sound of a film.
+pub const SOUND_STEP: f64 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -59,6 +61,12 @@ pub enum Command {
     NextSubtitle,
     /// Shows the subtitles this many seconds later.
     Shift(f64),
+    /// Plays the sound this many seconds later.
+    ShiftSound(f64),
+    /// To the next chapter, or back.
+    Chapter(bool),
+    /// Saves the picture that shows as a file.
+    SavePicture,
     /// Keeps the window above the others, or lets it go.
     OnTop,
     Repeat(Repeat),
@@ -104,7 +112,13 @@ pub fn command(
     match key {
         VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => return Some(arrow(key, control, arrows)),
         VK_TAB => return Some(Command::Focus(shift)),
-        // Held, they move the subtitles on.
+        // Held, they move the sound or the subtitles on.
+        key if key == letter(b'G') && !control && shift => {
+            return Some(Command::ShiftSound(-SOUND_STEP));
+        }
+        key if key == letter(b'H') && !control && shift => {
+            return Some(Command::ShiftSound(SOUND_STEP));
+        }
         key if key == letter(b'G') && !control => return Some(Command::Shift(-SUBTITLE_STEP)),
         key if key == letter(b'H') && !control => return Some(Command::Shift(SUBTITLE_STEP)),
         _ => {}
@@ -136,12 +150,15 @@ pub fn command(
         key if (key == letter(b'W') || key == letter(b'Q')) && control => Command::Close,
         key if key == letter(b'V') && control => Command::Paste,
         key if key == letter(b'T') && control => Command::OnTop,
+        key if key == letter(b'S') && control => Command::SavePicture,
         _ if control => return None,
         VK_END if !shift => Command::End,
         VIRTUAL_KEY(digit @ 0x30..=0x39) if !shift => Command::Part(f64::from(digit - 0x30) / 10.0),
         key if key == letter(b'K') => Command::TogglePlay,
         key if key == letter(b'M') => Command::Mute,
         key if key == letter(b'F') => Command::FullScreen,
+        key if key == letter(b'N') && shift => Command::Chapter(true),
+        key if key == letter(b'P') && shift => Command::Chapter(false),
         key if key == letter(b'N') => Command::Next,
         key if key == letter(b'P') => Command::Previous,
         key if key == letter(b'L') => Command::List,
@@ -300,6 +317,33 @@ mod tests {
         assert_eq!(held(VK_SPACE), None);
         assert_eq!(held(VK_RIGHT), Some(Command::Seek(5.0)));
         assert_eq!(held(VK_TAB), Some(Command::Focus(false)));
+    }
+
+    #[test]
+    fn shift_and_control_make_other_keys_of_some_letters() {
+        let press = |letter: u8, control, shift, held| {
+            let key = VIRTUAL_KEY(u16::from(letter));
+
+            command(key, control, shift, held, false, false, Arrows::Playback)
+        };
+
+        assert_eq!(
+            press(b'N', false, true, false),
+            Some(Command::Chapter(true))
+        );
+        assert_eq!(
+            press(b'P', false, true, false),
+            Some(Command::Chapter(false))
+        );
+        assert_eq!(press(b'N', false, false, false), Some(Command::Next));
+        assert_eq!(press(b'S', true, false, false), Some(Command::SavePicture));
+        // Held, the sound moves on.
+        assert_eq!(
+            press(b'H', false, true, true),
+            Some(Command::ShiftSound(0.05))
+        );
+        assert_eq!(press(b'H', false, false, true), Some(Command::Shift(0.1)));
+        assert_eq!(press(b'S', true, false, true), None);
     }
 
     #[test]

@@ -18,12 +18,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::core::{Interface, Result};
 
+use crate::chapters::Chapter;
 use crate::layout::{Kind, Layout, MenuKind, Part, Rect, Row};
 use crate::media::Tags;
 use crate::subtitle::Text;
 use crate::video::Gpu;
 pub use menus::keys_text;
-use subtitles::Said;
+use subtitles::{Said, Seen};
 use tools::*;
 
 /// The files of the list and the name of where they are.
@@ -97,8 +98,17 @@ pub struct Playback {
     pub cover: Option<Arc<Vec<u8>>>,
     /// The subtitles of this moment.
     pub said: Vec<Arc<Text>>,
+    pub chapters: Arc<Vec<Chapter>>,
     /// There are sound or subtitle tracks to choose from.
     pub tracks: bool,
+}
+
+/// The picture under a scene.
+#[derive(Clone, Copy)]
+pub struct Film {
+    pub area: Rect,
+    /// How many pixels of the file it is wide and high.
+    pub pixels: (i32, i32),
 }
 
 /// What is drawn besides the picture.
@@ -126,6 +136,8 @@ pub struct Report {
     pub label: String,
     pub update: String,
     pub keys: String,
+    /// The time under the mouse on the seek bar, and its chapter.
+    pub place: String,
 }
 
 pub struct Painter {
@@ -139,6 +151,7 @@ pub struct Painter {
     /// The cover's pixels and the brush that draws them.
     cover: Option<(Arc<Vec<u8>>, ID2D1BitmapBrush1)>,
     said: Option<Said>,
+    seen: Option<Seen>,
     /// See `Painter::units`.
     units: RefCell<Vec<u16>>,
     target: Option<ID2D1Bitmap1>,
@@ -182,6 +195,7 @@ impl Painter {
             bottom_shade,
             cover: None,
             said: None,
+            seen: None,
             units: RefCell::default(),
             target: None,
         })
@@ -192,13 +206,18 @@ impl Painter {
         self.target = None;
     }
 
-    /// Draws over `back_buffer`. `picture` is where a picture is under the scene.
+    /// Nothing is drawn over the film, so the card need not hold the last picture subtitle.
+    pub fn rest(&mut self) {
+        self.seen = None;
+    }
+
+    /// Draws over `back_buffer`. `film` is the picture under the scene, if there is one.
     pub fn draw(
         &mut self,
         back_buffer: &ID3D11Texture2D,
         dpi: f32,
         scene: &Scene,
-        picture: Option<Rect>,
+        film: Option<Film>,
     ) -> Result<Report> {
         // SAFETY: the bitmap wraps the back buffer until `release_target`, and every draw happens
         // between BeginDraw and EndDraw.
@@ -225,7 +244,7 @@ impl Painter {
             self.context.SetDpi(dpi, dpi);
             self.context.BeginDraw();
 
-            if picture.is_none() {
+            if film.is_none() {
                 let black = matches!(scene.playback.kind, Kind::Video | Kind::Opening);
                 let background = if black {
                     colour(0x000000ff)
@@ -237,10 +256,10 @@ impl Painter {
         }
 
         let mut report = Report {
-            picture: picture.unwrap_or_default(),
+            picture: film.map(|film| film.area).unwrap_or_default(),
             ..Report::default()
         };
-        let result = self.parts(scene, picture, &mut report);
+        let result = self.parts(scene, film, &mut report);
 
         // SAFETY: ends the drawing begun above.
         unsafe {
@@ -251,7 +270,7 @@ impl Painter {
         }
     }
 
-    fn parts(&mut self, scene: &Scene, picture: Option<Rect>, report: &mut Report) -> Result<()> {
+    fn parts(&mut self, scene: &Scene, film: Option<Film>, report: &mut Report) -> Result<()> {
         let Scene {
             view,
             playback,
@@ -281,11 +300,26 @@ impl Painter {
         // The message of a damaged file has its own place above the bottom.
         let message_top = layout.stage.bottom - if opacity > 0.0 { 96.0 } else { 40.0 };
 
-        if let Some(picture) = picture
+        let image = playback.said.iter().rfind(|text| text.image.is_some());
+
+        // Its pictures hold memory of the graphics card.
+        if image.is_none() {
+            self.seen = None;
+        }
+
+        if let Some(film) = film
             && !playback.said.is_empty()
         {
             let lowest = (!playback.message.is_empty()).then_some(message_top - 4.0);
-            self.subtitles(&playback.said, picture, layout, opacity, lowest, report)?;
+
+            match image {
+                Some(image) => {
+                    self.picture_subtitle(image, film, layout, opacity, lowest, report);
+                }
+                None => {
+                    self.subtitles(&playback.said, film.area, layout, opacity, lowest, report)?;
+                }
+            }
         }
 
         // Under the controls and the messages, which must be read over it.
@@ -294,7 +328,7 @@ impl Painter {
         }
 
         if opacity > 0.0 {
-            self.controls(scene, opacity)?;
+            self.controls(scene, opacity, report)?;
         }
 
         if video && !playback.message.is_empty() {

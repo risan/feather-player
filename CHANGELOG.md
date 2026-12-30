@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+New:
+- **Picture subtitles** of Blu-rays (PGS), DVDs and television (DVB) show. They are listed with the other subtitles.
+- **Chapters** are marked on the seek bar, which also says their names. **Shift+N** and **Shift+P** go to the next and the previous one, and the right click menu lists them.
+- **Sound that comes too soon or too late** in a film, as with some wireless headphones: **Shift+G** and **Shift+H** move it by 0.05 seconds. It stays that way for all films until you close the window.
+- **Save the picture** that shows with **Ctrl+S**. It goes to `Pictures\Feather Player` as a PNG file, in the size of the film and without the subtitles.
+
 ## 0.4.1
 
 Better:

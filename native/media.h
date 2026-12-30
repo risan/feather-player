@@ -120,12 +120,37 @@ typedef struct {
 // A subtitle as the file holds it. `data` is valid until the next call.
 typedef struct {
     int32_t stream;
+    // Of a text subtitle.
     const uint8_t *data;
     int32_t size;
     double time;
     // 0 when the file does not say.
     double duration;
+    // Of a picture subtitle: how many pictures show from now on, where 0 ends the ones before. -1 for
+    // text, and for a packet that says nothing about it.
+    int32_t pictures;
+    // The size of the screen that the pictures have their places on.
+    int32_t width;
+    int32_t height;
 } FeatherSubtitle;
+
+// A picture of the latest subtitle, valid until the next one.
+typedef struct {
+    int32_t left;
+    int32_t top;
+    int32_t width;
+    int32_t height;
+    // Rows of numbers of `colours`, `pitch` bytes apart.
+    const uint8_t *pixels;
+    int32_t pitch;
+    // 256 of them, as 0xAARRGGBB.
+    const uint32_t *colours;
+} FeatherSubtitlePicture;
+
+typedef struct {
+    double start;
+    char title[256];
+} FeatherChapter;
 
 // How much the picture decoder leaves out to keep up.
 enum {
@@ -168,8 +193,16 @@ void feather_read_subtitles(FeatherMedia *media);
 // Reads the file up to `until` seconds before its packets are asked for, within the limits of the
 // queues. A call reads a few packets, and returns 1 when there is more to read.
 int32_t feather_read_ahead(FeatherMedia *media, double until);
+// Also reads one stream of picture subtitles, or none for a negative `stream`. They come from the next
+// packets on, so seek to see what shows now. Returns 1, or 0 when that stream cannot be decoded.
+int32_t feather_select_pictures(FeatherMedia *media, int32_t stream);
 // Returns 1 with the next subtitle that was read, or 0.
 int32_t feather_next_subtitle(FeatherMedia *media, FeatherSubtitle *subtitle);
+// Returns 1 with picture `index` of that subtitle, or 0 when it cannot be shown.
+int32_t feather_subtitle_picture(const FeatherMedia *media, int32_t index, FeatherSubtitlePicture *picture);
+
+// Returns 1 with chapter `index`, or 0 past the last one.
+int32_t feather_chapter(const FeatherMedia *media, int32_t index, FeatherChapter *chapter);
 
 // Each of the two opens its decoder once. A second call fails.
 // Returns 1 when the graphics card decodes, 0 when the processor does, and a negative number on failure.

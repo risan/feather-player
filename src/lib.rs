@@ -1,4 +1,5 @@
 mod audio;
+mod chapters;
 mod folder;
 mod frame;
 mod http;
@@ -15,6 +16,7 @@ mod plugin;
 mod render;
 pub mod selftest;
 mod shell;
+mod snapshot;
 mod subtitle;
 mod sys;
 mod tracks;

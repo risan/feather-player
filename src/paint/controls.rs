@@ -5,7 +5,11 @@ use windows::core::Result;
 
 use super::tools::*;
 use super::{Painter, Report, Scene, View};
+use crate::chapters;
 use crate::layout::{self, Layout, MenuKind, Part, Rect, Situation};
+
+/// The least width between two marks of chapters.
+const CHAPTER_ROOM: f32 = 6.0;
 
 impl Painter {
     pub(super) fn title_bar(
@@ -131,7 +135,7 @@ impl Painter {
         }
     }
 
-    pub(super) fn controls(&self, scene: &Scene, opacity: f32) -> Result<()> {
+    pub(super) fn controls(&self, scene: &Scene, opacity: f32, report: &mut Report) -> Result<()> {
         let Scene {
             view,
             playback,
@@ -152,7 +156,7 @@ impl Painter {
             let (part, rect) = (*part, *rect);
 
             match part {
-                Part::Seek => self.seek_bar(scene, rect)?,
+                Part::Seek => self.seek_bar(scene, rect, report)?,
                 Part::Play | Part::Previous | Part::Next => {
                     let (glyph, format) = match part {
                         Part::Previous => (self.glyphs.previous, &self.formats.icon),
@@ -253,7 +257,7 @@ impl Painter {
         colour(0xffffff59)
     }
 
-    fn seek_bar(&self, scene: &Scene, rect: Rect) -> Result<()> {
+    fn seek_bar(&self, scene: &Scene, rect: Rect, report: &mut Report) -> Result<()> {
         let Scene {
             view,
             playback,
@@ -284,6 +288,17 @@ impl Painter {
         }
 
         self.round(bar(0.0, played), 2.0, ACCENT);
+        // A gap in the bar where a chapter starts, unless it would leave only crumbs.
+        let mut last = 0.0;
+
+        for chapter in playback.chapters.iter() {
+            let at = (chapter.start / duration) as f32 * length;
+
+            if at - last >= CHAPTER_ROOM && length - at >= CHAPTER_ROOM {
+                self.fill(bar(at - 1.0, at + 1.0), colour(0x000000e0));
+                last = at;
+            }
+        }
 
         if view.focus == Some(Part::Seek) {
             self.outline(
@@ -299,12 +314,19 @@ impl Painter {
         }
 
         if let Some(pointed) = pointed {
-            let text = layout::clock_text(pointed * duration);
+            let mut text = layout::clock_text(pointed * duration);
+
+            if let Some(chapter) = chapters::at(&playback.chapters, pointed * duration) {
+                text = format!("{text}  {}", playback.chapters[chapter].name);
+            }
+
             let width = self.width(&text, &self.formats.small)? + 14.0;
+            let width = width.min(layout.stage.width() - 4.0);
             let left = (start + pointed as f32 * length - width / 2.0)
                 .clamp(layout.stage.left + 2.0, layout.stage.right - width - 2.0);
             let pill = Rect::new(left, top - 26.0, width, 20.0);
             self.pill(&text, &self.formats.small, pill, WHITE);
+            report.place = text;
         }
 
         Ok(())

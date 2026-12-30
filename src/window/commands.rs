@@ -10,12 +10,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_ME
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, KEY_LABEL, NOTICE, TOOLTIP_TIMER};
+use crate::chapters::{self, Chapter};
 use crate::frame::{self, Windowed};
 use crate::input::{self, Arrows, Command};
 use crate::layout::{self, Kind, MenuKind, Part, SPEEDS};
 use crate::memory::Change;
 use crate::player::Session;
-use crate::playlist::{Previous, Repeat};
+use crate::playlist::{self, Previous, Repeat};
 use crate::sys;
 use crate::{overlay, paint, shell, web};
 
@@ -174,6 +175,40 @@ impl App {
         self.label(text, Some(part), KEY_LABEL);
     }
 
+    /// Goes to the chapter that `pick` chooses, and says which it is.
+    pub(super) fn go_to_chapter(&self, pick: impl FnOnce(&[Chapter], f64) -> Option<usize>) {
+        let gone = self.with_session(|session| {
+            let none = session.shared.state().chapters.is_empty();
+
+            (none, session.go_to_chapter(pick))
+        });
+        let text = match gone {
+            Some((_, Some(chapter))) => {
+                format!("{}  {}", layout::clock_text(chapter.start), chapter.name)
+            }
+            Some((true, None)) => "No chapters".into(),
+            _ => return,
+        };
+        self.label(text, None, KEY_LABEL);
+    }
+
+    /// Saves the picture that shows. A notice says how that went.
+    fn save_picture(&self) {
+        if self.playing().0 != Kind::Video {
+            return;
+        }
+
+        let name = self.with_session(|session| {
+            let title = session.shared.state().title.clone();
+
+            title.unwrap_or_else(|| playlist::stem(&session.path))
+        });
+
+        if let Some(renderer) = self.renderer.borrow().as_ref() {
+            renderer.save_picture(name.unwrap_or_default());
+        }
+    }
+
     fn volume_text(&self) -> String {
         layout::volume_text(self.volume.get(), self.muted.get())
     }
@@ -217,6 +252,8 @@ impl App {
                 | Command::NextSound
                 | Command::NextSubtitle
                 | Command::Shift(_)
+                | Command::ShiftSound(_)
+                | Command::SavePicture
         );
         // A file that cannot be played has nothing to start or to run faster.
         let needs_playback = matches!(
@@ -355,6 +392,10 @@ impl App {
             Command::NextSound => self.next_sound(),
             Command::NextSubtitle => self.next_subtitle(),
             Command::Shift(seconds) => self.shift_subtitles(seconds),
+            Command::ShiftSound(seconds) => self.shift_sound(seconds),
+            Command::Chapter(true) => self.go_to_chapter(chapters::next),
+            Command::Chapter(false) => self.go_to_chapter(chapters::previous),
+            Command::SavePicture => self.save_picture(),
             Command::OnTop => {
                 frame::set_on_top(self.window, !frame::is_on_top(self.window));
                 // Windows takes it only from a window that is in front.

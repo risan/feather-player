@@ -584,13 +584,9 @@ With-Feather 'Subtitles beside and inside a film (AC6)' "`"$film`"" {
     Key T
     Check 'T opens the menu of sound and subtitles' (Wait-For { (MenuOpen) -and (Menu-Text) -match 'Open a file' }) (Menu-Text)
     $expected = @('Sound', 'English *', 'German, Commentary', 'Subtitles', 'Off', 'English', 'German, Signs',
-        'French', 'Japanese (not supported)', 'German *', "Open a file$([char] 0x2026)")
+        'French', 'Japanese', 'German *', "Open a file$([char] 0x2026)")
     Check 'it names each track, and marks what is on' (((Menu-Lines) -join '|') -eq ($expected -join '|')) ((Menu-Lines) -join '|')
     Shot 'tracks-menu'
-    $item = Get-Part 109
-    Click ($item.x + 20) ($item.y + $item.height / 2)
-    Start-Sleep -Milliseconds 300
-    Check 'a track that is not supported cannot be chosen' ((MenuOpen) -and (Subtitle) -match '^Deutsch') (Subtitle)
     Key Escape
     Check 'Esc closes the menu' (-not (MenuOpen))
 
@@ -635,7 +631,9 @@ With-Feather 'Subtitles beside and inside a film (AC6)' "`"$film`"" {
     Key S
     Check 'then WebVTT' (Wait-For { (Subtitle) -match '^French \d$' }) (Subtitle)
     Key S
-    Check 'then it passes over the picture track to the file beside' (Wait-For { (Subtitle) -match '^Deutsch \d$' }) (Subtitle)
+    Check 'then the picture track, which has nothing in it' (Wait-For { (Label-Text) -eq 'Subtitles: Japanese' -and (Subtitle) -eq '' }) "$(Label-Text) $(Subtitle)"
+    Key S
+    Check 'then the file beside' (Wait-For { (Subtitle) -match '^Deutsch \d$' }) (Subtitle)
     Key S
     Check 'then none' (Wait-For { (Label-Text) -eq 'Subtitles off' -and (Subtitle) -eq '' }) "$(Label-Text) $(Subtitle)"
     Key S

@@ -13,8 +13,12 @@ Part of the contract for slice 3, together with the items marked (3) in `control
   right click menu has Sound and Subtitles too.
 
 ## Subtitles
-- Text only: SRT, ASS/SSA (as plain text), WebVTT and mov_text, inside the file or beside it. Picture
-  subtitles (PGS, DVD) are listed dimmed as `not supported`.
+- Text: SRT, ASS/SSA (as plain text), WebVTT and mov_text, inside the file or beside it.
+- Pictures: PGS, DVD and DVB, inside the file only. Other kinds are listed dimmed as `not supported`.
+  Only the track that is on is read and decoded, and at most 4 MB of it is kept, as numbers of a palette. The
+  graphics card holds the one that shows. Choosing one reads the file again from the key picture before.
+- A picture shows where its file wants it. Its screen can be higher or wider than a film that was cut, so
+  parts at the bottom move up into the window, and above the controls while these show.
 - A file beside the video with the same name, or the same name plus a language (`Film.en.srt`), is found
   and listed. Dropping a subtitle file on a playing video loads it.
 - What is on at the start: the track that the user chose last for this file, or else one with the forced
@@ -32,6 +36,21 @@ Part of the contract for slice 3, together with the items marked (3) in `control
 - Subtitle text and files are untrusted: a file over 10 MB is refused with a message, long lines and
   lines without end are bounded, and nothing in them can open another file. A file with more cues than
   fit (20,000 or 4 MB) shows its first ones.
+
+## Sound that is moved
+- Shift G and Shift H play the sound of a film 0.05 s earlier and later, up to 2 s; the label says
+  `Sound +0.05 s`. It stays for all films until the window closes, because it belongs to the speakers.
+  Music has no such shift.
+
+## Chapters
+- Gaps in the seek bar mark them, at least 6 DIP apart. The time under the mouse has the chapter's name.
+- Shift N goes to the next one. Shift P goes to the start of this one, or in its first 3 s to the one before.
+  The right click menu lists them when there are two or more.
+
+## Saved pictures
+- Ctrl S saves the picture that shows as `Pictures\Feather Player\<film> 0-12-34.png`: in the size and shape
+  of the film, without subtitles and controls. Nothing is overwritten. With `FEATHER_DATA` set, it goes
+  to `Pictures` in that folder.
 
 ## What Feather remembers
 - Volume, mute, window size and place, and per file: position, sound and subtitle track. Speed always

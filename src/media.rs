@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::core::Interface;
 
+use crate::chapters::{self, Chapter};
+use crate::subtitle::{self, Image, ImagePart};
 use crate::web::Stream;
 
 mod ffi {
@@ -86,6 +89,26 @@ mod ffi {
         pub size: i32,
         pub time: f64,
         pub duration: f64,
+        pub pictures: i32,
+        pub width: i32,
+        pub height: i32,
+    }
+
+    #[repr(C)]
+    pub struct FeatherSubtitlePicture {
+        pub left: i32,
+        pub top: i32,
+        pub width: i32,
+        pub height: i32,
+        pub pixels: *const u8,
+        pub pitch: i32,
+        pub colours: *const u32,
+    }
+
+    #[repr(C)]
+    pub struct FeatherChapter {
+        pub start: f64,
+        pub title: [u8; 256],
     }
 
     pub const SOUND: i32 = 1;
@@ -126,6 +149,17 @@ mod ffi {
         pub fn feather_next_subtitle(
             media: *mut FeatherMedia,
             subtitle: *mut FeatherSubtitle,
+        ) -> i32;
+        pub fn feather_select_pictures(media: *mut FeatherMedia, stream: i32) -> i32;
+        pub fn feather_subtitle_picture(
+            media: *const FeatherMedia,
+            index: i32,
+            picture: *mut FeatherSubtitlePicture,
+        ) -> i32;
+        pub fn feather_chapter(
+            media: *const FeatherMedia,
+            index: i32,
+            chapter: *mut FeatherChapter,
         ) -> i32;
         pub fn feather_set_skip(media: *mut FeatherMedia, skip: i32);
         pub fn feather_duration(media: *const FeatherMedia) -> f64;
@@ -228,10 +262,49 @@ pub struct Track {
 /// A subtitle as the file holds it.
 pub struct Subtitle<'a> {
     pub stream: i32,
+    /// Of a text subtitle.
     pub data: &'a [u8],
     pub time: f64,
     /// 0 when the file does not say.
     pub duration: f64,
+    /// Of a picture subtitle: what shows from now on. One without parts ends what showed before.
+    pub image: Option<Image>,
+}
+
+/// The pictures that one subtitle can have: PGS allows two, and DVB some more.
+const IMAGE_PARTS: i32 = 16;
+/// The longest side of one, which every graphics card can take.
+const IMAGE_SIDE: usize = 4096;
+
+/// The rows and the columns of a picture that hold something to see. DVB and DVD often have a wide
+/// transparent edge, which would only take memory. None when nothing can be seen.
+fn visible_area<'a>(
+    rows: impl Iterator<Item = &'a [u8]>,
+    colours: &[u32],
+) -> Option<(Range<usize>, Range<usize>)> {
+    let seen = |number: &u8| colours[usize::from(*number)] >> 24 != 0;
+    let mut area: Option<(Range<usize>, Range<usize>)> = None;
+
+    for (line, row) in rows.enumerate() {
+        let Some(first) = row.iter().position(seen) else {
+            continue;
+        };
+        let end = row.iter().rposition(seen).unwrap_or(first) + 1;
+        let (top, left, right) = area.take().map_or((line, first, end), |(lines, columns)| {
+            (lines.start, columns.start.min(first), columns.end.max(end))
+        });
+        area = Some((top..line + 1, left..right));
+    }
+
+    area
+}
+
+/// A colour as Direct2D wants its bytes: blue, green, red and alpha, each times the alpha.
+fn premultiplied(colour: u32) -> [u8; 4] {
+    let [blue, green, red, alpha] = colour.to_le_bytes();
+    let times = |part: u8| ((u32::from(part) * u32::from(alpha) + 127) / 255) as u8;
+
+    [times(blue), times(green), times(red), alpha]
 }
 
 /// How much the picture decoder leaves out to keep up.
@@ -602,19 +675,108 @@ impl Media {
         self.play(|raw| unsafe { ffi::feather_read_ahead(raw, until) }) == 1
     }
 
-    pub fn next_subtitle(&mut self) -> Option<Subtitle<'_>> {
-        let mut subtitle = ffi::FeatherSubtitle {
-            stream: 0,
-            data: std::ptr::null(),
-            size: 0,
-            time: 0.0,
-            duration: 0.0,
+    /// Also reads one stream of picture subtitles, or none. They come from the next packets on, so
+    /// seek to see what shows now. Returns false when that stream cannot be decoded.
+    pub fn select_pictures(&mut self, stream: Option<i32>) -> bool {
+        // SAFETY: `raw` is open.
+        unsafe { ffi::feather_select_pictures(self.raw.as_ptr(), stream.unwrap_or(-1)) == 1 }
+    }
+
+    /// The pictures of the latest subtitle, copied and bounded: they come from the file.
+    fn image(&self, subtitle: &ffi::FeatherSubtitle) -> Image {
+        let mut image = Image {
+            screen: (subtitle.width.max(1) as u32, subtitle.height.max(1) as u32),
+            parts: Vec::new(),
         };
+        // Some of what a track can keep is left for the colours.
+        let mut room = subtitle::BYTES - subtitle::BYTES / 64;
+
+        for index in 0..subtitle.pictures.min(IMAGE_PARTS) {
+            // SAFETY: FeatherSubtitlePicture holds numbers and pointers, for which zero is valid.
+            let mut part: ffi::FeatherSubtitlePicture = unsafe { std::mem::zeroed() };
+            // SAFETY: `raw` is open and `part` is writable.
+            let there =
+                unsafe { ffi::feather_subtitle_picture(self.raw.as_ptr(), index, &mut part) } == 1;
+
+            if !there {
+                continue;
+            }
+
+            // SAFETY: C checked that `pixels` holds `height` rows of `width` bytes, `pitch` bytes
+            // apart, and they stay until the next subtitle is taken.
+            let row = |line: usize| unsafe {
+                std::slice::from_raw_parts(
+                    part.pixels.add(line * part.pitch as usize),
+                    part.width as usize,
+                )
+            };
+            // SAFETY: the decoders make a table of 256 colours for each picture.
+            let colours = unsafe { std::slice::from_raw_parts(part.colours, 256) };
+            let Some((lines, columns)) = visible_area((0..part.height as usize).map(row), colours)
+            else {
+                continue;
+            };
+            let size = lines.len() * columns.len();
+
+            if size > room || lines.len() > IMAGE_SIDE || columns.len() > IMAGE_SIDE {
+                continue;
+            }
+
+            room -= size;
+            let mut pixels = Vec::with_capacity(size);
+
+            for line in lines.clone() {
+                pixels.extend_from_slice(&row(line)[columns.clone()]);
+            }
+
+            image.parts.push(ImagePart {
+                left: part.left.saturating_add(columns.start as i32),
+                top: part.top.saturating_add(lines.start as i32),
+                width: columns.len() as u32,
+                height: lines.len() as u32,
+                pixels,
+                colours: colours
+                    .iter()
+                    .map(|colour| premultiplied(*colour))
+                    .collect(),
+            });
+        }
+
+        image
+    }
+
+    /// The chapters of the file, in their order. A file with only one has none.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        let mut found = Vec::new();
+
+        for index in 0..chapters::MOST as i32 {
+            let mut chapter = ffi::FeatherChapter {
+                start: 0.0,
+                title: [0; 256],
+            };
+            // SAFETY: `raw` is open and `chapter` is writable.
+            if unsafe { ffi::feather_chapter(self.raw.as_ptr(), index, &mut chapter) } == 0 {
+                break;
+            }
+
+            found.push(Chapter {
+                start: chapter.start,
+                name: one_line(&chapter.title),
+            });
+        }
+
+        chapters::in_order(found, self.duration())
+    }
+
+    pub fn next_subtitle(&mut self) -> Option<Subtitle<'_>> {
+        // SAFETY: FeatherSubtitle holds numbers and a pointer, for which zero is a valid value.
+        let mut subtitle: ffi::FeatherSubtitle = unsafe { std::mem::zeroed() };
         // SAFETY: `raw` is open and `subtitle` is writable.
         if unsafe { ffi::feather_next_subtitle(self.raw.as_ptr(), &mut subtitle) } == 0 {
             return None;
         }
 
+        let image = (subtitle.pictures >= 0).then(|| self.image(&subtitle));
         let data = match subtitle.data.is_null() {
             true => &[],
             // SAFETY: `data` holds `size` bytes until the next call on this media, which the borrow
@@ -629,6 +791,7 @@ impl Media {
             data,
             time: subtitle.time,
             duration: subtitle.duration,
+            image,
         })
     }
 
@@ -835,6 +998,27 @@ unsafe impl Send for Picture {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_visible_part_of_a_subtitle_is_kept() {
+        let mut colours = [0; 256];
+        colours[1] = 0xff00_0000;
+        // White, but transparent.
+        colours[2] = 0x00ff_ffff;
+        let area = |rows: &[[u8; 5]]| visible_area(rows.iter().map(|row| &row[..]), &colours);
+
+        assert_eq!(area(&[[0, 2, 0, 2, 0]; 3]), None);
+        assert_eq!(
+            area(&[
+                [0, 0, 2, 0, 0],
+                [0, 0, 0, 1, 0],
+                [2, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0],
+                [0; 5]
+            ]),
+            Some((1..4, 1..4))
+        );
+    }
 
     #[test]
     fn the_format_line_names_what_the_file_says() {

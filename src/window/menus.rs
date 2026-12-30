@@ -6,6 +6,7 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, POINT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 
 use super::{App, KEY_LABEL, NOTICE};
+use crate::chapters;
 use crate::frame;
 use crate::input::Command;
 use crate::layout::{self, Action, Kind, Layout, Part, Row};
@@ -170,6 +171,16 @@ impl App {
         }
     }
 
+    pub(super) fn shift_sound(&self, seconds: f64) {
+        let delay = self.with_session(|session| session.shift_sound(seconds));
+
+        if let Some(delay) = delay.flatten() {
+            // The next films play on the same speakers.
+            self.delay.set(delay);
+            self.label(format!("Sound {delay:+.2} s"), None, KEY_LABEL);
+        }
+    }
+
     fn recent_path(&self, index: usize) -> Option<PathBuf> {
         let memory = self.memory.borrow();
 
@@ -256,6 +267,18 @@ impl App {
         let situation = self.situation();
         let offered = self.update.get();
         self.read_daily();
+        let (chapters, chapter, sound) = self
+            .with_session(|session| {
+                let state = session.shared.state();
+                let now = chapters::at(&state.chapters, state.position());
+
+                (
+                    state.chapters.clone(),
+                    now,
+                    state.info.is_some_and(|info| info.has_audio),
+                )
+            })
+            .unwrap_or_default();
         let state = MenuState {
             file: file
                 && !self
@@ -272,6 +295,9 @@ impl App {
             speed: self.speed.get(),
             repeat: self.repeat.get(),
             tracks: self.rows(),
+            sound_delay: (sound && kind == Kind::Video).then(|| self.delay.get()),
+            chapters,
+            chapter,
             delay: self
                 .with_session(|session| session.shared.state().subtitles.offset)
                 .unwrap_or(0.0),
@@ -295,8 +321,12 @@ impl App {
 
         match chosen {
             // These belong to the file that the menu was made for.
-            Some(Chosen::Track(_) | Chosen::Command(Command::Shift(_)))
-                if self.sessions.get() != session => {}
+            Some(
+                Chosen::Track(_)
+                | Chosen::Chapter(_)
+                | Chosen::Command(Command::Shift(_) | Command::ShiftSound(_) | Command::SavePicture),
+            ) if self.sessions.get() != session => {}
+            Some(Chosen::Chapter(index)) => self.go_to_chapter(|_, _| Some(index)),
             Some(Chosen::Track(action)) => self.choose(action),
             Some(Chosen::Command(command)) => self.command(command),
             Some(Chosen::ShowInExplorer) => {

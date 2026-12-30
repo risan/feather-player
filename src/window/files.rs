@@ -84,6 +84,7 @@ impl App {
                 resume: remembered.position,
                 sound: remembered.sound,
                 subtitle: remembered.subtitle,
+                delay: self.delay.get(),
                 folder: self.folder.clone(),
                 slow: self.slow,
             };

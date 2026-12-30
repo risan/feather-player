@@ -55,6 +55,9 @@ static const size_t QUEUE_LIMIT[2] = {64 * 1024 * 1024, 8 * 1024 * 1024};
 #define TRACKS 64
 #define SUBTITLES 1000
 #define SUBTITLE_BYTES (64 * 1024)
+// One that is a picture, and the pixels of the screen that it is for.
+#define PICTURE_BYTES (2 * 1024 * 1024)
+#define PICTURE_PIXELS (4096 * 2304)
 // The memory that the subtitles which wait can keep alive.
 #define SUBTITLE_QUEUE (4 * 1024 * 1024)
 
@@ -164,6 +167,10 @@ struct FeatherMedia {
     int reads_subtitles;
     AVFifo *subtitles;
     AVPacket *subtitle;
+    // The stream of picture subtitles that is read too, or -1, and what its latest packet shows.
+    int picture_stream;
+    AVCodecContext *picture_decoder;
+    AVSubtitle pictures;
     int rotation;
     Times times[2];
     // The jumps forward that were read, in the order of their raw times.
@@ -231,6 +238,7 @@ static size_t packet_cost(const AVPacket *packet) {
 static void clear_subtitles(FeatherMedia *m) {
     free_packets(m->subtitles);
     av_packet_free(&m->subtitle);
+    avsubtitle_free(&m->pictures);
     m->subtitle_bytes = 0;
 }
 
@@ -417,8 +425,8 @@ static int is_text(enum AVCodecID id) {
 static int is_read_subtitle(const FeatherMedia *m, int index) {
     const AVCodecParameters *stream = m->format->streams[index]->codecpar;
 
-    return m->reads_subtitles && index < TRACKS && stream->codec_type == AVMEDIA_TYPE_SUBTITLE &&
-           is_text(stream->codec_id);
+    return index == m->picture_stream || (m->reads_subtitles && index < TRACKS &&
+                                          stream->codec_type == AVMEDIA_TYPE_SUBTITLE && is_text(stream->codec_id));
 }
 
 static void discard_other_streams(FeatherMedia *m) {
@@ -483,6 +491,7 @@ void feather_close(FeatherMedia *m) {
         av_fifo_freep2(&m->subtitles);
     }
 
+    avcodec_free_context(&m->picture_decoder);
     swr_free(&m->resampler);
     av_channel_layout_uninit(&m->out_layout);
     av_channel_layout_uninit(&m->in_layout);
@@ -624,6 +633,7 @@ FeatherMedia *feather_open(const char *path, const FeatherReader *readers, int32
     m->check = check;
     m->opaque = opaque;
     m->speed = 1;
+    m->picture_stream = -1;
 
     for (int kind = 0; kind < 2; kind++) {
         m->stream[kind] = -1;
@@ -746,8 +756,47 @@ void feather_read_subtitles(FeatherMedia *m) {
     }
 }
 
+// Decodes the picture subtitle that was taken, and describes what it shows.
+static void decode_pictures(FeatherMedia *m, FeatherSubtitle *out) {
+    AVCodecContext *decoder = m->picture_decoder;
+    AVSubtitle *pictures = &m->pictures;
+    int complete = 0;
+    out->size = 0;
+
+    if (out->stream != m->picture_stream ||
+        avcodec_decode_subtitle2(decoder, pictures, &complete, m->subtitle) < 0 || !complete) {
+        return;
+    }
+
+    if (pictures->pts != AV_NOPTS_VALUE) {
+        out->time = (double)pictures->pts / AV_TIME_BASE - m->start;
+    }
+
+    out->time += pictures->start_display_time / 1000.0;
+
+    if (pictures->end_display_time != UINT32_MAX && pictures->end_display_time > pictures->start_display_time) {
+        out->duration = (pictures->end_display_time - pictures->start_display_time) / 1000.0;
+    } else if (decoder->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE) {
+        // The next one ends it. What a container says instead is often wrong.
+        out->duration = 0;
+    }
+
+    out->pictures = (int32_t)pictures->num_rects;
+    out->width = decoder->width;
+    out->height = decoder->height;
+
+    if ((out->width <= 0 || out->height <= 0) && m->stream[VIDEO] >= 0) {
+        const AVCodecParameters *video = m->format->streams[m->stream[VIDEO]]->codecpar;
+        out->width = video->width;
+        out->height = video->height;
+    }
+}
+
 int32_t feather_next_subtitle(FeatherMedia *m, FeatherSubtitle *out) {
     av_packet_free(&m->subtitle);
+    avsubtitle_free(&m->pictures);
+    memset(out, 0, sizeof(*out));
+    out->pictures = -1;
 
     if (!m->format || av_fifo_read(m->subtitles, &m->subtitle, 1) < 0) {
         return 0;
@@ -755,12 +804,36 @@ int32_t feather_next_subtitle(FeatherMedia *m, FeatherSubtitle *out) {
 
     m->subtitle_bytes -= packet_cost(m->subtitle);
 
-    AVRational base = m->format->streams[m->subtitle->stream_index]->time_base;
+    const AVStream *stream = m->format->streams[m->subtitle->stream_index];
+    AVRational base = stream->time_base;
     out->stream = m->subtitle->stream_index;
     out->data = m->subtitle->data;
     out->size = m->subtitle->size;
     out->time = m->subtitle->pts * av_q2d(base) - m->start;
     out->duration = m->subtitle->duration > 0 ? m->subtitle->duration * av_q2d(base) : 0;
+
+    if (!is_text(stream->codecpar->codec_id)) {
+        decode_pictures(m, out);
+    }
+
+    return 1;
+}
+
+int32_t feather_subtitle_picture(const FeatherMedia *m, int32_t index, FeatherSubtitlePicture *out) {
+    const AVSubtitleRect *rect = index >= 0 && index < (int)m->pictures.num_rects ? m->pictures.rects[index] : NULL;
+
+    if (!rect || rect->type != SUBTITLE_BITMAP || !rect->data[0] || !rect->data[1] || rect->w <= 0 || rect->h <= 0 ||
+        rect->linesize[0] < rect->w || (int64_t)rect->w * rect->h > PICTURE_PIXELS) {
+        return 0;
+    }
+
+    out->left = rect->x;
+    out->top = rect->y;
+    out->width = rect->w;
+    out->height = rect->h;
+    out->pixels = rect->data[0];
+    out->pitch = rect->linesize[0];
+    out->colours = (const uint32_t *)rect->data[1];
 
     return 1;
 }
@@ -912,6 +985,21 @@ static double raw_time(const FeatherMedia *m, double time) {
     return time + gaps;
 }
 
+int32_t feather_chapter(const FeatherMedia *m, int32_t index, FeatherChapter *out) {
+    memset(out, 0, sizeof(*out));
+
+    if (!m->format || index < 0 || index >= (int)m->format->nb_chapters) {
+        return 0;
+    }
+
+    const AVChapter *chapter = m->format->chapters[index];
+    double raw = chapter->start * av_q2d(chapter->time_base);
+    out->start = raw - gaps_before(m, raw) - m->start;
+    copy_metadata(chapter->metadata, "title", out->title, sizeof(out->title));
+
+    return 1;
+}
+
 static void note_join(FeatherMedia *m, double at, double gap) {
     // After a jump back the raw times no longer tell the place.
     if (m->no_length || m->join_count == JOINS) {
@@ -998,8 +1086,9 @@ static void shift_times(const FeatherMedia *m, int kind, AVPacket *packet) {
 // Keeps a subtitle until it is asked for. They are small, and the oldest goes when nobody asks.
 static void keep_subtitle(FeatherMedia *m, AVPacket *packet) {
     AVPacket *oldest = NULL;
+    int limit = packet->stream_index == m->picture_stream ? PICTURE_BYTES : SUBTITLE_BYTES;
 
-    if (packet->pts == AV_NOPTS_VALUE || packet->size > SUBTITLE_BYTES || packet_cost(packet) > SUBTITLE_QUEUE) {
+    if (packet->pts == AV_NOPTS_VALUE || packet->size > limit || packet_cost(packet) > SUBTITLE_QUEUE) {
         av_packet_free(&packet);
 
         return;
@@ -2106,6 +2195,33 @@ int32_t feather_select_sound(FeatherMedia *m, int32_t index) {
     return 1;
 }
 
+int32_t feather_select_pictures(FeatherMedia *m, int32_t index) {
+    avcodec_free_context(&m->picture_decoder);
+    m->picture_stream = -1;
+
+    if (!m->format) {
+        return index < 0;
+    }
+
+    if (index >= 0 && index < (int)FFMIN(m->format->nb_streams, TRACKS)) {
+        const AVStream *stream = m->format->streams[index];
+        const AVCodecDescriptor *codec = avcodec_descriptor_get(stream->codecpar->codec_id);
+
+        if (codec && codec->type == AVMEDIA_TYPE_SUBTITLE && (codec->props & AV_CODEC_PROP_BITMAP_SUB)) {
+            m->picture_decoder = open_decoder(stream, avcodec_find_decoder(codec->id), NULL, 1);
+        }
+
+        if (m->picture_decoder) {
+            m->picture_decoder->max_pixels = PICTURE_PIXELS;
+            m->picture_stream = index;
+        }
+    }
+
+    discard_other_streams(m);
+
+    return index < 0 || m->picture_stream == index;
+}
+
 static int seek_file(AVFormatContext *format, int64_t target) {
     // Some demuxers report success for a file that cannot move at all.
     if (!(format->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
@@ -2160,6 +2276,10 @@ int32_t feather_seek(FeatherMedia *m, double seconds) {
         av_frame_unref(m->frame[kind]);
         m->fresh[kind] = 1;
         m->next_time[kind] = seconds;
+    }
+
+    if (m->picture_decoder) {
+        avcodec_flush_buffers(m->picture_decoder);
     }
 
     av_packet_free(&m->sent);

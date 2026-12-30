@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use crate::audio;
+use crate::chapters::Chapter;
 use crate::media::{Info, Media, Next, Picture, Skip, Sought, SoundFormat, Stop, Tags, Track};
 use crate::memory::{self, Choice};
 use crate::playlist::same_path;
@@ -48,11 +49,14 @@ const READS: u32 = 2;
 const SUBTITLE_BATCH: usize = 32;
 /// Subtitles that are shown early are read this long before they are due.
 const SUBTITLE_LEAD: f64 = 1.0;
+/// How far the sound of a film can be moved, in seconds.
+const MOST_DELAY: f64 = 2.0;
 /// How long the decoder sleeps when nothing wakes it.
 const DECODER_REST: Duration = Duration::from_millis(500);
 
 const DAMAGED: &str = "Parts of this file are damaged";
 const SOUND_FAILED: &str = "The sound cannot be played";
+const SUBTITLE_FAILED: &str = "These subtitles cannot be shown";
 const PICTURE_FAILED: &str = "The picture cannot be played";
 const CANNOT_JUMP: &str = "This file cannot jump to another position";
 const OTHER_SOUND_FAILED: &str = "This sound track cannot be played";
@@ -149,7 +153,8 @@ impl SoundRing {
             let silence = (gap * rate).round() as u64;
             self.pieces.push_back(Piece::Silence(silence));
             self.frames += silence;
-        } else if gap < -SOUND_TOLERANCE {
+        } else if gap < -SOUND_TOLERANCE || (gap < 0.0 && self.frames == 0) {
+            // The first sound after a seek starts exactly there.
             let early = (-gap * rate).round() as usize * self.channels();
             skip = early.min(samples.len());
         }
@@ -320,7 +325,10 @@ pub struct State {
     pub dropped: u32,
     pub underruns: u32,
     pub sounds: Sounds,
+    /// Seconds that the sound is played later than the file says.
+    pub delay: f64,
     pub subtitles: Subtitles,
+    pub chapters: Arc<Vec<Chapter>>,
     /// Counts what became known about the tracks, for the window to draw its menu again.
     pub changes: u64,
     /// Something to tell the user once.
@@ -387,7 +395,9 @@ impl State {
             dropped: 0,
             underruns: 0,
             sounds: Sounds::default(),
+            delay: settings.delay,
             subtitles: Subtitles::default(),
+            chapters: Arc::default(),
             changes: 0,
             notice: None,
             resumed: None,
@@ -404,6 +414,18 @@ impl State {
         self.subtitles.shown().map_or_else(Vec::new, |subtitle| {
             subtitle.cues.at(self.position() - self.subtitles.offset)
         })
+    }
+
+    /// Takes what subtitles say, as it was read for the seek number `serial`.
+    fn hear(&mut self, cues: Vec<Heard>, serial: u64) {
+        let position = self.position() - self.subtitles.offset;
+
+        for (stream, start, end, text) in cues {
+            // The end of a picture from before a jump may never be read.
+            if serial == self.serial || text.image.is_none() {
+                self.subtitles.hear(stream, start, end, text, position);
+            }
+        }
     }
 
     /// How far the file has to be read for its subtitles, when they are shown earlier than it
@@ -507,6 +529,7 @@ impl State {
 
     /// Throws away what is decoded, to go on at `target`.
     fn restart_at(&mut self, target: f64) {
+        self.subtitles.leave(self.clock.at(sys::now()), target);
         self.serial += 1;
         self.target = target;
         self.pictures.clear();
@@ -682,6 +705,15 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Tells the user something once.
+    pub fn tell(&self, notice: &'static str) {
+        let mut state = self.state();
+        state.notice = Some(notice);
+        state.changes += 1;
+        drop(state);
+        self.render_wake.set();
+    }
+
     fn wake_all(&self) {
         self.decode_wake.set();
         self.audio_wake.set();
@@ -706,6 +738,8 @@ pub struct Settings {
     pub resume: Option<f64>,
     pub sound: Option<i32>,
     pub subtitle: Option<Choice>,
+    /// Seconds that the sound is played later than the file says.
+    pub delay: f64,
     /// Where the plugins are, for a link.
     pub folder: Option<PathBuf>,
     /// Makes the picture decoder this much slower, for the self test.
@@ -724,6 +758,7 @@ impl Settings {
             resume: None,
             sound: None,
             subtitle: None,
+            delay: 0.0,
             folder: None,
             slow: Duration::ZERO,
         }
@@ -881,6 +916,47 @@ impl Session {
         self.shared.wake_all();
 
         offset
+    }
+
+    /// Plays the sound of a film this many seconds later, and returns how much later that makes it.
+    pub fn shift_sound(&self, seconds: f64) -> Option<f64> {
+        let mut state = self.shared.state();
+        state.info.filter(|info| info.has_video && info.has_audio)?;
+        // In hundredths, so that many steps add up to none again.
+        let delay = ((state.delay + seconds) * 100.0).round() / 100.0;
+        let delay = delay.clamp(-MOST_DELAY, MOST_DELAY);
+
+        if delay != state.delay {
+            state.delay = delay;
+            // The sound that is decoded from now on tells where it ends.
+            state.end_time = 0.0;
+
+            if !state.ended {
+                let position = state.position();
+                state.go_to(position);
+            }
+        }
+
+        drop(state);
+        self.shared.wake_all();
+
+        Some(delay)
+    }
+
+    /// Goes to the start of the chapter that `pick` chooses among them all, from the position in the
+    /// file. Returns that chapter.
+    pub fn go_to_chapter(
+        &self,
+        pick: impl FnOnce(&[Chapter], f64) -> Option<usize>,
+    ) -> Option<Chapter> {
+        let mut state = self.shared.state();
+        let index = pick(&state.chapters, state.position())?;
+        let chapter = state.chapters.get(index)?.clone();
+        state.seek_to(chapter.start);
+        drop(state);
+        self.shared.wake_all();
+
+        Some(chapter)
     }
 
     pub fn set_volume(&self, volume: f32, muted: bool) {
@@ -1125,14 +1201,27 @@ fn heard(media: &mut Media, tracks: &[Track]) -> (Vec<Heard>, bool) {
             return (cues, false);
         };
         let track = tracks.iter().find(|track| track.stream == read.stream);
-        let Some(text) = track.and_then(|track| subtitle::packet(&track.codec, read.data)) else {
-            continue;
-        };
+        let picture = read.image.map(|image| Text {
+            image: Some(image),
+            ..Text::default()
+        });
+        let large = picture.is_some();
         let duration = match read.duration {
             duration if duration > 0.0 => duration,
+            _ if picture.is_some() => f64::INFINITY,
             _ => SUBTITLE_SECONDS,
         };
-        cues.push((read.stream, read.time, read.time + duration, text));
+        let text =
+            picture.or_else(|| track.and_then(|track| subtitle::packet(&track.codec, read.data)));
+
+        if let Some(text) = text {
+            cues.push((read.stream, read.time, read.time + duration, text));
+        }
+
+        // Not many of them at once, before the limit of the track counts them.
+        if large {
+            break;
+        }
     }
 
     (cues, true)
@@ -1268,6 +1357,7 @@ fn publish(shared: &Shared, opened: &mut Opened, settings: &Settings) {
         .collect();
     let sounds = Sounds::new(sounds, playing, settings.sound);
     let mut tags = media.tags();
+    let chapters = Arc::new(media.chapters());
 
     if let Some(sound) = sounds.playing {
         tags.format.clone_from(&sounds.list[sound].format);
@@ -1286,17 +1376,25 @@ fn publish(shared: &Shared, opened: &mut Opened, settings: &Settings) {
     media.set_speed(state.speed);
     state.tags = Arc::new(tags);
     state.cover = cover;
+    state.chapters = chapters;
     state.info = Some(*info);
     state.hardware = opened.hardware;
     state.message = opened.message.map(String::from);
     state.sounds = sounds;
     state.subtitles.chosen.clone_from(&settings.subtitle);
 
+    // It belongs to films. Music plays on the same speakers, but has no picture to be late for.
+    if !(info.has_video && info.has_audio) {
+        state.delay = 0.0;
+    }
+
     if info.has_video {
         state.subtitles.add(subtitles.into_iter().map(|track| {
             let source = Source::Stream(track.stream);
 
-            Subtitle::new(source, describe(track), track.text, track.flagged)
+            let supported = track.text || subtitle::is_picture(&track.codec);
+
+            Subtitle::new(source, describe(track), supported, track.flagged)
         }));
         state.subtitles.start(false);
     }
@@ -1365,6 +1463,7 @@ fn decode_file(
         info: opened.info,
         channels: usize::from(opened.format.channels),
         tracks: opened.tracks,
+        pictures: None,
         slow: settings.slow,
         preroll: Preroll::new(0.0),
         skip: Skip::Nothing,
@@ -1380,6 +1479,11 @@ struct Round {
     speed: f64,
     /// The sound stream to play.
     sound: Option<i32>,
+    /// The stream of picture subtitles to read.
+    pictures: Option<i32>,
+    /// It is a new wish, also when that stream is read already.
+    waits: bool,
+    delay: f64,
     next: Wanted,
     /// How far to read ahead for subtitles.
     until: Option<f64>,
@@ -1387,12 +1491,14 @@ struct Round {
 
 /// Decodes an open file, on a thread of its own. The state is never locked while it decodes or reads.
 struct Decoder<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     stop: &'a Stop,
     media: Media,
     info: Info,
     channels: usize,
     tracks: Vec<Track>,
+    /// The stream of picture subtitles that is read.
+    pictures: Option<i32>,
     slow: Duration,
     preroll: Preroll<Picture>,
     skip: Skip,
@@ -1406,6 +1512,14 @@ impl Decoder<'_> {
         let mut more = false;
 
         while let Some(round) = self.round() {
+            if round.pictures != self.pictures || round.waits {
+                self.switch_pictures(&round);
+
+                if round.seek.is_none() {
+                    continue;
+                }
+            }
+
             if let Some(target) = round.seek {
                 if !self.seek(target, &round) {
                     return;
@@ -1430,7 +1544,7 @@ impl Decoder<'_> {
                 let reading = round
                     .until
                     .is_some_and(|until| self.media.read_ahead(until));
-                more = self.tell() || reading;
+                more = self.tell(round.serial) || reading;
             }
         }
     }
@@ -1455,6 +1569,9 @@ impl Decoder<'_> {
             seek,
             speed: state.speed,
             sound: state.sounds.stream(),
+            pictures: state.subtitles.picture_stream(),
+            waits: state.subtitles.waits(),
+            delay: state.delay,
             next: wanted(&state, self.info),
             until: state.subtitles_wanted_until(),
         })
@@ -1470,7 +1587,9 @@ impl Decoder<'_> {
         }
 
         self.media.set_speed(round.speed);
-        let sought = self.media.seek(target);
+        // Sound that is played later comes from earlier in the file.
+        let sought = self.media.seek(target - round.delay.max(0.0).min(target));
+        self.media.aim(target);
         self.preroll = Preroll::new(target);
         self.skip = Skip::Nothing;
 
@@ -1530,6 +1649,40 @@ impl Decoder<'_> {
         self.shared.render_wake.set();
     }
 
+    fn switch_pictures(&mut self, round: &Round) {
+        self.pictures = round.pictures;
+        let works = self.media.select_pictures(round.pictures);
+        let Some(stream) = round.pictures else {
+            return;
+        };
+        let mut state = self.shared.state();
+
+        if !state.subtitles.switched(stream, works) {
+            return;
+        }
+
+        state.changes += 1;
+
+        if !works {
+            state.notice = Some(SUBTITLE_FAILED);
+        } else if round.seek.is_none() && state.seek.is_none() && !state.ended {
+            // What it shows now was read past.
+            let position = state.position();
+            state.go_to(position);
+        }
+
+        let wanted = state.subtitles.to_read();
+        drop(state);
+
+        if wanted.is_some() {
+            let shared = Arc::downgrade(self.shared);
+            let reads = self.shared.reads.clone();
+            std::thread::spawn(move || read_subtitle(&shared, &reads, wanted));
+        }
+
+        self.shared.wake_all();
+    }
+
     /// Decodes the next sound. Returns false when it belongs to a place that playback has left.
     fn sound(&mut self, serial: u64) -> bool {
         let result = self.media.next_sound();
@@ -1542,9 +1695,10 @@ impl Decoder<'_> {
         match result {
             Next::Data(sound) => {
                 let frames = sound.samples.len() / self.channels;
-                let end = sound.time + state.sound.span(frames as u64);
+                let time = sound.time + state.delay;
+                let end = time + state.sound.span(frames as u64);
                 state.end_time = state.end_time.max(end);
-                state.sound.push(sound.time, sound.samples);
+                state.sound.push(time, sound.samples);
                 state.video_blocked = false;
             }
             Next::Blocked => state.audio_blocked = true,
@@ -1651,7 +1805,7 @@ impl Decoder<'_> {
     }
 
     /// Passes on what the file said besides sound and pictures. Returns whether more subtitles wait.
-    fn tell(&mut self) -> bool {
+    fn tell(&mut self, serial: u64) -> bool {
         let (cues, more) = heard(&mut self.media, &self.tracks);
         // One that is closed for now says nothing.
         let duration = match self.media.lost() {
@@ -1664,11 +1818,13 @@ impl Decoder<'_> {
             return more;
         }
 
+        // The jumps in its time that were found since move them too.
+        let chapters = (duration != self.info.duration).then(|| self.media.chapters());
         let mut state = self.shared.state();
-        let position = state.position() - state.subtitles.offset;
+        state.hear(cues, serial);
 
-        for (stream, start, end, text) in cues {
-            state.subtitles.hear(stream, start, end, text, position);
+        if let Some(chapters) = chapters {
+            state.chapters = Arc::new(chapters);
         }
 
         if damaged {
@@ -1705,6 +1861,7 @@ mod tests {
 
     use super::pipe::{AT_ONCE, Flow, Pipe};
     use super::*;
+    use crate::subtitle::{Image, ImagePart};
     use crate::video::Gpu;
     use crate::web::server::{Rules, Server};
 
@@ -1983,12 +2140,16 @@ mod tests {
     }
 
     fn start(path: &Path, video: bool) -> (Session, Gpu) {
+        start_with(path, video, Settings::for_tests())
+    }
+
+    fn start_with(path: &Path, video: bool, settings: Settings) -> (Session, Gpu) {
         let gpu = Gpu::new(video).expect("a D3D11 device");
         let session = Session::start(
             path,
             video.then_some(&gpu.device),
             Arc::new(Event::new().unwrap()),
-            Settings::for_tests(),
+            settings,
         )
         .unwrap();
 
@@ -2081,6 +2242,134 @@ mod tests {
 
             said.iter().any(|text| text.text.starts_with("English 3"))
         });
+    }
+
+    fn shows_a_picture(state: &State) -> bool {
+        state.said().iter().any(|text| text.image.is_some())
+    }
+
+    #[test]
+    fn a_picture_subtitle_shows_as_soon_as_it_is_chosen() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/pictures.mkv");
+        let (session, _gpu) = start(&path, true);
+        wait_until(&session, |state| state.ready);
+        session.toggle_pause();
+        session.seek_to(21.5);
+        wait_until(&session, |state| state.ready);
+        assert!(!shows_a_picture(&session.shared.state()));
+
+        // It began at 21 s, after a key picture, and says no end.
+        session.choose_subtitle(Some(0));
+        wait_until(&session, shows_a_picture);
+        assert!((session.shared.state().position() - 21.5).abs() < 0.1);
+
+        // Another speed reads the file again from there.
+        session.set_speed(1.5);
+        wait_until(&session, |state| state.ready);
+        assert!(shows_a_picture(&session.shared.state()));
+
+        session.seek_to(15.0);
+        wait_until(&session, |state| state.ready);
+        assert!(!shows_a_picture(&session.shared.state()));
+        session.seek_to(21.2);
+        wait_until(&session, shows_a_picture);
+
+        session.choose_subtitle(None);
+        assert!(!shows_a_picture(&session.shared.state()));
+
+        // One that is on from the start reads again what was read to open the file.
+        let settings = Settings {
+            subtitle: Some(Choice::Track(3)),
+            ..Settings::for_tests()
+        };
+        let (session, _gpu) = start_with(&path, true, settings);
+        wait_until(&session, |state| state.ready && state.serial == 1);
+        wait_until(&session, shows_a_picture);
+        assert!(session.shared.state().position() < 4.1);
+    }
+
+    #[test]
+    fn a_picture_that_was_read_before_a_jump_does_not_show_after_it() {
+        let mut state = film();
+        state.subtitles.add([Subtitle::new(
+            Source::Stream(2),
+            Described {
+                codec: "hdmv_pgs_subtitle".into(),
+                ..Described::default()
+            },
+            true,
+            false,
+        )]);
+        state.subtitles.choose(Some(0));
+        let picture = || {
+            let part = ImagePart {
+                left: 0,
+                top: 0,
+                width: 1,
+                height: 1,
+                pixels: vec![1],
+                colours: vec![[0; 4]; 256],
+            };
+            let image = Some(Image {
+                screen: (1920, 1080),
+                parts: vec![part],
+            });
+
+            vec![(
+                2,
+                2.0,
+                f64::INFINITY,
+                Text {
+                    image,
+                    ..Text::default()
+                },
+            )]
+        };
+
+        let before = state.serial;
+        state.seek_to(8.0);
+        state.hear(picture(), before);
+        assert!(!shows_a_picture(&state));
+        state.hear(picture(), state.serial);
+        assert!(shows_a_picture(&state));
+    }
+
+    #[test]
+    fn the_sound_of_a_film_can_be_moved() {
+        // Its sound begins at 20 s.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("media/pictures.mkv");
+        let (session, _gpu) = start(&path, true);
+        wait_until(&session, |state| state.ready);
+        session.toggle_pause();
+        let sounds = |delay: f64, target: f64| {
+            let now = session.shared.state().delay;
+            assert_eq!(session.shift_sound(delay - now), Some(delay));
+            session.seek_to(target);
+            wait_until(&session, |state| state.ready && state.sound.seconds() > 0.1);
+            let mut state = session.shared.state();
+            assert!((state.sound.front_time - target).abs() < 0.001);
+            let mut samples = vec![0.0; 100 * usize::from(state.sound.format.channels)];
+            state.sound.pop(&mut samples);
+
+            samples.iter().any(|sample| sample.abs() > 0.01)
+        };
+
+        assert!(!sounds(0.0, 19.5) && sounds(0.0, 20.5));
+        assert!(!sounds(1.0, 20.5) && sounds(1.0, 21.5));
+        assert!(!sounds(-1.0, 18.5) && sounds(-1.0, 19.5));
+        // Right after a key picture, the sound that is played there is from before it.
+        assert!(sounds(1.95, 22.0));
+        assert_eq!(session.shift_sound(5.0), Some(MOST_DELAY));
+
+        // Music has nothing that its sound could be too late for, also after a film.
+        let settings = Settings {
+            delay: -2.0,
+            ..Settings::for_tests()
+        };
+        let (session, _gpu) = start_with(&path.with_file_name("music.flac"), false, settings);
+        wait_until(&session, |state| state.info.is_some());
+        assert_eq!(session.shift_sound(0.05), None);
+        assert_eq!(session.shared.state().delay, 0.0);
     }
 
     #[test]

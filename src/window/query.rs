@@ -87,8 +87,8 @@ impl App {
     }
 
     /// Words that the latest present drew: the subtitle (0), the tracks menu (1), the recent files
-    /// (2), the label (3), the update button (4), the sheet of the keys (5) or the tooltip of a
-    /// control (6).
+    /// (2), the label (3), the update button (4), the sheet of the keys (5), the tooltip of a
+    /// control (6) or what the seek bar says of the place under the mouse (7).
     fn drawn_text(&self, which: usize) -> String {
         let report = self.drawn().report;
 
@@ -99,6 +99,7 @@ impl App {
             4 => report.update,
             5 => report.keys,
             6 => report.words,
+            7 => report.place,
             _ => report.label,
         }
     }

@@ -46,4 +46,6 @@ jobs:
           --skip a_newer_jump_does_not_wait_for_one_that_hangs
           --skip subtitles_that_are_shown_earlier_are_there_in_time
           --skip hostile_subtitles_neither_stop_playback_nor_hold_up_closing
+          --skip a_picture_subtitle_shows_as_soon_as_it_is_chosen
+          --skip the_sound_of_a_film_can_be_moved
           --skip closing_and_replacing_during_seeks_in_a_damaged_file

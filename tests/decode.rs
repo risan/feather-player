@@ -726,3 +726,110 @@ fn the_subtitles_of_an_mp4_are_read() {
 
     panic!("no subtitles");
 }
+
+/// Reads the film through its sound, and returns what the picture subtitles of `stream` show: when it
+/// starts, how long it says it lasts, its screen, and the place and the size of its first part.
+type Shows = (f64, f64, (u32, u32), Option<(i32, i32, u32, u32)>);
+
+fn shows(media: &mut Media, stream: i32) -> Vec<Shows> {
+    let mut found = Vec::new();
+
+    while let Next::Data(_) = media.next_sound() {
+        while let Some(subtitle) = media.next_subtitle() {
+            assert_eq!(subtitle.stream, stream);
+            let Some(image) = subtitle.image else {
+                continue;
+            };
+            let first = image.parts.first().map(|part| {
+                // A white box with a black edge.
+                let colour = |across: u32, down: u32| {
+                    part.colours[usize::from(part.pixels[(down * part.width + across) as usize])]
+                };
+                assert_eq!(colour(2, 2)[3], 255);
+                assert!(colour(2, 2)[0] < 20 && colour(300, 40)[0] > 230);
+
+                (part.left, part.top, part.width, part.height)
+            });
+            found.push((
+                (subtitle.time * 10.0).round() / 10.0,
+                (subtitle.duration * 10.0).round() / 10.0,
+                image.screen,
+                first,
+            ));
+        }
+    }
+
+    found
+}
+
+#[test]
+fn the_picture_subtitles_of_a_film_are_read_when_one_is_chosen() {
+    let (mut media, _) = Media::open(&common::media("pictures.mkv"), &Stop::default()).unwrap();
+    media.read_subtitles();
+    assert!(media.open_audio(MONO));
+    let streams: Vec<i32> = media.tracks()[1..].iter().map(|one| one.stream).collect();
+    let screen = (1920, 1080);
+    let place = Some((660, 960, 600, 80));
+    // The picture and nothing else is kept when none is chosen, and other streams are no choice.
+    assert!(!media.select_pictures(Some(0)) && !media.select_pictures(Some(99)));
+    assert_eq!(shows(&mut media, -1), []);
+
+    assert_eq!(media.seek(0.0), Sought::There);
+    assert!(media.select_pictures(Some(streams[0])));
+    let blu_ray = shows(&mut media, streams[0]);
+    assert_eq!(
+        blu_ray,
+        [
+            (0.0, 0.0, screen, None),
+            (2.0, 0.0, screen, place),
+            (4.0, 0.0, screen, None),
+            (6.0, 0.0, screen, place),
+            (8.0, 0.0, screen, place),
+            (9.0, 0.0, screen, None),
+            (21.0, 0.0, screen, place),
+            (25.0, 0.0, screen, None),
+        ]
+    );
+
+    for stream in &streams[1..] {
+        assert_eq!(media.seek(0.0), Sought::There);
+        assert!(media.select_pictures(Some(*stream)));
+        let shown = shows(&mut media, *stream);
+        let starts: Vec<f64> = shown
+            .iter()
+            .filter(|one| one.3.is_some())
+            .map(|one| one.0)
+            .collect();
+        assert_eq!(starts, [2.0, 6.0, 8.0, 21.0], "{shown:?}");
+    }
+
+    // From the middle of the file, and then none again.
+    assert_eq!(media.seek(20.0), Sought::There);
+    assert!(media.select_pictures(Some(streams[0])));
+    assert_eq!(shows(&mut media, streams[0]), blu_ray[6..]);
+    assert_eq!(media.seek(20.0), Sought::There);
+    assert!(media.select_pictures(None));
+    assert_eq!(shows(&mut media, -1), []);
+}
+
+#[test]
+fn the_chapters_of_a_film_are_listed() {
+    let open = |name: &str| Media::open(&common::media(name), &Stop::default()).unwrap();
+    let (media, _) = open("pictures.mkv");
+    let chapters: Vec<(f64, String)> = media
+        .chapters()
+        .into_iter()
+        .map(|chapter| (chapter.start, chapter.name))
+        .collect();
+
+    let expected = [
+        (0.0, "Harbour"),
+        (10.0, "Chapter 2"),
+        (20.0, "Bridge & lake"),
+    ];
+    assert_eq!(
+        chapters,
+        expected.map(|(start, name)| (start, name.to_owned()))
+    );
+    assert!(open("h264_1080p.mkv").0.chapters().is_empty());
+}

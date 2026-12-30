@@ -28,6 +28,7 @@ use windows::core::{BOOL, BSTR, Error, HRESULT, IUnknown, Interface, PCWSTR, Res
 use windows_core::IUnknownImpl;
 
 use super::{ACCESS, App, query};
+use crate::chapters;
 use crate::input::{SEEK_STEP, VOLUME_STEP, tab_order};
 use crate::layout::{self, Action, MenuKind, Part, Rect, Row, SPEEDS};
 use crate::sys::Com;
@@ -496,9 +497,20 @@ impl App {
                 let situation = self.situation();
                 let position = layout::clock_text(situation.position);
 
-                match situation.duration {
+                let place = match situation.duration {
                     Some(duration) => format!("{position} of {}", layout::clock_text(duration)),
                     None => position,
+                };
+                let chapter = self.with_session(|session| {
+                    let chapters = &session.shared.state().chapters;
+
+                    chapters::at(chapters, situation.position)
+                        .map(|chapter| chapters[chapter].name.clone())
+                });
+
+                match chapter.flatten() {
+                    Some(chapter) => format!("{place}, {chapter}"),
+                    None => place,
                 }
             }
             Id::Part(Part::Volume) => layout::volume_text(self.volume.get(), self.muted.get()),
