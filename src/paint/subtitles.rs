@@ -165,7 +165,8 @@ impl Painter {
         let plain = layout.stage.bottom - 4.0;
         let bottom = plain - (layout::BAR_HEIGHT + 16.0) * controls;
         let bottom = lowest.map_or(bottom, |lowest| bottom.min(lowest));
-        let places = places(image, film, layout.stage.top, bottom);
+        let top = layout.stage.top.max(layout.title.bottom * controls);
+        let places = places(image, film, top, bottom);
         let context = self.context.clone();
         let seen = self.upload(said, image);
 

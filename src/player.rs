@@ -310,6 +310,8 @@ pub struct State {
     pub unheard: f64,
     /// The latest moment of the file that was decoded.
     pub end_time: f64,
+    /// The same without the delay of the sound, which says nothing about the file.
+    pub read_to: f64,
     /// What is wrong with the file, to show to the user.
     pub message: Option<String>,
     /// The message that reached the screen.
@@ -386,6 +388,7 @@ impl State {
             cut_short: false,
             unheard: 0.0,
             end_time: 0.0,
+            read_to: 0.0,
             message: None,
             presented: None,
             stream_failed: false,
@@ -1698,6 +1701,7 @@ impl Decoder<'_> {
                 let time = sound.time + state.delay;
                 let end = time + state.sound.span(frames as u64);
                 state.end_time = state.end_time.max(end);
+                state.read_to = state.read_to.max(end - state.delay);
                 state.sound.push(time, sound.samples);
                 state.video_blocked = false;
             }
@@ -1742,6 +1746,7 @@ impl Decoder<'_> {
             Next::Data(picture) => {
                 let end = picture.time() + picture.duration();
                 state.end_time = state.end_time.max(end);
+                state.read_to = state.read_to.max(end);
                 state.audio_blocked = false;
 
                 if state.clock.running {

@@ -32,7 +32,8 @@ Part of the contract for slice 3, together with the items marked (3) in `control
 - A cue that began before the key picture where a seek lands can be missing. The same holds for the
   first seconds after a seek while H shows the subtitles later than the file says.
 - A track that cannot be read or decoded leaves the one before it on. At the start, the next file in
-  line is tried. A track is remembered once it plays or was read.
+  line is tried. A track is remembered once it plays or was read, and one of pictures once its decoder is open:
+  damaged pictures in it are left out, as damaged lines of text are.
 - Subtitle text and files are untrusted: a file over 10 MB is refused with a message, long lines and
   lines without end are bounded, and nothing in them can open another file. A file with more cues than
   fit (20,000 or 4 MB) shows its first ones.

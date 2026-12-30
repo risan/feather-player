@@ -668,12 +668,13 @@ impl Cues {
         self.make_room(position, bytes);
     }
 
-    /// Playback leaves `from` for `target`, and reads on from there. A picture whose end was not read
-    /// yet stays only when `target` is where it shows.
+    /// Playback leaves `from` for `target`, and reads on from there. What would end the picture that shows
+    /// may never be read then, and DVB names an end that is much too late. So such a picture, and those
+    /// after it, stay only when `target` is where they showed.
     pub fn leave(&mut self, from: f64, target: f64) {
         let mut gone = 0;
         self.list.retain(|cue| {
-            let stays = cue.end.is_finite() || (cue.start <= target && target <= from);
+            let stays = cue.end <= from || (cue.start <= target && target <= from);
 
             if !stays {
                 gone += Self::cost(&cue.text);
@@ -688,8 +689,13 @@ impl Cues {
         while (self.list.len() > CUES || self.bytes > bytes) && self.list.len() > 1 {
             let last = self.list.len() - 1;
             // One that still shows is not far, however long ago it began.
-            let first_is_further = position - self.list[0].end > self.list[last].start - position;
-            let gone = self.list.remove(if first_is_further { 0 } else { last });
+            let over = self.list.iter().position(|cue| cue.end <= position);
+            let first = over.unwrap_or(0);
+            let first_is_further =
+                position - self.list[first].end > self.list[last].start - position;
+            let gone = self
+                .list
+                .remove(if first_is_further { first } else { last });
             self.bytes -= Self::cost(&gone.text);
         }
     }
@@ -1117,6 +1123,29 @@ mod tests {
             cues.leave(12.0, target);
             assert_eq!((width(&cues, 12.0), width(&cues, 1.5)), (0, 5));
             assert_eq!(cues.bytes, Cues::cost(&picture(5)));
+        }
+
+        // DVB says an end that the next page would have cut short.
+        let mut cues = Cues::default();
+        cues.show(2.0, 32.0, picture(10), 2.0, BYTES);
+        cues.leave(2.5, 15.0);
+        assert_eq!(width(&cues, 15.0), 0);
+    }
+
+    #[test]
+    fn a_long_text_does_not_keep_out_the_ones_after_it() {
+        let text = |text: &str| Text {
+            text: text.into(),
+            ..Text::default()
+        };
+        let mut cues = Cues::default();
+        let room = Cues::cost(&text("0")) * 10;
+        cues.add_streamed(0.0, 1000.0, text("sign"), 0.0, room);
+
+        for second in 1..100 {
+            let start = f64::from(second);
+            cues.add_streamed(start, start + 0.5, text("line"), start - 0.5, room);
+            assert_eq!(cues.at(start).len(), 2, "at {second} s");
         }
     }
 
