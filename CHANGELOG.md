@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+Fixed:
+- After a jump, an old television subtitle (DVB) could stay on the picture, or the right one could be missing.
+- In a film with very many text subtitles, one that shows for a long time could keep new ones out.
+- With moved sound, a film that was cut off could count as complete.
+- A picture subtitle at the top no longer covers the title bar.
+
 ## 0.5.0
 
 New:
