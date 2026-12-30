@@ -480,10 +480,10 @@
   const DOES = {
     " ": "plays and pauses", k: "plays and pauses too", ArrowLeft: "goes back 5 seconds", ArrowRight: "goes on 5 seconds",
     ArrowUp: "makes it louder", ArrowDown: "makes it softer", Home: "goes to the start", m: "mutes", f: "fills the screen",
-    n: "opens the next file", p: "opens the file before", l: "lists the files of the folder", s: "takes the next subtitles",
+    n: "opens the next file, or goes to the next chapter with Shift", p: "opens the file before, or goes a chapter back with Shift", l: "lists the files of the folder", s: "takes the next subtitles, or saves the picture with Ctrl",
     a: "takes the next sound track", t: "opens the menu of sound and subtitles, or keeps the window on top with Ctrl",
-    r: "repeats the file, then the folder", g: "shows subtitles earlier",
-    h: "shows subtitles later", ",": "goes back one picture", ".": "goes on one picture", "[": "plays slower", "]": "plays faster",
+    r: "repeats the file, then the folder", g: "shows subtitles earlier, or plays the sound earlier with Shift",
+    h: "shows subtitles later, or plays the sound later with Shift", ",": "goes back one picture", ".": "goes on one picture", "[": "plays slower", "]": "plays faster",
     Backspace: "plays at normal speed", o: "opens a file, with Ctrl", v: "plays the link that you copied, with Ctrl", w: "closes the window, with Ctrl",
     End: "goes to the last 5 seconds", F1: "shows all of these keys",
     ...Object.fromEntries([..."0123456789"].map((digit) => [digit, digit === "0" ? "goes to the start too" : `goes to ${digit}0 % of the file`])),
@@ -741,23 +741,35 @@
 
     heard.textContent = label.textContent;
   };
-  const press = (name) => take(() => {
+  // `event` knows which of Ctrl, Shift and the like were held.
+  const press = (name, event) => take(() => {
+    const long = event.ctrlKey && { ArrowLeft: -60, ArrowRight: 60 }[name];
+    // This film has no chapters, and its sound is made up.
+    const other = event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && "ghnp".includes(name));
     down(name);
-    act(name);
+
+    if (long) {
+      jump(long);
+      showScreen();
+    } else if (other) {
+      explain(name);
+    } else {
+      act(name);
+    }
   });
   board.addEventListener("pointerover", (event) => {
     if (event.pointerType === "mouse") {
       explain(event.target.closest("[data-key]")?.dataset.key);
     }
   });
-  const tap = (name) => {
+  const tap = (name, event) => {
     if (name in DOES) {
-      press(name);
+      press(name, event);
       setTimeout(up, 160, name);
     }
   };
   // A click and not the first touch, which may be the start of a scroll.
-  board.addEventListener("click", (event) => tap(event.target.closest("[data-key]")?.dataset.key));
+  board.addEventListener("click", (event) => tap(event.target.closest("[data-key]")?.dataset.key, event));
 
   $(".win", screen).addEventListener("dblclick", () => take(() => whole()));
 
@@ -780,21 +792,9 @@
       return;
     }
 
-    const long = event.ctrlKey && { ArrowLeft: -60, ArrowRight: 60 }[name];
-
-    if (long) {
-      take(() => {
-        down(name);
-        jump(long);
-        showScreen();
-      });
-      return;
-    }
-
-    if (event.ctrlKey || event.metaKey || event.altKey || !(name in DOES)) {
+    if (!(name in DOES)) {
       if (caps.has(name)) {
         down(name);
-        explain(name);
       }
 
       return;
@@ -806,11 +806,11 @@
     }
 
     if (!event.repeat || HELD.includes(name)) {
-      press(name);
+      press(name, event);
     }
 
-    // The page would scroll the keyboard away, and the browser would open its help.
-    if (name === "F1" || name === " ") {
+    // The page would scroll the keyboard away, and the browser would open its help or a window for files.
+    if (name === "F1" || name === " " || (event.ctrlKey && "so".includes(name))) {
       event.preventDefault();
     }
   });
@@ -885,7 +885,7 @@
     settle();
     canvas.addEventListener("webglcontextlost", flat);
 
-    canvas.addEventListener("click", (event) => tap(laptop.keyAt(event)));
+    canvas.addEventListener("click", (event) => tap(laptop.keyAt(event), event));
     canvas.addEventListener("dblclick", (event) => {
       if (laptop.onPlayer(event)) {
         take(() => whole());

@@ -503,7 +503,10 @@ window.player = (() => {
   };
 
   root.addEventListener("keydown", (event) => {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.key === "Shift") {
+    // With Shift, these letters are for chapters and the sound, which this film does not have.
+    const other = event.shiftKey && /^[ghnp]$/i.test(event.key);
+
+    if (event.ctrlKey || event.metaKey || event.altKey || event.key === "Shift" || other) {
       return;
     }
 
