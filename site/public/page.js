@@ -480,10 +480,10 @@
   const DOES = {
     " ": "plays and pauses", k: "plays and pauses too", ArrowLeft: "goes back 5 seconds", ArrowRight: "goes on 5 seconds",
     ArrowUp: "makes it louder", ArrowDown: "makes it softer", Home: "goes to the start", m: "mutes", f: "fills the screen",
-    n: "opens the next file", p: "opens the file before", l: "lists the files of the folder", s: "takes the next subtitles",
+    n: "opens the next file, or goes to the next chapter with Shift", p: "opens the file before, or goes a chapter back with Shift", l: "lists the files of the folder", s: "takes the next subtitles, or saves the picture with Ctrl",
     a: "takes the next sound track", t: "opens the menu of sound and subtitles, or keeps the window on top with Ctrl",
-    r: "repeats the file, then the folder", g: "shows subtitles earlier",
-    h: "shows subtitles later", ",": "goes back one picture", ".": "goes on one picture", "[": "plays slower", "]": "plays faster",
+    r: "repeats the file, then the folder", g: "shows subtitles earlier, or plays the sound earlier with Shift",
+    h: "shows subtitles later, or plays the sound later with Shift", ",": "goes back one picture", ".": "goes on one picture", "[": "plays slower", "]": "plays faster",
     Backspace: "plays at normal speed", o: "opens a file, with Ctrl", v: "plays the link that you copied, with Ctrl", w: "closes the window, with Ctrl",
     End: "goes to the last 5 seconds", F1: "shows all of these keys",
     ...Object.fromEntries([..."0123456789"].map((digit) => [digit, digit === "0" ? "goes to the start too" : `goes to ${digit}0 % of the file`])),
@@ -791,7 +791,10 @@
       return;
     }
 
-    if (event.ctrlKey || event.metaKey || event.altKey || !(name in DOES)) {
+    // This film has no chapters, and its sound is made up.
+    const other = event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && "ghnp".includes(name));
+
+    if (other || !(name in DOES)) {
       if (caps.has(name)) {
         down(name);
         explain(name);
