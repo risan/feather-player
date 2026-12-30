@@ -164,6 +164,12 @@
 - Seen once: the close button did not end Feather within 5 s in `drive.ps1`. 169 closes after that worked.
   A failed check now says whether the window is still there or only the process.
 
+## What 0.5.0 costs
+- Measured by turns with 0.4.1, on the same files: no difference in memory or processor time (1080p 47 MB and
+  about 4 % of a core). A 1080p film with a picture subtitle on and a saved picture: 51 MB instead of 49.
+- The render thread spends 2 to 3 ms on a saved picture of 1920x800, and about 20 ms in 4K, mostly to make the
+  video processor. Another thread could only do that with one more surface of the decoder for every film.
+
 ## Decided by the user for the first release
 - AVS3 video stays out: a rare format that needs one more library.
 - The folders of the PC stay out of the program: `scripts\build-release.ps1`, a setting in FFmpeg's `build.sh`,
