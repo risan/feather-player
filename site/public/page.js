@@ -741,23 +741,35 @@
 
     heard.textContent = label.textContent;
   };
-  const press = (name) => take(() => {
+  // `event` knows which of Ctrl, Shift and the like were held.
+  const press = (name, event) => take(() => {
+    const long = event.ctrlKey && { ArrowLeft: -60, ArrowRight: 60 }[name];
+    // This film has no chapters, and its sound is made up.
+    const other = event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && "ghnp".includes(name));
     down(name);
-    act(name);
+
+    if (long) {
+      jump(long);
+      showScreen();
+    } else if (other) {
+      explain(name);
+    } else {
+      act(name);
+    }
   });
   board.addEventListener("pointerover", (event) => {
     if (event.pointerType === "mouse") {
       explain(event.target.closest("[data-key]")?.dataset.key);
     }
   });
-  const tap = (name) => {
+  const tap = (name, event) => {
     if (name in DOES) {
-      press(name);
+      press(name, event);
       setTimeout(up, 160, name);
     }
   };
   // A click and not the first touch, which may be the start of a scroll.
-  board.addEventListener("click", (event) => tap(event.target.closest("[data-key]")?.dataset.key));
+  board.addEventListener("click", (event) => tap(event.target.closest("[data-key]")?.dataset.key, event));
 
   $(".win", screen).addEventListener("dblclick", () => take(() => whole()));
 
@@ -780,24 +792,9 @@
       return;
     }
 
-    const long = event.ctrlKey && { ArrowLeft: -60, ArrowRight: 60 }[name];
-
-    if (long) {
-      take(() => {
-        down(name);
-        jump(long);
-        showScreen();
-      });
-      return;
-    }
-
-    // This film has no chapters, and its sound is made up.
-    const other = event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && "ghnp".includes(name));
-
-    if (other || !(name in DOES)) {
+    if (!(name in DOES)) {
       if (caps.has(name)) {
         down(name);
-        explain(name);
       }
 
       return;
@@ -809,11 +806,11 @@
     }
 
     if (!event.repeat || HELD.includes(name)) {
-      press(name);
+      press(name, event);
     }
 
-    // The page would scroll the keyboard away, and the browser would open its help.
-    if (name === "F1" || name === " ") {
+    // The page would scroll the keyboard away, and the browser would open its help or a window for files.
+    if (name === "F1" || name === " " || (event.ctrlKey && "so".includes(name))) {
       event.preventDefault();
     }
   });
@@ -888,7 +885,7 @@
     settle();
     canvas.addEventListener("webglcontextlost", flat);
 
-    canvas.addEventListener("click", (event) => tap(laptop.keyAt(event)));
+    canvas.addEventListener("click", (event) => tap(laptop.keyAt(event), event));
     canvas.addEventListener("dblclick", (event) => {
       if (laptop.onPlayer(event)) {
         take(() => whole());
