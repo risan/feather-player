@@ -695,7 +695,7 @@
     }
 
     // On a phone, the film may be above what is seen.
-    screen.scrollIntoView({ block: "nearest" });
+    $(".win", screen).scrollIntoView({ block: "nearest" });
     show(index);
   }));
   const roll = animate(picture, (time) => {
@@ -771,8 +771,8 @@
   addEventListener("keydown", (event) => {
     const name = event.key.length === 1 ? event.key.toLowerCase() : event.key;
 
-    // The player at the top has taken its keys already.
-    if (!near || event.defaultPrevented) {
+    // The player at the top has taken its keys already, and a strip of film scrolls with them.
+    if (!near || event.defaultPrevented || event.target.closest?.(".strip")) {
       return;
     }
 
@@ -830,32 +830,35 @@
     let rest = 0;
     let held = false;
 
-    // The same film again, so that it has no end.
-    for (const part of [...stock.children]) {
+    // The same film two times more, so that it has no end on the widest screen.
+    const parts = [...stock.children];
+
+    for (const part of [...parts, ...parts]) {
       const copy = part.cloneNode(true);
       copy.setAttribute("aria-hidden", "true");
       stock.append(copy);
     }
 
-    animate(strip, (time) => {
-      const round = stock.offsetWidth / 2;
-      rest = Math.max(0, rest - time);
-
-      if (held || rest || strip.matches(looked)) {
-        at = strip.scrollLeft;
-        stock.style.translate = "";
-        return;
-      }
-
-      at = (at + speed * time + round) % round;
+    const put = (to) => {
+      const round = stock.offsetWidth / 3;
+      at = ((to % round) + round) % round;
       strip.scrollLeft = at;
       // What is left of a pixel, or a slow strip would move in jerks.
       stock.style.translate = `${strip.scrollLeft - at}px`;
+    };
+
+    animate(strip, (time) => {
+      rest = Math.max(0, rest - time);
+
+      if (!held && !rest && !strip.matches(looked)) {
+        // Somebody may have moved it, also while everything was paused.
+        put((Math.abs(strip.scrollLeft - at) > 1 ? strip.scrollLeft : at) + speed * time);
+      }
     });
 
-    for (const name of ["wheel", "touchstart", "touchmove", "keydown"]) {
+    for (const [name, seconds] of [["touchstart", Infinity], ["touchend", 2], ["touchcancel", 2], ["wheel", 2], ["keydown", 2]]) {
       strip.addEventListener(name, () => {
-        rest = 2;
+        rest = seconds;
       }, { passive: true });
     }
 
@@ -868,7 +871,7 @@
     });
     strip.addEventListener("pointermove", (event) => {
       if (held) {
-        strip.scrollLeft -= event.movementX;
+        put(strip.scrollLeft - event.movementX);
       }
     });
     strip.addEventListener("lostpointercapture", () => {
