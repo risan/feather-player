@@ -53,6 +53,12 @@ With-Feather 'Chapters' "`"$film`"" {
     $bar = Get-Part Seek
     Check 'above the controls while these show' (Wait-For { (Drawn-Box 0).y + (Drawn-Box 0).height -le $bar.y }) "$(Drawn-Box 0), $bar"
     Move-Mouse ([int]($bar.x + $bar.width * 0.6)) ([int]($bar.y + $bar.height / 2))
+    # The gap is two pixels wide, so this takes the darkest of a few in a row, and the bar beside it.
+    $marks = foreach ($part in 0.24, 0.25, 0.49, 0.5) {
+        $row = -12..12 | ForEach-Object { , @(($bar.x + $bar.width * $part + $_), ($bar.y + $bar.height / 2)) }
+        (Colours $row | ForEach-Object { $_.R + $_.G + $_.B } | Measure-Object -Minimum).Minimum
+    }
+    Check 'the bar has a gap where a chapter starts' ($marks[1] * 2 -lt $marks[0] -and $marks[3] * 2 -lt $marks[2]) "$marks"
     Check 'the seek bar says which chapter is under the mouse' (Wait-For { (Place-Text) -match '^00:2\d  Bridge & lake$' }) (Place-Text)
     Shot 'film-picture-subtitle'
     foreach ($kind in 'DVD', 'DVB') {
@@ -69,14 +75,22 @@ With-Feather 'Chapters' "`"$film`"" {
     $file = (Saved)[0]
     Check 'it is named by the film and the time' ($file.Name -match '^pictures 0-00-2\d\.png$') $file.Name
     $image = [System.Drawing.Bitmap]::new($file.FullName)
-    # Where the subtitle would be, and a corner.
-    $low = $image.GetPixel(960, 790)
+    # The subtitle is a white box, and nothing else in the film is that bright.
+    $brightest = 0
+    for ($x = 0; $x -lt $image.Width; $x += 40) {
+        for ($y = 0; $y -lt $image.Height; $y += 10) {
+            $pixel = $image.GetPixel($x, $y)
+            $brightest = [math]::Max($brightest, [math]::Min($pixel.R, [math]::Min($pixel.G, $pixel.B)))
+        }
+    }
     $corner = $image.GetPixel(2, 2)
     Check 'it has the size of the film' ($image.Width -eq 1920 -and $image.Height -eq 800) "$($image.Width)x$($image.Height)"
-    Check 'and no subtitle, but the film' ($low.R -lt 150 -and $corner.R + $corner.G + $corner.B -gt 60) "$low $corner"
+    Check 'and no subtitle, but the film' ($brightest -lt 200 -and $corner.R + $corner.G + $corner.B -gt 60) "$brightest $corner"
     $image.Dispose()
+    $first = (Get-FileHash $file.FullName).Hash
     Control-Key S
-    Check 'another one does not take its place' (Wait-For { (Saved).Count -eq 2 }) (Saved).Count
+    Check 'another one does not take its place' ((Wait-For { (Saved | Where-Object Extension -eq '.png').Count -eq 2 }) -and (Get-FileHash $file.FullName).Hash -eq $first) "$(Saved)"
+    Check 'and nothing else is left there' (Wait-For { (Saved).Count -eq 2 }) "$(Saved)"
 
     Write-Host 'Sound that is moved'
     Shift-Key H
@@ -88,9 +102,11 @@ With-Feather 'Chapters' "`"$film`"" {
     Check 'the film goes on' (Wait-For { Running })
     # What a driver that was reset makes the window do.
     $w.Post(0x8000, 0, 0)
-    $null = Wait-For { (Kind) -eq 'video' -and (Running) } 8
+    # The film is opened again, which stops it for a moment.
+    $stopped = Wait-For { -not (Running) }
+    Check 'the film comes back after a reset of the graphics driver' ($stopped -and (Wait-For { (Kind) -eq 'video' -and (Running) } 8)) "stopped: $stopped"
     Shift-Key G
-    Check 'a reset of the graphics driver keeps it' (Wait-For { (Label-Text) -eq 'Sound -0.10 s' }) (Label-Text)
+    Check 'and keeps it' (Wait-For { (Label-Text) -eq 'Sound -0.10 s' }) (Label-Text)
     Right-Click $middle.x $middle.y
     # The reset is the last item of the Sound submenu, which comes after Chapters.
     Menu-Keys Down, Down, Down, Down, Down, Down, Down, Down, Down, Right, Up, Return

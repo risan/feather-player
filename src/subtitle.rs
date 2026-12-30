@@ -64,7 +64,7 @@ pub struct ImagePart {
 
 /// Whether FFmpeg's codec of this name makes pictures.
 pub fn is_picture(codec: &str) -> bool {
-    ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].contains(&codec)
+    ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"].contains(&codec)
 }
 
 #[derive(Clone, Debug)]
@@ -628,7 +628,17 @@ impl Cues {
         {
             // The same again, for a player that starts here.
             if *before.text == text {
-                before.end = end;
+                if before.end.is_infinite() || before.end == start {
+                    before.end = end;
+                } else if end.is_finite() {
+                    // Read before, as a part of a longer one.
+                    before.end = before.end.max(end);
+                }
+
+                if before.end.is_finite() {
+                    self.longest = self.longest.max(before.end - before.start);
+                }
+
                 return;
             }
 
@@ -683,7 +693,8 @@ impl Cues {
     fn make_room(&mut self, position: f64, bytes: usize) {
         while (self.list.len() > CUES || self.bytes > bytes) && self.list.len() > 1 {
             let last = self.list.len() - 1;
-            let first_is_further = position - self.list[0].start > self.list[last].start - position;
+            // One that still shows is not far, however long ago it began.
+            let first_is_further = position - self.list[0].end > self.list[last].start - position;
             let gone = self.list.remove(if first_is_further { 0 } else { last });
             self.bytes -= Self::cost(&gone.text);
         }
@@ -1049,6 +1060,34 @@ mod tests {
         // One that says its own end.
         cues.show(6.0, 7.0, picture(30), 6.0, BYTES);
         assert_eq!((width(&cues, 6.5), width(&cues, 7.5)), (30, 0));
+    }
+
+    #[test]
+    fn the_same_picture_again_shows_as_long_as_all_of_them() {
+        let mut cues = Cues::default();
+        let mut show = |start: f64, end: f64| {
+            cues.show(start, end, picture(10), start, BYTES);
+
+            [2.5, 4.0, 5.5].map(|time| width(&cues, time))
+        };
+
+        assert_eq!(show(1.0, 3.0), [10, 0, 0]);
+        assert_eq!(show(3.0, 5.0), [10, 10, 0]);
+        assert_eq!(show(5.0, 6.0), [10, 10, 10]);
+        // Read once more after a jump back, also when the packet does not say the end.
+        assert_eq!(show(3.0, 5.0), [10, 10, 10]);
+        assert_eq!(show(3.0, f64::INFINITY), [10, 10, 10]);
+        assert_eq!(width(&cues, 6.5), 0);
+    }
+
+    #[test]
+    fn a_picture_that_shows_is_not_dropped_for_later_ones() {
+        let mut cues = Cues::default();
+        let room = Cues::cost(&picture(5000)) * 2;
+        cues.show(0.0, 60.0, picture(5000), 0.0, room);
+        cues.show(61.0, 62.0, picture(5000), 50.0, room);
+        cues.show(63.0, 64.0, picture(5000), 50.0, room);
+        assert_eq!(width(&cues, 50.0), 5000);
     }
 
     #[test]

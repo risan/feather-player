@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::core::Interface;
 
 use crate::chapters::{self, Chapter};
-use crate::subtitle::{Image, ImagePart};
+use crate::subtitle::{self, Image, ImagePart};
 use crate::web::Stream;
 
 mod ffi {
@@ -272,6 +273,31 @@ pub struct Subtitle<'a> {
 
 /// The pictures that one subtitle can have: PGS allows two, and DVB some more.
 const IMAGE_PARTS: i32 = 16;
+/// The longest side of one, which every graphics card can take.
+const IMAGE_SIDE: usize = 4096;
+
+/// The rows and the columns of a picture that hold something to see. DVB and DVD often have a wide
+/// transparent edge, which would only take memory. None when nothing can be seen.
+fn visible_area<'a>(
+    rows: impl Iterator<Item = &'a [u8]>,
+    colours: &[u32],
+) -> Option<(Range<usize>, Range<usize>)> {
+    let seen = |number: &u8| colours[usize::from(*number)] >> 24 != 0;
+    let mut area: Option<(Range<usize>, Range<usize>)> = None;
+
+    for (line, row) in rows.enumerate() {
+        let Some(first) = row.iter().position(seen) else {
+            continue;
+        };
+        let end = row.iter().rposition(seen).unwrap_or(first) + 1;
+        let (top, left, right) = area.take().map_or((line, first, end), |(lines, columns)| {
+            (lines.start, columns.start.min(first), columns.end.max(end))
+        });
+        area = Some((top..line + 1, left..right));
+    }
+
+    area
+}
 
 /// A colour as Direct2D wants its bytes: blue, green, red and alpha, each times the alpha.
 fn premultiplied(colour: u32) -> [u8; 4] {
@@ -662,6 +688,7 @@ impl Media {
             screen: (subtitle.width.max(1) as u32, subtitle.height.max(1) as u32),
             parts: Vec::new(),
         };
+        let mut room = subtitle::BYTES;
 
         for index in 0..subtitle.pictures.min(IMAGE_PARTS) {
             // SAFETY: FeatherSubtitlePicture holds numbers and pointers, for which zero is valid.
@@ -674,24 +701,38 @@ impl Media {
                 continue;
             }
 
-            let (width, height) = (part.width as usize, part.height as usize);
-            let mut pixels = Vec::with_capacity(width * height);
-
-            for row in 0..height {
-                // SAFETY: C checked that `pixels` holds `height` rows of `width` bytes, `pitch` bytes
-                // apart, and they stay until the next subtitle is taken.
-                pixels.extend_from_slice(unsafe {
-                    std::slice::from_raw_parts(part.pixels.add(row * part.pitch as usize), width)
-                });
-            }
-
+            // SAFETY: C checked that `pixels` holds `height` rows of `width` bytes, `pitch` bytes
+            // apart, and they stay until the next subtitle is taken.
+            let row = |line: usize| unsafe {
+                std::slice::from_raw_parts(
+                    part.pixels.add(line * part.pitch as usize),
+                    part.width as usize,
+                )
+            };
             // SAFETY: the decoders make a table of 256 colours for each picture.
             let colours = unsafe { std::slice::from_raw_parts(part.colours, 256) };
+            let Some((lines, columns)) = visible_area((0..part.height as usize).map(row), colours)
+            else {
+                continue;
+            };
+            let size = lines.len() * columns.len();
+
+            if size > room || lines.len() > IMAGE_SIDE || columns.len() > IMAGE_SIDE {
+                continue;
+            }
+
+            room -= size;
+            let mut pixels = Vec::with_capacity(size);
+
+            for line in lines.clone() {
+                pixels.extend_from_slice(&row(line)[columns.clone()]);
+            }
+
             image.parts.push(ImagePart {
-                left: part.left,
-                top: part.top,
-                width: part.width as u32,
-                height: part.height as u32,
+                left: part.left.saturating_add(columns.start as i32),
+                top: part.top.saturating_add(lines.start as i32),
+                width: columns.len() as u32,
+                height: lines.len() as u32,
                 pixels,
                 colours: colours
                     .iter()
@@ -956,6 +997,27 @@ unsafe impl Send for Picture {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_visible_part_of_a_subtitle_is_kept() {
+        let mut colours = [0; 256];
+        colours[1] = 0xff00_0000;
+        // White, but transparent.
+        colours[2] = 0x00ff_ffff;
+        let area = |rows: &[[u8; 5]]| visible_area(rows.iter().map(|row| &row[..]), &colours);
+
+        assert_eq!(area(&[[0, 2, 0, 2, 0]; 3]), None);
+        assert_eq!(
+            area(&[
+                [0, 0, 2, 0, 0],
+                [0, 0, 0, 1, 0],
+                [2, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0],
+                [0; 5]
+            ]),
+            Some((1..4, 1..4))
+        );
+    }
 
     #[test]
     fn the_format_line_names_what_the_file_says() {

@@ -423,16 +423,22 @@ impl<'a> Screen<'a> {
 
             let painter = self.painter.as_mut().unwrap();
             report = painter.draw(&back_buffer, dpi, scene, drawn)?;
-        } else if drawn.is_none() {
-            // SAFETY: the view is made for this buffer and released at the end of this block.
-            unsafe {
-                let mut view = None;
-                self.gpu
-                    .device
-                    .CreateRenderTargetView(&back_buffer, None, Some(&mut view))?;
-                self.gpu
-                    .context
-                    .ClearRenderTargetView(view.as_ref().unwrap(), &[0.0, 0.0, 0.0, 1.0]);
+        } else {
+            if let Some(painter) = &mut self.painter {
+                painter.rest();
+            }
+
+            if drawn.is_none() {
+                // SAFETY: the view is made for this buffer and released at the end of this block.
+                unsafe {
+                    let mut view = None;
+                    self.gpu
+                        .device
+                        .CreateRenderTargetView(&back_buffer, None, Some(&mut view))?;
+                    self.gpu
+                        .context
+                        .ClearRenderTargetView(view.as_ref().unwrap(), &[0.0, 0.0, 0.0, 1.0]);
+                }
             }
         }
 

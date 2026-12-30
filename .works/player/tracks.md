@@ -14,7 +14,7 @@ Part of the contract for slice 3, together with the items marked (3) in `control
 
 ## Subtitles
 - Text: SRT, ASS/SSA (as plain text), WebVTT and mov_text, inside the file or beside it.
-- Pictures: PGS, DVD, DVB and XSUB, inside the file only. Other kinds are listed dimmed as `not supported`.
+- Pictures: PGS, DVD and DVB, inside the file only. Other kinds are listed dimmed as `not supported`.
   Only the track that is on is read and decoded, and at most 4 MB of it is kept, as numbers of a palette. The
   graphics card holds the one that shows. Choosing one reads the file again from the key picture before.
 - A picture shows where its file wants it. Its screen can be higher or wider than a film that was cut, so

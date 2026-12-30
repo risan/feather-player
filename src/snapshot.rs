@@ -3,25 +3,24 @@
 //! for the graphics card and writes the file.
 
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE, RECT};
+use windows::Win32::Foundation::{E_FAIL, ERROR_ALREADY_EXISTS, GENERIC_WRITE, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Storage::FileSystem::MoveFileW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{HSTRING, Result};
 
 use crate::media::Picture;
 use crate::player::Shared;
-use crate::sys::Com;
+use crate::sys::{self, Com};
 use crate::video::{Blitter, Gpu};
 
 const SAVED: &str = "Saved in Pictures\\Feather Player";
@@ -31,6 +30,8 @@ const NAME_CHARS: usize = 120;
 /// How often to look whether the graphics card is done with the copy, and for how long.
 const LOOK: Duration = Duration::from_millis(2);
 const LOOKS: u32 = 2000;
+/// How long closing waits for the file.
+const DROP_LIMIT: Duration = Duration::from_secs(2);
 /// The largest side that a texture can have.
 const LARGEST: f64 = 16384.0;
 
@@ -78,28 +79,41 @@ fn name(film: &str, seconds: f64) -> String {
     )
 }
 
-/// Makes a new file in `folder` for this name, with a number when there is one already.
-fn new_file(folder: &Path, name: &str) -> io::Result<PathBuf> {
-    std::fs::create_dir_all(folder)?;
-
+/// Gives a finished file its name in `folder`, with a number when another one has it already.
+fn publish(finished: &Path, folder: &Path, name: &str) -> Result<()> {
     for number in 1..1000 {
         let path = folder.join(match number {
             1 => format!("{name}.png"),
             number => format!("{name} ({number}).png"),
         });
 
-        match File::create_new(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        // It never replaces a file, unlike `std::fs::rename`.
+        // SAFETY: both paths end in NUL and live through the call.
+        match unsafe {
+            MoveFileW(
+                &HSTRING::from(finished.as_os_str()),
+                &HSTRING::from(path.as_os_str()),
+            )
+        } {
+            Err(error) if error.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+            result => return result,
         }
     }
 
-    Err(ErrorKind::AlreadyExists.into())
+    Err(ERROR_ALREADY_EXISTS.into())
 }
 
-/// A copy of the picture that the processor can read, once the graphics card has made it.
+fn texture(device: &ID3D11Device, description: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+    let mut texture = None;
+    // SAFETY: the description is complete and `texture` is writable.
+    unsafe { device.CreateTexture2D(description, None, Some(&mut texture))? };
+
+    Ok(texture.unwrap())
+}
+
+/// A copy of the picture on the graphics card.
 struct Copy {
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
     /// Where the picture is in it.
@@ -118,7 +132,7 @@ impl Copy {
             90 | 270 => (size.1, size.0),
             _ => size,
         };
-        let mut description = D3D11_TEXTURE2D_DESC {
+        let description = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
             MipLevels: 1,
@@ -137,37 +151,37 @@ impl Copy {
             right: size.0 as i32,
             bottom: size.1 as i32,
         };
-        let make = |description: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D> {
-            let mut texture = None;
-            // SAFETY: the description is complete and `texture` is writable.
-            unsafe {
-                gpu.device
-                    .CreateTexture2D(description, None, Some(&mut texture))?
-            };
-
-            Ok(texture.unwrap())
-        };
-
-        let drawn = make(&description)?;
-        let area = Blitter::new(gpu)?.draw(&gpu.context, picture, &drawn, size, whole)?;
-        description.Usage = D3D11_USAGE_STAGING;
-        description.BindFlags = 0;
-        description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        let texture = make(&description)?;
-        // SAFETY: both textures have the same size and format.
-        unsafe {
-            gpu.context.CopyResource(&texture, &drawn);
-            gpu.context.Flush();
-        }
+        let texture = texture(&gpu.device, &description)?;
+        let area = Blitter::new(gpu)?.draw(&gpu.context, picture, &texture, size, whole)?;
 
         Ok(Copy {
+            device: gpu.device.clone(),
             context: gpu.context.clone(),
             texture,
             area,
         })
     }
 
+    /// The same in memory that the processor can read, once the card has filled it.
+    fn readable(&self) -> Result<ID3D11Texture2D> {
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the texture is live and `description` is writable.
+        unsafe { self.texture.GetDesc(&mut description) };
+        description.Usage = D3D11_USAGE_STAGING;
+        description.BindFlags = 0;
+        description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let readable = texture(&self.device, &description)?;
+        // SAFETY: both textures have the same size and format.
+        unsafe {
+            self.context.CopyResource(&readable, &self.texture);
+            self.context.Flush();
+        }
+
+        Ok(readable)
+    }
+
     fn write(&self, path: &Path) -> Result<()> {
+        let texture = self.readable()?;
         let mut pixels = D3D11_MAPPED_SUBRESOURCE::default();
         let mut looks = 0;
 
@@ -175,7 +189,7 @@ impl Copy {
         // SAFETY: the texture was made for reading, and `pixels` is writable.
         while let Err(error) = unsafe {
             self.context.Map(
-                &self.texture,
+                &texture,
                 0,
                 D3D11_MAP_READ,
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
@@ -205,7 +219,7 @@ impl Copy {
         );
         let result = write_png(path, size, lines.map(row));
         // SAFETY: mapped above, and no row is used any more.
-        unsafe { self.context.Unmap(&self.texture, 0) };
+        unsafe { self.context.Unmap(&texture, 0) };
 
         result
     }
@@ -254,18 +268,23 @@ fn write_png<'a>(
 
 fn save(copy: Result<Copy>, folder: Option<PathBuf>, name: &str) -> Option<()> {
     let copy = copy.ok()?;
-    let path = new_file(&folder?, name).ok()?;
+    let folder = folder?;
+    std::fs::create_dir_all(&folder).ok()?;
+    // Under a name of its own until it is complete.
+    let unfinished = folder.join(format!("{}-{}.part", std::process::id(), sys::now()));
+    let saved = copy
+        .write(&unfinished)
+        .and_then(|()| publish(&unfinished, &folder, name));
 
-    if copy.write(&path).is_err() {
-        std::fs::remove_file(&path).ok();
-
-        return None;
+    if saved.is_err() {
+        std::fs::remove_file(&unfinished).ok();
     }
 
-    Some(())
+    saved.ok()
 }
 
-/// Saves one picture at a time. Dropping it waits for the one that is written.
+/// Saves one picture at a time. Dropping it waits for the one that is written, but not for long: the
+/// folder can be on a network that hangs.
 #[derive(Default)]
 pub struct Saver(Option<JoinHandle<()>>);
 
@@ -278,18 +297,24 @@ impl Saver {
 
         let copy = Copy::new(gpu, picture);
         let name = name(film, picture.time());
-        let shared = shared.clone();
+        let shared = Arc::downgrade(shared);
         self.0 = Some(std::thread::spawn(move || {
             let saved = save(copy, folder(std::env::var_os("FEATHER_DATA")), &name);
-            shared.tell(if saved.is_some() { SAVED } else { FAILED });
+
+            if let Some(shared) = shared.upgrade() {
+                shared.tell(if saved.is_some() { SAVED } else { FAILED });
+            }
         }));
     }
 }
 
 impl Drop for Saver {
     fn drop(&mut self) {
-        if let Some(thread) = self.0.take() {
-            thread.join().ok();
+        let limit = Instant::now() + DROP_LIMIT;
+
+        while self.0.as_ref().is_some_and(|thread| !thread.is_finished()) && Instant::now() < limit
+        {
+            std::thread::sleep(LOOK);
         }
     }
 }
@@ -321,14 +346,22 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("feather-snapshot-{}", std::process::id()));
         let rows = [[1, 2, 3, 0, 4, 5, 6, 0], [7, 8, 9, 0, 10, 11, 12, 0]];
 
-        let first = new_file(&folder, "Film 0-00-01").unwrap();
-        let second = new_file(&folder, "Film 0-00-01").unwrap();
-        write_png(&second, (2, 2), rows.iter().map(|row| &row[..])).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("Film 0-00-01.png");
+        std::fs::write(&first, "of the user").unwrap();
+        let unfinished = folder.join("1.part");
 
-        let names = [&first, &second].map(|path| path.file_name().unwrap().to_owned());
-        assert_eq!(names, ["Film 0-00-01.png", "Film 0-00-01 (2).png"]);
-        let data = std::fs::read(&second).unwrap();
+        for _ in 0..2 {
+            write_png(&unfinished, (2, 2), rows.iter().map(|row| &row[..])).unwrap();
+            publish(&unfinished, &folder, "Film 0-00-01").unwrap();
+            assert!(!unfinished.exists());
+        }
+
+        assert_eq!(std::fs::read(&first).unwrap(), b"of the user");
+        let data = std::fs::read(folder.join("Film 0-00-01 (2).png")).unwrap();
         assert!(data.starts_with(b"\x89PNG") && data.ends_with(b"IEND\xaeB`\x82"));
+        assert!(folder.join("Film 0-00-01 (3).png").exists());
+        assert!(publish(&unfinished, &folder, "Gone").is_err());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

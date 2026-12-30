@@ -16,7 +16,7 @@ use crate::input::{self, Arrows, Command};
 use crate::layout::{self, Kind, MenuKind, Part, SPEEDS};
 use crate::memory::Change;
 use crate::player::Session;
-use crate::playlist::{Previous, Repeat};
+use crate::playlist::{self, Previous, Repeat};
 use crate::sys;
 use crate::{overlay, paint, shell, web};
 
@@ -200,13 +200,12 @@ impl App {
 
         let name = self.with_session(|session| {
             let title = session.shared.state().title.clone();
-            let stem = session.path.file_stem();
 
-            title.or_else(|| Some(stem?.to_string_lossy().into_owned()))
+            title.unwrap_or_else(|| playlist::stem(&session.path))
         });
 
         if let Some(renderer) = self.renderer.borrow().as_ref() {
-            renderer.save_picture(name.flatten().unwrap_or_default());
+            renderer.save_picture(name.unwrap_or_default());
         }
     }
 
@@ -254,6 +253,7 @@ impl App {
                 | Command::NextSubtitle
                 | Command::Shift(_)
                 | Command::ShiftSound(_)
+                | Command::SavePicture
         );
         // A file that cannot be played has nothing to start or to run faster.
         let needs_playback = matches!(

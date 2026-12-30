@@ -324,7 +324,7 @@ impl App {
             Some(
                 Chosen::Track(_)
                 | Chosen::Chapter(_)
-                | Chosen::Command(Command::Shift(_) | Command::ShiftSound(_)),
+                | Chosen::Command(Command::Shift(_) | Command::ShiftSound(_) | Command::SavePicture),
             ) if self.sessions.get() != session => {}
             Some(Chosen::Chapter(index)) => self.go_to_chapter(|_, _| Some(index)),
             Some(Chosen::Track(action)) => self.choose(action),

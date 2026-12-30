@@ -60,6 +60,16 @@ pub fn name(path: &Path) -> String {
         .into_owned()
 }
 
+/// `name` without the extension.
+pub fn stem(path: &Path) -> String {
+    let name = name(path);
+
+    match Path::new(&name).file_stem() {
+        Some(stem) => stem.to_string_lossy().into_owned(),
+        None => name,
+    }
+}
+
 /// Sorts by name in the order that Explorer shows: numbers count as numbers.
 pub fn sort(files: &mut [PathBuf]) {
     // Two buffers for all of the comparisons: a folder of 10,000 names takes more than 100,000.
@@ -285,6 +295,14 @@ mod tests {
             ("http://a.b/@c", "a.b/@c"),
         ] {
             assert_eq!(name(Path::new(link)), shown);
+        }
+
+        for (path, shown) in [
+            ("https://me:word@a.b/c/d.mp4?key=1#x", "d"),
+            ("https://a.b/watch?key=1", "watch"),
+            (r"C:\films\Evening ferry.2.mkv", "Evening ferry.2"),
+        ] {
+            assert_eq!(stem(Path::new(path)), shown);
         }
     }
 

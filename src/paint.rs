@@ -206,6 +206,11 @@ impl Painter {
         self.target = None;
     }
 
+    /// Nothing is drawn over the film, so the card need not hold the last picture subtitle.
+    pub fn rest(&mut self) {
+        self.seen = None;
+    }
+
     /// Draws over `back_buffer`. `film` is the picture under the scene, if there is one.
     pub fn draw(
         &mut self,
@@ -309,7 +314,7 @@ impl Painter {
 
             match image {
                 Some(image) => {
-                    self.picture_subtitle(image, film, layout, opacity, lowest, report)?;
+                    self.picture_subtitle(image, film, layout, opacity, lowest, report);
                 }
                 None => {
                     self.subtitles(&playback.said, film.area, layout, opacity, lowest, report)?;

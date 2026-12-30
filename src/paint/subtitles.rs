@@ -12,7 +12,7 @@ use windows_numerics::Vector2;
 use super::tools::*;
 use super::{Film, Painter, Report};
 use crate::layout::{self, Layout, Rect};
-use crate::subtitle::{Image, Text};
+use crate::subtitle::{Image, ImagePart, Text};
 
 /// The subtitle as it was last laid out.
 pub(super) struct Said {
@@ -99,8 +99,9 @@ fn places(image: &Image, film: Film, top: f32, bottom: f32) -> Vec<Rect> {
 }
 
 impl Painter {
-    /// The pictures of a subtitle on the graphics card, kept while it shows.
-    fn upload(&mut self, said: &Arc<Text>, image: &Image) -> Result<&Seen> {
+    /// The pictures of a subtitle on the graphics card, kept while it shows. The film goes on without
+    /// one that the card does not take.
+    fn upload(&mut self, said: &Arc<Text>, image: &Image) -> &Seen {
         if !self
             .seen
             .as_ref()
@@ -116,9 +117,7 @@ impl Painter {
                 dpiY: 96.0,
                 ..Default::default()
             };
-            let mut parts = Vec::new();
-
-            for part in &image.parts {
+            let bitmap = |part: &ImagePart| {
                 let pixels: Vec<[u8; 4]> = part
                     .pixels
                     .iter()
@@ -129,23 +128,24 @@ impl Painter {
                     height: part.height,
                 };
                 // SAFETY: `pixels` holds `height` rows of `width` pixels of 4 bytes, which are copied.
-                parts.push(unsafe {
+                unsafe {
                     self.context.CreateBitmap(
                         size,
                         Some(pixels.as_ptr().cast()),
                         part.width * 4,
                         &properties,
-                    )?
-                });
-            }
+                    )
+                }
+            };
+            let parts = image.parts.iter().map(bitmap).collect::<Result<_>>();
 
             self.seen = Some(Seen {
                 of: said.clone(),
-                parts,
+                parts: parts.unwrap_or_default(),
             });
         }
 
-        Ok(self.seen.as_ref().unwrap())
+        self.seen.as_ref().unwrap()
     }
 
     /// A picture subtitle, where its file wants it, but above the controls while these show, as
@@ -158,16 +158,16 @@ impl Painter {
         controls: f32,
         lowest: Option<f32>,
         report: &mut Report,
-    ) -> Result<()> {
+    ) {
         let Some(image) = &said.image else {
-            return Ok(());
+            return;
         };
         let plain = layout.stage.bottom - 4.0;
         let bottom = plain - (layout::BAR_HEIGHT + 16.0) * controls;
         let bottom = lowest.map_or(bottom, |lowest| bottom.min(lowest));
         let places = places(image, film, layout.stage.top, bottom);
         let context = self.context.clone();
-        let seen = self.upload(said, image)?;
+        let seen = self.upload(said, image);
 
         for ((bitmap, part), place) in seen.parts.iter().zip(&image.parts).zip(&places) {
             // Fine lines get holes when every second pixel or more is left out.
@@ -189,8 +189,6 @@ impl Painter {
                 bottom: all.bottom.max(place.bottom),
             })
             .unwrap_or_default();
-
-        Ok(())
     }
 
     /// The layout of the subtitles, kept while they stay the same.
@@ -335,7 +333,6 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subtitle::ImagePart;
 
     fn film(area: Rect, pixels: (i32, i32)) -> Film {
         Film { area, pixels }
