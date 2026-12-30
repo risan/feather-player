@@ -831,7 +831,7 @@
     try {
       const { makeLaptop } = await import("/laptop.js");
       await document.fonts.ready;
-      laptop = makeLaptop(screen, canvas);
+      laptop = await makeLaptop(screen, canvas);
     } catch {
       // The file did not come, or this PC cannot draw it fast: the flat scene stays.
       return;

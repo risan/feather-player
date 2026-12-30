@@ -2,11 +2,10 @@
 // the page shows, which keys are down, the film, its words and its label. page.js loads it when a visitor
 // comes near, and keeps the flat scene where this one cannot run. Sizes are in centimetres.
 import {
-  CanvasTexture, DirectionalLight, ExtrudeGeometry, Group, MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial,
-  PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, Shape, SRGBColorSpace, Vector2, Vector3,
-  WebGLRenderer,
+  BackSide, BoxGeometry, CanvasTexture, DirectionalLight, ExtrudeGeometry, FrontSide, Group, MathUtils, Mesh,
+  MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene,
+  Shape, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
 } from "three";
-import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 
 const WIDE = 31;
@@ -42,8 +41,29 @@ const textureOf = (canvas) => {
   return texture;
 };
 
+/** What the metal reflects: a grey room with lamps on its ceiling and walls. */
+const makeRoom = () => {
+  const room = new Scene();
+  const put = (light, size, at) => {
+    const box = new Mesh(new BoxGeometry(...size), new MeshBasicMaterial({ side: light < 1 ? BackSide : FrontSide }));
+    box.material.color.setScalar(light);
+    box.position.set(...at);
+    room.add(box);
+  };
+  put(0.6, [20, 12, 20], [0, 2, 0]);
+  put(7, [7, 0.2, 4], [-3, 7.8, 2]);
+  put(5, [3, 0.2, 5], [5, 7.8, -4]);
+  put(4, [0.2, 5, 5], [-9.8, 3, 1]);
+  put(3, [6, 4, 0.2], [3, 3, 9.8]);
+  return room;
+};
+/** Lets the page move between two heavy steps. */
+const breath = () => new Promise((resolve) => {
+  setTimeout(resolve);
+});
+
 /** `scene` is the flat scene, and `canvas` the empty one to draw on. */
-export const makeLaptop = (scene, canvas) => {
+export const makeLaptop = async (scene, canvas) => {
   const renderer = new WebGLRenderer({ canvas, alpha: true, antialias: true, failIfMajorPerformanceCaveat: true });
   const gl = renderer.getContext();
   const driver = gl.getExtension("WEBGL_debug_renderer_info");
@@ -54,11 +74,12 @@ export const makeLaptop = (scene, canvas) => {
     throw new Error("No graphics card");
   }
 
+  await breath();
   const world = new Scene();
   const room = new PMREMGenerator(renderer);
-  world.environment = room.fromScene(new RoomEnvironment(), 0.04).texture;
-  world.environmentIntensity = 0.75;
+  world.environment = room.fromScene(makeRoom()).texture;
   room.dispose();
+  await breath();
   const sun = new DirectionalLight(0xffffff, 1.6);
   sun.position.set(-14, 30, 18);
   world.add(sun);
@@ -274,6 +295,8 @@ export const makeLaptop = (scene, canvas) => {
     deskTexture.needsUpdate = true;
   };
 
+  await breath();
+
   // ---- Motion ----
   const pose = { open: 0, full: 0, turn: -0.5, tilt: 0 };
   const pointer = { x: 0, y: 0 };
@@ -325,6 +348,8 @@ export const makeLaptop = (scene, canvas) => {
     place();
   };
 
+  // The graphics card gets its programs ready beside the page, which would stand still otherwise.
+  await renderer.compileAsync(world, camera);
   new ResizeObserver(() => {
     renderer.setPixelRatio(Math.min(2, devicePixelRatio));
     renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
