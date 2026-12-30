@@ -58,7 +58,8 @@ window.film = (() => {
     const water = h * 0.735;
     const drift = t * 0.0075;
 
-    const size = Math.round(Math.min(w, h * 1.78) * 0.4);
+    // A window that has no size yet still needs a feather of some size.
+    const size = Math.max(2, Math.round(Math.min(w, h * 1.78) * 0.4));
 
     if (!feathers.has(canvas) || feathers.get(canvas).size !== size) {
       feathers.set(canvas, { size, picture: makeFeather(size) });
