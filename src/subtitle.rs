@@ -622,33 +622,31 @@ impl Cues {
         }
 
         let at = self.list.partition_point(|cue| cue.start < start);
+        // One that was read before, as after a seek back, ends this one.
+        let next = self.list[at..].iter().find(|cue| cue.start > start);
+        let end = next.map_or(end, |next| next.start.min(end));
+        let mut same = None;
 
-        if let Some(before) = at.checked_sub(1).map(|before| &mut self.list[before])
-            && before.end >= start
-        {
-            // The same again, for a player that starts here.
-            if *before.text == text {
-                if before.end.is_infinite() || before.end == start {
-                    before.end = end;
-                } else if end.is_finite() {
-                    // Read before, as a part of a longer one.
-                    before.end = before.end.max(end);
-                }
-
-                if before.end.is_finite() {
-                    self.longest = self.longest.max(before.end - before.start);
-                }
-
-                return;
+        if let Some(before) = at.checked_sub(1).map(|before| &mut self.list[before]) {
+            if before.end > start {
+                before.end = start;
+                self.longest = self.longest.max(start - before.start);
             }
 
-            before.end = start;
-            self.longest = self.longest.max(start - before.start);
+            // Files repeat a picture for players that start there.
+            if *before.text == text {
+                same = Some(before.text.clone());
+            }
         }
 
-        if self.list.get(at).is_some_and(|cue| cue.start == start) {
+        if end.is_finite() {
+            self.longest = self.longest.max(end - start);
+        }
+
+        if let Some(cue) = self.list.get_mut(at).filter(|cue| cue.start == start) {
             // Read before, with an end that is known by now.
-            if *self.list[at].text == text {
+            if *cue.text == text {
+                cue.end = cue.end.min(end);
                 return;
             }
 
@@ -664,12 +662,8 @@ impl Cues {
             return;
         }
 
-        if end.is_finite() {
-            self.longest = self.longest.max(end - start);
-        }
-
         self.bytes += Self::cost(&text);
-        let text = Arc::new(text);
+        let text = same.unwrap_or_else(|| Arc::new(text));
         self.list.insert(at, Cue { start, end, text });
         self.make_room(position, bytes);
     }
@@ -1043,9 +1037,10 @@ mod tests {
 
         show(&mut cues, 1.0, 10);
         assert_eq!((width(&cues, 0.9), width(&cues, 500.0)), (0, 10));
-        // The same again changes nothing.
+        // The same again is not kept twice.
         show(&mut cues, 2.0, 10);
-        assert_eq!(cues.list().len(), 1);
+        assert!(Arc::ptr_eq(&cues.list()[0].text, &cues.list()[1].text));
+        assert_eq!((width(&cues, 1.5), width(&cues, 2.5)), (10, 10));
         show(&mut cues, 3.0, 20);
         show(&mut cues, 4.0, 0);
         assert_eq!((width(&cues, 2.9), width(&cues, 3.0)), (10, 20));
@@ -1078,6 +1073,18 @@ mod tests {
         assert_eq!(show(3.0, 5.0), [10, 10, 10]);
         assert_eq!(show(3.0, f64::INFINITY), [10, 10, 10]);
         assert_eq!(width(&cues, 6.5), 0);
+    }
+
+    #[test]
+    fn a_picture_that_is_read_after_a_later_one_ends_there() {
+        let mut cues = Cues::default();
+        cues.show(8.0, f64::INFINITY, picture(10), 8.0, BYTES);
+        cues.show(9.0, f64::INFINITY, picture(0), 9.0, BYTES);
+        // Back to 6 s, where the same picture shows, and on from there.
+        cues.show(6.0, f64::INFINITY, picture(10), 6.0, BYTES);
+        cues.show(8.0, f64::INFINITY, picture(10), 8.0, BYTES);
+        cues.show(9.0, f64::INFINITY, picture(0), 9.0, BYTES);
+        assert_eq!([7.0, 8.5, 9.5].map(|time| width(&cues, time)), [10, 10, 0]);
     }
 
     #[test]

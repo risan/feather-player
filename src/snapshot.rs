@@ -3,6 +3,7 @@
 //! for the graphics card and writes the file.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -272,6 +273,7 @@ fn save(copy: Result<Copy>, folder: Option<PathBuf>, name: &str) -> Option<()> {
     std::fs::create_dir_all(&folder).ok()?;
     // Under a name of its own until it is complete.
     let unfinished = folder.join(format!("{}-{}.part", std::process::id(), sys::now()));
+    File::create_new(&unfinished).ok()?;
     let saved = copy
         .write(&unfinished)
         .and_then(|()| publish(&unfinished, &folder, name));

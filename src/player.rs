@@ -153,7 +153,8 @@ impl SoundRing {
             let silence = (gap * rate).round() as u64;
             self.pieces.push_back(Piece::Silence(silence));
             self.frames += silence;
-        } else if gap < -SOUND_TOLERANCE {
+        } else if gap < -SOUND_TOLERANCE || (gap < 0.0 && self.frames == 0) {
+            // The first sound after a seek starts exactly there.
             let early = (-gap * rate).round() as usize * self.channels();
             skip = early.min(samples.len());
         }
@@ -1480,6 +1481,8 @@ struct Round {
     sound: Option<i32>,
     /// The stream of picture subtitles to read.
     pictures: Option<i32>,
+    /// It is a new wish, also when that stream is read already.
+    waits: bool,
     delay: f64,
     next: Wanted,
     /// How far to read ahead for subtitles.
@@ -1509,8 +1512,8 @@ impl Decoder<'_> {
         let mut more = false;
 
         while let Some(round) = self.round() {
-            if round.pictures != self.pictures {
-                self.switch_pictures(round.pictures);
+            if round.pictures != self.pictures || round.waits {
+                self.switch_pictures(&round);
 
                 if round.seek.is_none() {
                     continue;
@@ -1567,6 +1570,7 @@ impl Decoder<'_> {
             speed: state.speed,
             sound: state.sounds.stream(),
             pictures: state.subtitles.picture_stream(),
+            waits: state.subtitles.waits(),
             delay: state.delay,
             next: wanted(&state, self.info),
             until: state.subtitles_wanted_until(),
@@ -1645,19 +1649,23 @@ impl Decoder<'_> {
         self.shared.render_wake.set();
     }
 
-    fn switch_pictures(&mut self, stream: Option<i32>) {
-        self.pictures = stream;
-        let works = self.media.select_pictures(stream);
-        let Some(stream) = stream else {
+    fn switch_pictures(&mut self, round: &Round) {
+        self.pictures = round.pictures;
+        let works = self.media.select_pictures(round.pictures);
+        let Some(stream) = round.pictures else {
             return;
         };
         let mut state = self.shared.state();
-        state.subtitles.switched(stream, works);
+
+        if !state.subtitles.switched(stream, works) {
+            return;
+        }
+
         state.changes += 1;
 
         if !works {
             state.notice = Some(SUBTITLE_FAILED);
-        } else if state.seek.is_none() && !state.ended {
+        } else if round.seek.is_none() && state.seek.is_none() && !state.ended {
             // What it shows now was read past.
             let position = state.position();
             state.go_to(position);

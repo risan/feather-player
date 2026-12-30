@@ -880,6 +880,10 @@ fn run(link: &Link, target: &Target, timer: &Timer) -> Result<()> {
             // picture, and a graphics card that is gone must still be noticed.
             stale |= dirty;
 
+            if let Some(painter) = &mut screen.painter {
+                painter.rest();
+            }
+
             if let Some(sent) = turn.sent {
                 // SAFETY: the device is live. It only reports whether the driver dropped it.
                 unsafe { target.gpu.device.GetDeviceRemovedReason()? };

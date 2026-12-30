@@ -688,7 +688,8 @@ impl Media {
             screen: (subtitle.width.max(1) as u32, subtitle.height.max(1) as u32),
             parts: Vec::new(),
         };
-        let mut room = subtitle::BYTES;
+        // Some of what a track can keep is left for the colours.
+        let mut room = subtitle::BYTES - subtitle::BYTES / 64;
 
         for index in 0..subtitle.pictures.min(IMAGE_PARTS) {
             // SAFETY: FeatherSubtitlePicture holds numbers and pointers, for which zero is valid.

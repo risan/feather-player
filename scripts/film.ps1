@@ -53,9 +53,11 @@ With-Feather 'Chapters' "`"$film`"" {
     $bar = Get-Part Seek
     Check 'above the controls while these show' (Wait-For { (Drawn-Box 0).y + (Drawn-Box 0).height -le $bar.y }) "$(Drawn-Box 0), $bar"
     Move-Mouse ([int]($bar.x + $bar.width * 0.6)) ([int]($bar.y + $bar.height / 2))
-    # The gap is two pixels wide, so this takes the darkest of a few in a row, and the bar beside it.
-    $marks = foreach ($part in 0.24, 0.25, 0.49, 0.5) {
-        $row = -12..12 | ForEach-Object { , @(($bar.x + $bar.width * $part + $_), ($bar.y + $bar.height / 2)) }
+    # The line of the bar leaves some room at both ends. A gap is two pixels wide, so this takes the
+    # darkest of a few in a row.
+    $line = @{ x = $bar.x + (Px 14); width = $bar.width - 2 * (Px 14) }
+    $marks = foreach ($part in 0.2, 0.25, 0.45, 0.5) {
+        $row = -3..3 | ForEach-Object { , @(($line.x + $line.width * $part + $_), ($bar.y + $bar.height / 2)) }
         (Colours $row | ForEach-Object { $_.R + $_.G + $_.B } | Measure-Object -Minimum).Minimum
     }
     Check 'the bar has a gap where a chapter starts' ($marks[1] * 2 -lt $marks[0] -and $marks[3] * 2 -lt $marks[2]) "$marks"

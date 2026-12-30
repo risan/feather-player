@@ -327,16 +327,21 @@ impl Subtitles {
         self.shown()?.picture_stream()
     }
 
-    /// The decoder was asked for the pictures of `stream`, and can show them or not.
-    pub fn switched(&mut self, stream: i32, works: bool) {
+    /// The decoder is still to open the picture track that is on.
+    pub fn waits(&self) -> bool {
+        self.picture_stream().is_some() && self.kept != self.on
+    }
+
+    /// The decoder was asked for the pictures of `stream`, and can show them or not. Returns false when
+    /// something else is wished for by now.
+    pub fn switched(&mut self, stream: i32, works: bool) -> bool {
         let Some(index) = self.find(&Source::Stream(stream)) else {
-            return;
+            return false;
         };
         self.list[index].supported &= works;
 
-        // A later wish is still to be tried.
         if self.on != Some(index) {
-            return;
+            return false;
         }
 
         if works {
@@ -347,6 +352,8 @@ impl Subtitles {
         } else {
             self.on = self.kept.filter(|kept| *kept != index);
         }
+
+        true
     }
 
     /// Playback goes from one time of the file to another.
@@ -373,7 +380,7 @@ impl Subtitles {
     fn pick(&mut self, searched: bool) {
         self.on = start(&self.list, self.chosen.as_ref(), searched);
 
-        if self.to_read().is_none() && self.picture_stream().is_none() {
+        if self.to_read().is_none() && !self.waits() {
             self.confirm();
         }
     }
@@ -389,7 +396,7 @@ impl Subtitles {
         self.on = index;
 
         // A file is remembered once it is read, and pictures once their decoder is open.
-        if self.to_read().is_none() && (self.picture_stream().is_none() || self.kept == self.on) {
+        if self.to_read().is_none() && !self.waits() {
             self.confirm();
         }
     }
@@ -842,8 +849,20 @@ mod tests {
         subtitles.add(tracks(false));
         subtitles.choose(Some(0));
         subtitles.choose(Some(2));
-        subtitles.switched(2, false);
+        assert!(!subtitles.switched(2, false));
         assert_eq!(subtitles.on, Some(2));
+
+        // Off and on again, before the decoder heard of either.
+        let mut subtitles = Subtitles::default();
+        subtitles.add(tracks(false));
+        subtitles.choose(Some(0));
+        subtitles.switched(2, true);
+        subtitles.choose(None);
+        subtitles.choose(Some(0));
+        assert!(subtitles.waits());
+        subtitles.switched(2, true);
+        assert_eq!(subtitles.chosen, Some(Choice::Track(2)));
+        assert!(!subtitles.waits());
 
         // What a file opens with: the next one in line.
         let mut subtitles = Subtitles::default();
