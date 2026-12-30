@@ -606,5 +606,5 @@ window.player = (() => {
   wake();
   show();
 
-  return { root, state, FILM, TRACKS, open, empty, go, wake, press: (key) => KEYS[key](), wordsAt, clock };
+  return { root, state, FILM, TRACKS, SPEEDS, REPEATS, open, empty, go, wake, press: (key) => KEYS[key](), wordsAt, clock };
 })();

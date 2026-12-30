@@ -54,10 +54,12 @@
     paused = to;
     wanted = only;
     document.documentElement.classList.toggle("paused", paused);
-    table.classList.toggle("moves", wanted === table);
+    stage.classList.toggle("asked-for", wanted === table);
+    const off = paused && !wanted;
 
     for (const button of all("[data-pause]")) {
-      $("span", button).textContent = paused && !wanted ? "Play animations" : "Pause animations";
+      button.classList.toggle("off", off);
+      $("span", button).textContent = off ? "Play animations" : "Pause animations";
     }
 
     for (const start of waiting) {
@@ -125,12 +127,13 @@
   };
 
   // ---- The tour of the player ----
+  const stage = $(".stage");
   const table = $(".table");
   const hand = $("#hand");
   const chip = $("#chip");
   const told = $("#told");
   const own = told.textContent;
-  const tabs = all("#tour button");
+  const chapters = all("#tour button");
   const tourSteps = makeSteps(table);
   const tour = { on: false, seconds: [9, 12, 12, 9] };
 
@@ -244,8 +247,8 @@
   const scene = (index) => {
     tour.on = true;
     table.classList.add("toured");
-    pick(tabs, index);
-    tabs[index].style.setProperty("--time", `${tour.seconds[index]}s`);
+    pick(chapters, index);
+    chapters[index].style.setProperty("--time", `${tour.seconds[index]}s`);
     chip.hidden = true;
     $("#player .list").hidden = true;
     const began = tour.seconds[index] * 1000;
@@ -275,7 +278,7 @@
     if (tour.on) {
       tour.on = false;
       tourSteps.stop();
-      pick(tabs, -1);
+      pick(chapters, -1);
       chip.hidden = true;
       table.classList.remove("toured");
       told.textContent = own;
@@ -286,8 +289,8 @@
     }
   };
 
-  tabs.forEach((tab, index) => {
-    tab.addEventListener("click", () => {
+  chapters.forEach((chapter, index) => {
+    chapter.addEventListener("click", () => {
       if (paused) {
         pause(true, table);
       }
@@ -429,7 +432,14 @@
     paint();
   };
 
-  uses.forEach((button, index) => button.addEventListener("click", () => use(index)));
+  uses.forEach((button, index) => {
+    const mb = Number(button.dataset.mb);
+    const rows = Math.ceil(mb / 10);
+    // The full rows lie at the bottom, as in a real pile.
+    const pile = Array.from({ length: mb }, (_, i) => `M${(i % 10) * 6} ${(rows - 1 - Math.floor(i / 10)) * 6}h4v4h-4z`).join("");
+    button.insertAdjacentHTML("afterbegin", `<svg viewBox="0 0 58 ${rows * 6 - 2}" aria-hidden="true"><path d="${pile}"/></svg>`);
+    button.addEventListener("click", () => use(index));
+  });
   field.addEventListener("pointermove", (event) => {
     const box = field.getBoundingClientRect();
     memory.x = event.clientX - box.left;
@@ -448,9 +458,8 @@
   // ---- The keyboard ----
   const board = $("#board");
   const screen = $("#screen");
-  const pair = $("#pair");
-  const wire = $("#wire");
-  const moves = all("#moves button");
+  const trio = $("#trio");
+  const tips = all(".tips button", trio);
   const picture = $("canvas", screen);
   const label = $(".label", screen);
 
@@ -501,7 +510,7 @@
     line.textContent = `${NAMES[name] ?? caps.get(name).textContent} ${DOES[name]}.`;
     return line;
   }));
-  pair.after(spoken);
+  trio.after(spoken);
 
   const explain = (name) => {
     if (name in DOES) {
@@ -510,9 +519,9 @@
       $("#does").replaceChildren(cap, ` ${DOES[name]}.`);
     }
   };
-  board.addEventListener("pointerover", (event) => explain(event.target.dataset.key));
 
-  const shown = { time: 258.2, speed: 1, track: 1, shift: 0, playing: true };
+  const START = { time: 258.2, speed: 1, track: 1, shift: 0, playing: true, volume: 70, muted: false, comment: false, repeat: 0 };
+  const shown = { ...START };
   const showScreen = () => {
     film.fit(picture);
     film.draw(picture, shown.time);
@@ -523,93 +532,116 @@
     label.textContent = text;
     label.hidden = !text;
   };
-  const hit = async (wait, name, act) => {
-    const cap = caps.get(name);
-    cap.classList.add("down");
-    explain(name);
-    act();
-    showScreen();
-    roll();
-    await wait(0.22);
-    cap.classList.remove("down");
-    await wait(0.75);
+  const go = (time) => {
+    shown.time = clamp(time, 0, film.LENGTH);
   };
-  const jump = (by) => () => {
-    shown.time += by;
+  const jump = (by) => {
+    go(shown.time + by);
     say(`${by > 0 ? "+" : "−"}${Math.abs(by)} s  ${player.clock(shown.time)}`);
   };
-  const play = (on) => {
-    shown.playing = on;
-    say(on ? "Playing" : "Paused");
+  const toggle = () => {
+    if (!shown.playing && shown.time >= film.LENGTH) {
+      go(0);
+    }
+
+    shown.playing = !shown.playing;
+    say(shown.playing ? "Playing" : "Paused");
   };
-  const speed = (to) => () => {
-    shown.speed = to;
-    say(`${to}×`);
+  const step = (by) => {
+    shown.playing = false;
+    // More than one picture, so that the step can be seen in a drawing this small.
+    go(shown.time + by / 4);
+    say("");
   };
-  const later = (to) => () => {
-    shown.shift = to;
-    say(`Subtitles +${to.toFixed(1)} s`);
+  const setSpeed = (speed) => {
+    shown.speed = speed;
+    say(`${speed}×`);
   };
-  const track = (to) => () => {
-    shown.track = to;
-    say(to ? `Subtitles: ${player.TRACKS[to]}` : "Subtitles off");
+  const faster = (by) => setSpeed(player.SPEEDS[clamp(player.SPEEDS.indexOf(shown.speed) + by, 0, player.SPEEDS.length - 1)]);
+  const shift = (by) => {
+    shown.shift = Math.round((shown.shift + by) * 10) / 10;
+    say(`Subtitles ${shown.shift < 0 ? "−" : "+"}${Math.abs(shown.shift).toFixed(1)} s`);
+  };
+  const setVolume = (by) => {
+    shown.volume = clamp(shown.volume + by, 0, 100);
+    shown.muted = false;
+    say(`Volume ${shown.volume} %`);
   };
 
-  // For each feature: the key at the end of the line, and what happens.
-  const MOVES = [
-    ["ArrowRight", [["ArrowRight", jump(5)], ["ArrowRight", jump(5)], ["ArrowRight", jump(5)], ["ArrowLeft", jump(-5)], ["ArrowLeft", jump(-5)]]],
-    [".", [[" ", () => play(false)], ...[1, 1, 1, -1, -1].map((by) => [by > 0 ? "." : ",", () => {
-      say("");
-      // More than one picture, so that the step can be seen in a drawing this small.
-      shown.time += by / 4;
-    }])]],
-    ["]", [["]", speed(1.25)], ["]", speed(1.5)], ["]", speed(2)], ["Backspace", speed(1)], ["[", speed(0.75)], ["[", speed(0.5)]]],
-    ["h", [["h", later(0.1)], ["h", later(0.2)], ["h", later(0.3)], ["h", later(0.4)], ["g", later(0.3)]]],
-    ["s", [["s", track(2)], ["s", track(0)], ["s", track(1)], ["a", () => say("Sound: Commentary")], ["a", () => say("Sound: English")]]],
-    ["f", [["f", () => screen.classList.add("whole")], [" ", () => play(false)], [" ", () => play(true)], ["f", () => screen.classList.remove("whole")]]],
+  // What the small screen shows for a key. The others only say what they do.
+  const ACTS = {
+    " ": toggle, k: toggle,
+    ArrowLeft: () => jump(-5), ArrowRight: () => jump(5), ArrowUp: () => setVolume(5), ArrowDown: () => setVolume(-5),
+    ",": () => step(-1), ".": () => step(1), "[": () => faster(-1), "]": () => faster(1), Backspace: () => setSpeed(1),
+    g: () => shift(-0.1), h: () => shift(0.1), f: () => screen.classList.toggle("whole"),
+    m: () => {
+      shown.muted = !shown.muted;
+      say(shown.muted ? "Muted" : `Volume ${shown.volume} %`);
+    },
+    s: () => {
+      shown.track = (shown.track + 1) % player.TRACKS.length;
+      say(shown.track ? `Subtitles: ${player.TRACKS[shown.track]}` : "Subtitles off");
+    },
+    a: () => {
+      shown.comment = !shown.comment;
+      say(`Sound: ${shown.comment ? "Commentary" : "English"}`);
+    },
+    r: () => {
+      shown.repeat = (shown.repeat + 1) % player.REPEATS.length;
+      say(player.REPEATS[shown.repeat]);
+    },
+    Home: () => go(0), End: () => go(film.LENGTH - 5),
+    ...Object.fromEntries([..."0123456789"].map((digit) => [digit, () => go((film.LENGTH * digit) / 10)])),
+  };
+  /** The key on the keyboard, and beside the tip that is about it. */
+  const alike = (name) => all("[data-key]", trio).filter((cap) => cap.dataset.key === name);
+  const down = (name) => alike(name).forEach((cap) => cap.classList.add("down"));
+  const up = (name) => alike(name).forEach((cap) => cap.classList.remove("down"));
+  const act = (name) => {
+    explain(name);
+
+    if (name in ACTS) {
+      ACTS[name]();
+      showScreen();
+      roll();
+    }
+  };
+
+  // The keys that each tip presses.
+  const PRESSES = [
+    ["s", "s", "s", "a", "a"],
+    ["h", "h", "h", "h", "g"],
+    ["f", " ", " ", "f"],
+    ["]", "]", "]", "Backspace", "[", "["],
+    [".", ".", ".", ",", ","],
+    ["ArrowRight", "ArrowRight", "ArrowRight", "ArrowLeft", "ArrowLeft"],
   ];
-  let current = 0;
+  const keySteps = makeSteps(trio);
+  /** Marks the keys of a tip, or of none. */
+  const mark = (index) => {
+    pick(tips, index);
+    all(".down, .now", trio).forEach((cap) => cap.classList.remove("down", "now"));
 
-  /** The line from the chosen feature to its key, around the keys above or below it. */
-  const connect = () => {
-    const box = pair.getBoundingClientRect();
-    const from = moves[current].getBoundingClientRect();
-    const cap = caps.get(MOVES[current][0]);
-    const to = cap.getBoundingClientRect();
-    const frame = board.getBoundingClientRect();
-    const above = cap.parentNode !== board.lastChild && cap.parentNode !== board.children[3];
-    const x1 = from.right - box.left;
-    const y1 = from.top + from.height / 2 - box.top;
-    const x2 = to.left + to.width / 2 - box.left;
-    const y2 = (above ? to.top + 3 : to.bottom - 5) - box.top;
-    const mid = (x1 + frame.left - box.left) / 2;
-    const lane = (above ? frame.top - 13 : frame.bottom + 13) - box.top;
-    const r = Math.min(10, Math.abs(lane - y1) / 2);
-    const down = Math.sign(lane - y1) || 1;
-    const turn = Math.sign(y2 - lane);
-    $("path", wire).setAttribute("d", `M${x1} ${y1}H${mid - r}q${r} 0 ${r} ${r * down}V${lane - r * down}q0 ${r * down} ${r} ${r * down}H${x2 - 10}q10 0 10 ${10 * turn}V${y2}`);
-    const [start, end] = all("circle", wire);
-    start.setAttribute("cx", x1);
-    start.setAttribute("cy", y1);
-    end.setAttribute("cx", x2);
-    end.setAttribute("cy", y2);
+    if (index >= 0) {
+      all("kbd", tips[index]).forEach((cap) => caps.get(cap.dataset.key).classList.add("now"));
+    }
   };
-
-  const keySteps = makeSteps(pair);
   const show = (index) => {
-    current = index;
-    pick(moves, index);
-    connect();
-    all(".down", board).forEach((cap) => cap.classList.remove("down"));
+    mark(index);
     screen.classList.remove("whole");
     say("");
-    Object.assign(shown, { time: 258.2, speed: 1, track: 1, shift: 0, playing: true });
+    Object.assign(shown, START);
     showScreen();
+    roll();
     keySteps.play(async (wait) => {
       await wait(0.7);
 
-      for (const [name, act] of MOVES[index][1]) {
-        await hit(wait, name, act);
+      for (const name of PRESSES[index]) {
+        down(name);
+        act(name);
+        await wait(0.22);
+        up(name);
+        await wait(0.75);
       }
 
       await wait(0.9);
@@ -617,30 +649,55 @@
       if (paused) {
         pause(true);
       } else {
-        show((index + 1) % MOVES.length);
+        show((index + 1) % PRESSES.length);
       }
     });
   };
-  moves.forEach((button, index) => button.addEventListener("click", () => {
+  tips.forEach((button, index) => button.addEventListener("click", () => {
     if (paused) {
-      pause(true, pair);
+      pause(true, trio);
     }
 
     show(index);
   }));
   const roll = animate(picture, (time) => {
     if (shown.playing) {
-      shown.time += time * shown.speed;
+      go(shown.time + time * shown.speed);
+      shown.playing = shown.time < film.LENGTH;
       showScreen();
     }
 
     return shown.playing;
-  }, pair);
+  }, trio);
   show(0);
-  new ResizeObserver(() => {
-    connect();
-    showScreen();
-  }).observe(pair);
+  new ResizeObserver(showScreen).observe(trio);
+
+  /** The visitor presses a key, so the tips stop. */
+  const press = (name) => {
+    keySteps.stop();
+    mark(-1);
+    down(name);
+
+    if (wanted === trio) {
+      pause(true);
+    }
+
+    act(name);
+  };
+  board.addEventListener("pointerover", (event) => {
+    if (event.pointerType === "mouse") {
+      explain(event.target.dataset.key);
+    }
+  });
+  // A click and not the first touch, which may be the start of a scroll.
+  board.addEventListener("click", (event) => {
+    const name = event.target.dataset.key;
+
+    if (name in DOES) {
+      press(name);
+      setTimeout(up, 160, name);
+    }
+  });
 
   let near = false;
   new IntersectionObserver(([entry]) => {
@@ -649,19 +706,31 @@
   addEventListener("keydown", (event) => {
     const name = event.key.length === 1 ? event.key.toLowerCase() : event.key;
 
-    if (near && caps.has(name)) {
-      caps.get(name).classList.add("down");
-      explain(name);
+    // The player at the top has taken its keys already.
+    if (!near || event.defaultPrevented || !caps.has(name)) {
+      return;
+    }
 
-      // The page would scroll the keyboard away, and the browser would open its help.
-      if (name === "F1" || (name === " " && event.target === document.body)) {
-        event.preventDefault();
-      }
+    if (event.ctrlKey || event.metaKey || event.altKey || !(name in DOES)) {
+      down(name);
+      explain(name);
+      return;
+    }
+
+    // On a button or a question, the space bar belongs to that.
+    if (name === " " && event.target !== document.body) {
+      return;
+    }
+
+    press(name);
+
+    // The page would scroll the keyboard away, and the browser would open its help.
+    if (name === "F1" || name === " ") {
+      event.preventDefault();
     }
   });
   addEventListener("keyup", (event) => {
-    const name = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-    caps.get(name)?.classList.remove("down");
+    up(event.key.length === 1 ? event.key.toLowerCase() : event.key);
   });
 
   // ---- The lake at night ----
