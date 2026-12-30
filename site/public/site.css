@@ -255,7 +255,7 @@ kbd {
 .screen.solid { aspect-ratio: 1 / 0.94; padding: 0; border-radius: 0; overflow: visible; background: none; }
 .screen.solid > canvas { inset-inline: -1.25rem; width: calc(100% + 2.5rem); }
 /* It still tells the page when the keys can be seen. */
-.screen.solid .board { position: absolute; inset: 55% 0 12%; overflow: hidden; visibility: hidden; }
+.screen.solid .board { position: absolute; inset: 55% 0 22%; height: auto; padding-block: 0; overflow: hidden; visibility: hidden; }
 .screen.solid .win { inset: 0 0 auto; aspect-ratio: 16 / 9; visibility: hidden; transition: none; }
 .screen.solid.whole .win { aspect-ratio: 16 / 10; }
 .screen.solid.whole .win canvas { height: 100%; }

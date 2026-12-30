@@ -831,7 +831,14 @@
     try {
       const { makeLaptop } = await import("/laptop.js");
       await document.fonts.ready;
-      laptop = await makeLaptop(screen, canvas);
+      laptop = await makeLaptop(screen, canvas, () => {
+        const index = tips.findIndex((tip) => tip.getAttribute("aria-pressed") === "true");
+
+        // The tip has pressed its keys under the closed lid, so it starts again.
+        if (index >= 0) {
+          show(index);
+        }
+      });
     } catch {
       // The file did not come, or this PC cannot draw it fast: the flat scene stays.
       return;
@@ -839,7 +846,21 @@
 
     screen.append(canvas);
     screen.classList.add("solid");
-    animate(canvas, (time) => laptop?.move(time), trio);
+    let slow = 0;
+    animate(canvas, (time) => {
+      if (still) {
+        laptop?.settle();
+        return;
+      }
+
+      laptop?.move(time);
+      slow = time >= 0.1 ? slow + 1 : 0;
+
+      // Two seconds with less than 10 pictures each: this PC is too slow for it.
+      if (slow > 20) {
+        flat();
+      }
+    }, trio);
     // On a page that stands still, each change is one new picture.
     const settle = () => {
       if (paused && wanted !== trio) {
@@ -847,6 +868,14 @@
       }
     };
     const changes = new MutationObserver(settle);
+    const flat = () => {
+      changes.disconnect();
+      waiting.delete(settle);
+      canvas.remove();
+      screen.classList.remove("solid");
+      laptop?.dispose();
+      laptop = null;
+    };
 
     for (const part of [screen, ...all(".tips", trio)]) {
       changes.observe(part, { subtree: true, childList: true, attributes: true });
@@ -854,14 +883,7 @@
 
     waiting.add(settle);
     settle();
-    canvas.addEventListener("webglcontextlost", () => {
-      changes.disconnect();
-      waiting.delete(settle);
-      laptop.dispose();
-      laptop = null;
-      canvas.remove();
-      screen.classList.remove("solid");
-    }, { once: true });
+    canvas.addEventListener("webglcontextlost", flat);
 
     canvas.addEventListener("click", (event) => tap(laptop.keyAt(event)));
     canvas.addEventListener("dblclick", (event) => {

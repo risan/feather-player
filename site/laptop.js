@@ -65,8 +65,8 @@ const breath = () => new Promise((resolve) => {
   setTimeout(resolve);
 });
 
-/** `scene` is the flat scene, and `canvas` the empty one to draw on. */
-export const makeLaptop = async (scene, canvas) => {
+/** `scene` is the flat scene, and `canvas` the empty one to draw on. `lit` is called when the lid has opened. */
+export const makeLaptop = async (scene, canvas, lit) => {
   const renderer = new WebGLRenderer({ canvas, alpha: true, antialias: true, failIfMajorPerformanceCaveat: true });
   const gl = renderer.getContext();
   let broken = false;
@@ -405,14 +405,25 @@ export const makeLaptop = async (scene, canvas) => {
   /** The distance for the open laptop, however it is turned, so that the pointer does not make it grow. */
   let far = 0;
   let seen = false;
+  let side = 0;
+  let shown = "";
 
   const place = () => {
+    drawDesk(pose.full);
+    const state = [drawn, ...Object.values(pose).map((value) => value.toFixed(4)), ...keys.map(({ cap, depth }) => cap.className + depth.toFixed(2))].join("|");
+
+    // A film that stands still needs no new picture.
+    if (state === shown) {
+      return;
+    }
+
+    shown = state;
     const smooth = MathUtils.smootherstep(pose.open, 0, 1);
     lid.rotation.x = -FULLY_OPEN * smooth;
     laptop.rotation.set(pose.tilt, pose.turn, 0);
     light.color.setScalar(MathUtils.smoothstep(pose.open, 0.55, 0.95));
     const near = Math.max(far, distance(FULLY_OPEN * smooth, pose.turn, pose.tilt));
-    camera.position.copy(AIM).addScaledVector(BACK, near * (1.05 - pose.full * 0.05));
+    camera.position.copy(AIM).addScaledVector(BACK, near * (1.05 - pose.full * 0.035));
 
     for (const { cap, key, body, sign, depth } of keys) {
       const look = ["down", "now", "used"].find((name) => cap.classList.contains(name)) ?? "plain";
@@ -422,7 +433,6 @@ export const makeLaptop = async (scene, canvas) => {
       key.position.y = -0.24 * depth;
     }
 
-    drawDesk(pose.full);
     renderer.render(world, camera);
   };
 
@@ -432,7 +442,12 @@ export const makeLaptop = async (scene, canvas) => {
       pose[name] += (goal - pose[name]) * share(speed);
     };
     const chosen = scene.parentNode.parentNode.querySelector('.tips [aria-pressed="true"]')?.closest(".tips");
-    const side = chosen ? (chosen.nextElementSibling ? 1 : -1) : 0;
+
+    // Without a tip it stays as it is, or the keys would move away under a finger.
+    if (chosen) {
+      side = chosen.nextElementSibling ? 1 : -1;
+    }
+
     pose.open = seen ? Math.min(1, pose.open + time / 1.7) : 0;
     near("full", scene.classList.contains("whole") ? 1 : 0, 6);
     near("turn", (pose.open < 0.4 ? CLOSED_TURN : 0) + side * TURN.side + pointer.x * TURN.pointer, 2.6);
@@ -454,12 +469,13 @@ export const makeLaptop = async (scene, canvas) => {
     camera.updateProjectionMatrix();
     const most = TURN.side + TURN.pointer;
     far = Math.max(...[-most, most].flatMap((turn) => [-TURN.tilt, TURN.tilt].map((tilt) => distance(FULLY_OPEN, turn, tilt))));
+    shown = "";
     place();
   };
   // The page hides the flat scene only after a picture that worked.
   fit(640, 600);
 
-  if (broken || gl.isContextLost()) {
+  if (broken || gl.isContextLost() || gl.getError()) {
     renderer.dispose();
     throw new Error("The first picture did not work");
   }
@@ -498,7 +514,12 @@ export const makeLaptop = async (scene, canvas) => {
         seen = Math.min(bottom, innerHeight) - Math.max(top, 0) > Math.min(height * 0.55, innerHeight * 0.5);
       }
 
+      const dark = pose.open < 0.6;
       step((speed) => 1 - Math.exp(-speed * time), time);
+
+      if (dark && pose.open >= 0.6) {
+        lit();
+      }
     },
     /** Goes to the end of all motion at once, for a page that stands still. */
     settle: () => {
