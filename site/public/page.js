@@ -750,15 +750,14 @@
       explain(event.target.closest("[data-key]")?.dataset.key);
     }
   });
-  // A click and not the first touch, which may be the start of a scroll.
-  board.addEventListener("click", (event) => {
-    const name = event.target.closest("[data-key]")?.dataset.key;
-
+  const tap = (name) => {
     if (name in DOES) {
       press(name);
       setTimeout(up, 160, name);
     }
-  });
+  };
+  // A click and not the first touch, which may be the start of a scroll.
+  board.addEventListener("click", (event) => tap(event.target.closest("[data-key]")?.dataset.key));
 
   $(".win", screen).addEventListener("dblclick", () => take(() => whole()));
 
@@ -767,7 +766,7 @@
   let near = false;
   new IntersectionObserver(([entry]) => {
     near = entry.isIntersecting;
-  }).observe(board);
+  }, { threshold: 0.3 }).observe(screen);
   addEventListener("keydown", (event) => {
     const name = event.key.length === 1 ? event.key.toLowerCase() : event.key;
 
@@ -818,6 +817,60 @@
   addEventListener("keyup", (event) => {
     up(event.key.length === 1 ? event.key.toLowerCase() : event.key);
   });
+
+  // ---- The laptop, in place of the flat scene ----
+  new IntersectionObserver(async ([entry], observer) => {
+    if (!entry.isIntersecting) {
+      return;
+    }
+
+    observer.disconnect();
+    const canvas = document.createElement("canvas");
+    let laptop;
+
+    try {
+      const { makeLaptop } = await import("/laptop.js");
+      await document.fonts.ready;
+      laptop = makeLaptop(screen, canvas);
+    } catch {
+      // The file did not come, or this PC cannot draw it fast: the flat scene stays.
+      return;
+    }
+
+    screen.append(canvas);
+    screen.classList.add("solid");
+    const flat = () => {
+      canvas.remove();
+      screen.classList.remove("solid");
+    };
+    canvas.addEventListener("webglcontextlost", flat);
+
+    animate(canvas, (time) => laptop.move(time), trio);
+    // On a page that stands still, each change is one new picture.
+    const settle = () => {
+      if (paused && wanted !== trio) {
+        laptop.settle();
+      }
+    };
+    waiting.add(settle);
+    new MutationObserver(settle).observe(trio, { subtree: true, childList: true, attributes: true });
+    settle();
+
+    canvas.addEventListener("click", (event) => tap(laptop.keyAt(event)));
+    canvas.addEventListener("dblclick", (event) => {
+      if (laptop.onScreen(event)) {
+        take(() => whole());
+      }
+    });
+    canvas.addEventListener("pointermove", (event) => {
+      const name = event.pointerType === "mouse" && laptop.keyAt(event);
+      canvas.style.cursor = name in DOES ? "pointer" : "";
+
+      if (name) {
+        explain(name);
+      }
+    });
+  }, { rootMargin: "1200px" }).observe(screen);
 
   // ---- The strips of film with all features ----
   // A finger leaves its hover behind.

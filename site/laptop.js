@@ -1,0 +1,370 @@
+// A laptop in 3D for the section about the keys. It has no state of its own: it shows what the flat scene in
+// the page shows, which keys are down, the film, its words and its label. page.js loads it when a visitor
+// comes near, and keeps the flat scene where this one cannot run. Sizes are in centimetres.
+import {
+  CanvasTexture, DirectionalLight, ExtrudeGeometry, Group, MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial,
+  PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, Shape, SRGBColorSpace, Vector2, Vector3,
+  WebGLRenderer,
+} from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+
+const WIDE = 31;
+const DEEP = 19.6;
+const THICK = 1;
+const LID = 19.8;
+const KEYS = { wide: 29.4, gap: 0.22, deep: 2, top: -DEEP / 2 + 1.75 };
+const FULLY_OPEN = 1.9;
+const AMBER = 0xffb84a;
+const FONT = '"Hanken Grotesk", "Segoe UI", sans-serif';
+
+const outline = (w, h, r) => {
+  const shape = new Shape();
+  shape.moveTo(-w / 2 + r, -h / 2).lineTo(w / 2 - r, -h / 2).absarc(w / 2 - r, -h / 2 + r, r, -Math.PI / 2, 0);
+  shape.lineTo(w / 2, h / 2 - r).absarc(w / 2 - r, h / 2 - r, r, 0, Math.PI / 2);
+  shape.lineTo(-w / 2 + r, h / 2).absarc(-w / 2 + r, h / 2 - r, r, Math.PI / 2, Math.PI);
+  shape.lineTo(-w / 2, -h / 2 + r).absarc(-w / 2 + r, -h / 2 + r, r, Math.PI, Math.PI * 1.5);
+  return shape;
+};
+/** A flat plate with round corners and soft edges. It lies on y = 0. */
+const plate = (w, d, h, r, edge) => new ExtrudeGeometry(outline(w - edge * 2, d - edge * 2, r), {
+  depth: h - edge * 2, bevelEnabled: true, bevelThickness: edge, bevelSize: edge, bevelSegments: 4, curveSegments: 10,
+}).rotateX(-Math.PI / 2).translate(0, edge, 0);
+const sheet = (w, h) => {
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  return canvas;
+};
+const textureOf = (canvas) => {
+  const texture = new CanvasTexture(canvas);
+  texture.colorSpace = SRGBColorSpace;
+  return texture;
+};
+
+/** `scene` is the flat scene, and `canvas` the empty one to draw on. */
+export const makeLaptop = (scene, canvas) => {
+  const renderer = new WebGLRenderer({ canvas, alpha: true, antialias: true, failIfMajorPerformanceCaveat: true });
+  const gl = renderer.getContext();
+  const driver = gl.getExtension("WEBGL_debug_renderer_info");
+
+  // Without a graphics card this is slow, so the flat scene is better. Chrome does not refuse it by itself.
+  if (driver && /swiftshader|llvmpipe|basic render/i.test(gl.getParameter(driver.UNMASKED_RENDERER_WEBGL))) {
+    renderer.dispose();
+    throw new Error("No graphics card");
+  }
+
+  const world = new Scene();
+  const room = new PMREMGenerator(renderer);
+  world.environment = room.fromScene(new RoomEnvironment(), 0.04).texture;
+  world.environmentIntensity = 0.75;
+  room.dispose();
+  const sun = new DirectionalLight(0xffffff, 1.6);
+  sun.position.set(-14, 30, 18);
+  world.add(sun);
+  const camera = new PerspectiveCamera(17, 1, 1, 300);
+
+  const metal = new MeshStandardMaterial({ color: 0xaab2c4, metalness: 0.9, roughness: 0.36 });
+  const pad = new MeshStandardMaterial({ color: 0x9fa8bb, metalness: 0.75, roughness: 0.5 });
+  const black = new MeshBasicMaterial({ color: 0x10121a });
+  const laptop = new Group();
+  world.add(laptop);
+  const add = (geometry, material, x, y, z, to = laptop) => {
+    const mesh = new Mesh(geometry, material);
+    mesh.position.set(x, y, z);
+    to.add(mesh);
+    return mesh;
+  };
+
+  // ---- The lower half ----
+  add(plate(WIDE, DEEP, THICK, 1.1, 0.16), metal, 0, -THICK, 0);
+  add(plate(WIDE - 4, 0.9, 0.7, 0.3, 0.1), black, 0, -0.35, -DEEP / 2 + 0.55);
+  add(plate(10.1, 5.1, 0.05, 0.5, 0.02), black, 0, -0.03, DEEP / 2 - 3.15);
+  add(plate(10, 5, 0.06, 0.48, 0.02), pad, 0, -0.03, DEEP / 2 - 3.15);
+  add(plate(4.4, 0.7, 0.2, 0.3, 0.05), pad, 0, -0.17, DEEP / 2 - 0.1);
+
+  // ---- The keys, in the places and widths of the flat ones ----
+  const rows = [...scene.querySelectorAll(".board > div")].map((row) => [...row.children]);
+  const bed = rows.length * (KEYS.deep + KEYS.gap) - KEYS.gap;
+  add(plate(KEYS.wide + 0.5, bed + 0.5, 0.06, 0.35, 0.02), black, 0, -0.03, KEYS.top + bed / 2);
+
+  // All signs of the keys lie on one picture, and each key shows its part.
+  const DOTS = 72;
+  const signs = sheet(KEYS.wide * DOTS, Math.ceil(bed * DOTS));
+  const pen = signs.getContext("2d");
+  pen.textAlign = "center";
+  pen.textBaseline = "middle";
+  pen.lineCap = pen.lineJoin = "round";
+  const signsTexture = textureOf(signs);
+  signsTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  const INKS = {
+    plain: new MeshBasicMaterial({ map: signsTexture, transparent: true, opacity: 0.45, color: 0xaab0c8 }),
+    used: new MeshBasicMaterial({ map: signsTexture, transparent: true }),
+    now: new MeshBasicMaterial({ map: signsTexture, transparent: true, color: 0x14203a }),
+    down: new MeshBasicMaterial({ map: signsTexture, transparent: true, color: 0x14203a }),
+  };
+  const CAPS = {
+    plain: new MeshStandardMaterial({ color: 0x14161f, roughness: 0.7, envMapIntensity: 0.4 }),
+    used: new MeshStandardMaterial({ color: 0x262b40, roughness: 0.65, envMapIntensity: 0.5 }),
+    now: new MeshStandardMaterial({ color: 0xc9862c, roughness: 0.65, envMapIntensity: 0.5, emissive: AMBER, emissiveIntensity: 0.12 }),
+    down: new MeshStandardMaterial({ color: AMBER, roughness: 0.5, emissive: AMBER, emissiveIntensity: 0.55 }),
+  };
+  const keys = [];
+
+  rows.forEach((row, line) => {
+    const whole = row.reduce((sum, cap) => sum + Number(cap.style.flexGrow), 0);
+    const room = KEYS.wide - KEYS.gap * (row.length - 1);
+    const z = line * (KEYS.deep + KEYS.gap);
+    let x = 0;
+
+    for (const cap of row) {
+      const w = (Number(cap.style.flexGrow) / whole) * room;
+      const key = new Group();
+      key.position.set(x + w / 2 - KEYS.wide / 2, 0, KEYS.top + z + KEYS.deep / 2);
+      laptop.add(key);
+      const body = add(new RoundedBoxGeometry(w, 0.5, KEYS.deep, 3, 0.13), CAPS.plain, 0, 0.12, 0, key);
+      const face = new PlaneGeometry(w, KEYS.deep).rotateX(-Math.PI / 2);
+      const uv = face.attributes.uv;
+
+      for (let i = 0; i < uv.count; i++) {
+        uv.setXY(i, (x + uv.getX(i) * w) / KEYS.wide, 1 - (z + (1 - uv.getY(i)) * KEYS.deep) / bed);
+      }
+
+      const sign = add(face, INKS.plain, 0, 0.375, 0, key);
+      const middle = [(x + w / 2) * DOTS, (z + KEYS.deep / 2) * DOTS];
+      const path = cap.querySelector("path");
+      const used = cap.classList.contains("used");
+      pen.save();
+      pen.translate(...middle);
+      pen.fillStyle = pen.strokeStyle = "#fff";
+
+      if (path) {
+        pen.scale(3.1, 3.1);
+        pen.translate(-12, -12);
+        pen.lineWidth = 2.6;
+        pen.stroke(new Path2D(path.getAttribute("d")));
+      } else {
+        const text = cap.textContent;
+        pen.font = `${used ? 700 : 500} ${text.length > 1 ? 54 : 84}px ${FONT}`;
+        pen.fillText(text, 0, 4);
+      }
+
+      pen.restore();
+      body.userData.cap = cap;
+      keys.push({ cap, key, body, sign, depth: 0 });
+      x += w + KEYS.gap;
+    }
+  });
+
+  // ---- The lid, which turns on the hinge ----
+  const lid = new Group();
+  lid.position.set(0, 0.12, -DEEP / 2 + 0.5);
+  laptop.add(lid);
+  add(plate(WIDE, LID, 0.5, 1.1, 0.12), metal, 0, 0.02, LID / 2, lid);
+  add(plate(WIDE - 0.36, LID - 0.36, 0.06, 0.95, 0.02), black, 0, -0.03, LID / 2, lid);
+  const feather = makeFeather(420);
+  const ink = feather.getContext("2d");
+  ink.setTransform(1, 0, 0, 1, 0, 0);
+  ink.globalCompositeOperation = "source-in";
+  ink.fillStyle = "#f4f7ff";
+  ink.fillRect(0, 0, feather.width, feather.height);
+  const logo = add(new PlaneGeometry(8, (8 * feather.height) / feather.width).rotateX(-Math.PI / 2).rotateY(0.5),
+    new MeshBasicMaterial({ map: textureOf(feather), transparent: true }), 0, 0.53, LID / 2, lid);
+  logo.renderOrder = 1;
+
+  const SCREEN = { w: 1280, h: 800 };
+  const desk = sheet(SCREEN.w, SCREEN.h);
+  const art = desk.getContext("2d");
+  const deskTexture = textureOf(desk);
+  deskTexture.generateMipmaps = false;
+  deskTexture.minFilter = deskTexture.magFilter;
+  const light = new MeshBasicMaterial({ map: deskTexture, toneMapped: false });
+  const display = add(new PlaneGeometry(29.6, 29.6 / 1.6).rotateX(Math.PI / 2), light, 0, -0.045, LID / 2 + 0.15, lid);
+
+  // A soft shadow on the page.
+  const blur = sheet(512, 384);
+  const dark = blur.getContext("2d");
+  dark.shadowColor = "#101a38";
+  dark.shadowBlur = 44;
+  dark.shadowOffsetX = 1000;
+  dark.fillRect(78 - 1000, 74, 356, 236);
+  const shadow = add(new PlaneGeometry(42, 28).rotateX(-Math.PI / 2),
+    new MeshBasicMaterial({ map: textureOf(blur), transparent: true, opacity: 0.5, depthWrite: false }), 0, -THICK - 0.02, 0);
+  shadow.renderOrder = -1;
+
+  // ---- The picture on the screen ----
+  const picture = scene.querySelector(".win canvas");
+  const label = scene.querySelector(".label");
+  const words = scene.querySelector(".words");
+  const line = scene.querySelector(".line i");
+  let drawn = "";
+
+  const drawDesk = (full) => {
+    const state = [line.style.width, words.textContent, label.hidden ? "" : label.textContent, full.toFixed(3), picture.width, picture.height].join("|");
+
+    if (state === drawn) {
+      return;
+    }
+
+    drawn = state;
+    const { w, h } = SCREEN;
+    const sky = art.createLinearGradient(0, 0, w * 0.35, h);
+    sky.addColorStop(0, "#7cc3f2");
+    sky.addColorStop(0.6, "#cfeafa");
+    sky.addColorStop(1, "#ffd9ac");
+    art.fillStyle = sky;
+    art.fillRect(0, 0, w, h);
+    art.fillStyle = "#f4f8ffd9";
+    art.fillRect(0, h - 52, w, 52);
+
+    for (let i = 0; i < 5; i++) {
+      art.fillStyle = ["#2a6bd3", "#8fa0bd", "#8fa0bd", "#ffb84a", "#8fa0bd"][i];
+      art.beginPath();
+      art.roundRect(w / 2 - 125 + i * 52, h - 40, 28, 28, 7);
+      art.fill();
+    }
+
+    const at = (small, large) => small + (large - small) * full;
+    const box = { x: at(80, 0), y: at(34, 0), w: at(w - 160, w), h: at(((w - 160) * 9) / 16, h) };
+    art.save();
+    art.shadowColor = "#14203a99";
+    art.shadowBlur = 40;
+    art.shadowOffsetY = 16;
+    art.fillStyle = "#121110";
+    art.beginPath();
+    art.roundRect(box.x, box.y, box.w, box.h, at(14, 0));
+    art.fill();
+    art.shadowColor = "transparent";
+    art.clip();
+    const zoom = Math.max(box.w / picture.width, box.h / picture.height);
+    const pw = picture.width * zoom;
+    const ph = picture.height * zoom;
+    art.drawImage(picture, box.x + (box.w - pw) / 2, box.y + (box.h - ph) / 2, pw, ph);
+    const bar = { x: box.x + 28, y: box.y + box.h - 32, w: box.w - 56 };
+    art.fillStyle = "#ffffff66";
+    art.fillRect(bar.x, bar.y, bar.w, 8);
+    art.fillStyle = "#e9a44c";
+    art.fillRect(bar.x, bar.y, (bar.w * parseFloat(line.style.width)) / 100, 8);
+
+    art.textAlign = "center";
+    art.textBaseline = "alphabetic";
+    art.font = `650 40px ${FONT}`;
+    art.fillStyle = "#fff";
+    art.shadowColor = "#000";
+    art.shadowBlur = 9;
+    art.shadowOffsetY = 2;
+    words.textContent.split("\n").reverse().forEach((text, i) => {
+      art.fillText(text, box.x + box.w / 2, bar.y - 34 - i * 52);
+      art.fillText(text, box.x + box.w / 2, bar.y - 34 - i * 52);
+    });
+
+    if (!label.hidden) {
+      art.shadowColor = "transparent";
+      art.textAlign = "left";
+      art.font = `600 38px ${FONT}`;
+      art.fillStyle = "#000c";
+      art.beginPath();
+      art.roundRect(box.x + 26, box.y + 26, art.measureText(label.textContent).width + 48, 66, 10);
+      art.fill();
+      art.fillStyle = "#fff";
+      art.fillText(label.textContent, box.x + 50, box.y + 72);
+    }
+
+    art.restore();
+    deskTexture.needsUpdate = true;
+  };
+
+  // ---- Motion ----
+  const pose = { open: 0, full: 0, turn: -0.5, tilt: 0 };
+  const pointer = { x: 0, y: 0 };
+  const PITCH = 0.62;
+  const AIM = new Vector3(0, 8.4, -2);
+  const BACK = new Vector3(0, Math.sin(PITCH), Math.cos(PITCH));
+  camera.rotation.x = -PITCH;
+  // The corners of the open laptop, turned as far as it ever turns.
+  const top = [LID * Math.sin(FULLY_OPEN), -DEEP / 2 - LID * Math.cos(Math.PI - FULLY_OPEN)];
+  const CORNERS = [-0.2, 0.2].flatMap((turn) => [-WIDE / 2, WIDE / 2].flatMap((x) => [top, [-THICK, DEEP / 2], [-THICK, -DEEP / 2]]
+    .map(([y, z]) => new Vector3(x, y, z).applyAxisAngle(new Vector3(0, 1, 0), turn).sub(AIM).applyAxisAngle(new Vector3(1, 0, 0), PITCH))));
+  let far = 60;
+  let seen = false;
+
+  const place = () => {
+    const smooth = MathUtils.smootherstep(pose.open, 0, 1);
+    lid.rotation.x = -FULLY_OPEN * smooth;
+    laptop.rotation.set(pose.tilt, pose.turn, 0);
+    light.color.setScalar(MathUtils.smoothstep(pose.open, 0.55, 0.95));
+    camera.position.copy(AIM).addScaledVector(BACK, far * (1.05 - pose.full * 0.05));
+
+    for (const { cap, key, body, sign, depth } of keys) {
+      const look = ["down", "now", "used"].find((name) => cap.classList.contains(name)) ?? "plain";
+      body.material = CAPS[look === "down" && !cap.classList.contains("used") ? "used" : look];
+      sign.material = INKS[look === "down" && !cap.classList.contains("used") ? "used" : look];
+      key.position.y = -0.24 * depth;
+    }
+
+    drawDesk(pose.full);
+    renderer.render(world, camera);
+  };
+
+  /** One step of all motion. `share(speed)` tells how much of the way to its goal a thing goes. */
+  const step = (share, time) => {
+    const near = (name, goal, speed) => {
+      pose[name] += (goal - pose[name]) * share(speed);
+    };
+    const chosen = scene.parentNode.parentNode.querySelector('.tips [aria-pressed="true"]')?.closest(".tips");
+    const side = chosen ? (chosen.nextElementSibling ? 1 : -1) : 0;
+    pose.open = seen ? Math.min(1, pose.open + time / 1.7) : 0;
+    near("full", scene.classList.contains("whole") ? 1 : 0, 6);
+    near("turn", (pose.open < 0.4 ? -0.5 : 0) + side * 0.1 + pointer.x * 0.13, 2.6);
+    near("tilt", pointer.y * 0.05, 2.6);
+
+    for (const key of keys) {
+      key.depth += ((key.cap.classList.contains("down") ? 1 : 0) - key.depth) * share(32);
+    }
+
+    place();
+  };
+
+  new ResizeObserver(() => {
+    renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+    renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
+    camera.aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    camera.updateProjectionMatrix();
+    const half = Math.tan(MathUtils.degToRad(camera.fov / 2));
+    far = Math.max(...CORNERS.map(({ x, y, z }) => z + Math.max(Math.abs(x) / camera.aspect, Math.abs(y)) / half));
+    place();
+  }).observe(canvas);
+
+  addEventListener("pointermove", (event) => {
+    if (event.pointerType === "mouse") {
+      const box = canvas.getBoundingClientRect();
+      pointer.x = MathUtils.clamp((event.clientX - box.left - box.width / 2) / box.width, -1, 1);
+      pointer.y = MathUtils.clamp((event.clientY - box.top - box.height / 2) / box.height, -1, 1);
+    }
+  }, { passive: true });
+
+  const ray = new Raycaster();
+  const hit = (event, things) => {
+    const box = canvas.getBoundingClientRect();
+    ray.setFromCamera(new Vector2(((event.clientX - box.left) / box.width) * 2 - 1, 1 - ((event.clientY - box.top) / box.height) * 2), camera);
+    return ray.intersectObjects(things, false)[0]?.object;
+  };
+  const bodies = keys.map(({ body }) => body);
+
+  return {
+    /** Draws the next picture, `time` seconds after the last one. */
+    move: (time) => {
+      // The lid waits until a visitor can see it open.
+      seen ||= canvas.getBoundingClientRect().top < innerHeight * 0.6;
+      step((speed) => 1 - Math.exp(-speed * time), time);
+    },
+    /** Goes to the end of all motion at once, for a page that stands still. */
+    settle: () => {
+      seen = true;
+      pointer.x = pointer.y = 0;
+      step(() => 1, 9);
+    },
+    keyAt: (event) => hit(event, bodies)?.userData.cap.dataset.key,
+    onScreen: (event) => Boolean(hit(event, [display])),
+  };
+};
