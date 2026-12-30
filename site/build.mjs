@@ -7,8 +7,8 @@ process.chdir(import.meta.dirname);
 rmSync("dist", { recursive: true, force: true });
 cpSync("public", "dist", { recursive: true });
 
-const read = (name) => readFileSync(`public/${name}`, "utf8");
-// The security policy allows exactly these texts.
+// The security policy allows exactly these texts, and a browser reads every line end as \n.
+const read = (name) => readFileSync(`public/${name}`, "utf8").replace(/\r\n?/g, "\n");
 const allow = (text) => `'sha256-${createHash("sha256").update(text).digest("base64")}'`;
 const swap = (text, from, to) => {
   if (!text.includes(from)) {
@@ -29,7 +29,7 @@ page = page.replace(/<script src="\/(.+?)" defer><\/script>\n/g, (_, name) => {
 });
 page = swap(page, "</body>", `${scripts.map((text) => `<script>${text}</script>\n`).join("")}</body>`);
 
-if (/<script src|rel="stylesheet"/.test(page)) {
+if (/<script[^>]*\ssrc\s*=|<link[^>]*stylesheet/i.test(page)) {
   throw new Error("The page still asks for a script or a stylesheet.");
 }
 

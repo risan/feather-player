@@ -40,10 +40,11 @@ CI runs the format, the lints and the tests that need no films.
 5. Deploy the homepage. Then let an older copy update itself.
 
 ## Homepage
-`site/public` is the homepage, and a browser can open it as it is. `build.mjs` puts its styles and
-scripts into the page, so that nobody gets a mix of two versions during a deploy, and a Cloudflare
-Worker serves the result at https://feather.risanb.com. In `site`, `npm ci`, then `npm run check` for a
-dry run and `npm run deploy` to publish. `player.js` draws the player and `film.js` its film: keep them
-like the program. `page.js` moves the rest: the tour, the memory dots and the keyboard. Keep the numbers
-true to `measure.ps1`. The icon is `assets/logo.svg`; for 32 pixels and less, `assets/logo-small.svg`. A
-new one also goes into both `.ico` files, `favicon.svg` and `apple-touch-icon.png`.
+`site/public` is the homepage, and any local web server can show it as it is. `build.mjs` puts its
+styles and scripts into the page, so that nobody gets a mix of two versions during a deploy, and a
+Cloudflare Worker serves the result at https://feather.risanb.com. In `site`, `npm ci`, then `npm run
+check` for a dry run and `npm run deploy` to publish. `player.js` draws the player and `film.js` its
+film: keep them like the program. `page.js` moves the rest: the tour, the memory dots and the keyboard.
+Keep the numbers true to `measure.ps1`. The icon is `assets/logo.svg`; for 32 pixels and less,
+`assets/logo-small.svg`. A new one also goes into both `.ico` files, `favicon.svg` and
+`apple-touch-icon.png`.
