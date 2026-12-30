@@ -311,7 +311,13 @@
   // ---- The feather that rests on the window ----
   const perch = $("#perch");
   const bird = { height: still ? 0 : 430, speed: 0, side: 0, push: 0, phase: 0.4 };
-  perch.append(makeFeather(Math.round(perch.clientWidth * Math.min(2, devicePixelRatio))));
+  // A narrow window hides it, so it is drawn when it first has a width.
+  new ResizeObserver((_, observer) => {
+    if (perch.clientWidth) {
+      observer.disconnect();
+      perch.append(makeFeather(Math.round(perch.clientWidth * Math.min(2, devicePixelRatio))));
+    }
+  }).observe(perch);
 
   const hang = () => {
     const free = clamp(bird.height / 130, 0, 1);
@@ -356,6 +362,12 @@
     // As many rows as fit a band of a pleasant height.
     const step = Math.max(4.2, Math.sqrt((w * clamp(w * 0.28, 260, 400)) / DOTS));
     const columns = Math.floor(w / step);
+
+    // A page that opens out of sight can have no size yet. The observer below calls again.
+    if (!columns) {
+      return;
+    }
+
     const rows = Math.ceil(DOTS / columns);
     const scale = Math.min(2, devicePixelRatio);
     field.style.height = `${rows * step + step}px`;
@@ -816,7 +828,7 @@
   });
 
   new ResizeObserver(() => {
-    if (field.clientWidth && Math.abs(field.width / Math.min(2, devicePixelRatio) - field.clientWidth) > 1) {
+    if (!memory.dots.length || Math.abs(field.width / Math.min(2, devicePixelRatio) - field.clientWidth) > 1) {
       lay();
       paint();
     }

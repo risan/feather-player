@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "cf deploy ./public --profile risan --dry-run",
-    "deploy": "cf deploy ./public --profile risan"
+    "build": "node build.mjs",
+    "check": "npm run build && cf deploy ./dist --profile risan --dry-run",
+    "deploy": "npm run build && cf deploy ./dist --profile risan"
   },
   "devDependencies": {
     "cf": "^1.4.0"
