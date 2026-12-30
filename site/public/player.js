@@ -342,6 +342,13 @@ window.player = (() => {
     $(".list").hidden = !$(".list").hidden;
     show();
   };
+  /** Closes everything that lies on the picture. */
+  const tidy = () => {
+    closeMenus();
+    sheet.hidden = true;
+    $(".list").hidden = true;
+    show();
+  };
   const full = () => {
     if (document.fullscreenElement) {
       document.exitFullscreen();
@@ -606,5 +613,5 @@ window.player = (() => {
   wake();
   show();
 
-  return { root, state, FILM, TRACKS, SPEEDS, REPEATS, open, empty, go, wake, press: (key) => KEYS[key](), wordsAt, clock };
+  return { root, state, FILM, TRACKS, SPEEDS, REPEATS, open, empty, go, tidy, wake, press: (key) => KEYS[key](), wordsAt, clock };
 })();

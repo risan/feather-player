@@ -54,7 +54,6 @@
     paused = to;
     wanted = only;
     document.documentElement.classList.toggle("paused", paused);
-    stage.classList.toggle("asked-for", wanted === table);
     const off = paused && !wanted;
 
     for (const button of all("[data-pause]")) {
@@ -87,12 +86,14 @@
   };
 
   // Steps that wait for each other: `wait` counts only while its element is seen and nothing is paused.
-  const makeSteps = (element) => {
+  // `part` is what a visitor can ask for on its own, and `spend` gets the seconds that went by.
+  const makeSteps = (element, part, spend = () => {}) => {
     let run = 0;
     let left = 0;
     let done = null;
     const start = animate(element, (time) => {
       left -= time;
+      spend(time);
 
       if (done && left <= 0) {
         const next = done;
@@ -101,7 +102,7 @@
       }
 
       return done !== null;
-    });
+    }, part);
 
     return {
       /** Runs `steps(wait)` in place of what runs now. */
@@ -127,15 +128,18 @@
   };
 
   // ---- The tour of the player ----
-  const stage = $(".stage");
   const table = $(".table");
   const hand = $("#hand");
   const chip = $("#chip");
   const told = $("#told");
   const own = told.textContent;
   const chapters = all("#tour button");
-  const tourSteps = makeSteps(table);
-  const tour = { on: false, seconds: [9, 12, 12, 9] };
+  const tour = { on: false, seconds: [9, 12, 12, 9], index: 0, spent: 0 };
+  const fill = (time) => {
+    tour.spent += time;
+    chapters[tour.index].style.setProperty("--done", Math.min(1, tour.spent / tour.seconds[tour.index]));
+  };
+  const tourSteps = makeSteps(table, table, fill);
 
   const tell = (html) => {
     told.innerHTML = html;
@@ -248,18 +252,15 @@
     tour.on = true;
     table.classList.add("toured");
     pick(chapters, index);
-    chapters[index].style.setProperty("--time", `${tour.seconds[index]}s`);
+    Object.assign(tour, { index, spent: 0 });
+    fill(0);
+    // The scene before may have been cut off in the middle.
     chip.hidden = true;
-    $("#player .list").hidden = true;
-    const began = tour.seconds[index] * 1000;
-    let spent = 0;
+    hand.classList.remove("down");
+    player.tidy();
     tourSteps.play(async (wait) => {
-      const counted = async (seconds) => {
-        spent += seconds * 1000;
-        await wait(seconds);
-      };
-      await SCENES[index](counted);
-      await wait(Math.max(0.5, (began - spent) / 1000));
+      await SCENES[index](wait);
+      await wait(Math.max(0.5, tour.seconds[index] - tour.spent));
 
       if (!paused) {
         scene((index + 1) % SCENES.length);
@@ -528,12 +529,21 @@
     $(".words", screen).textContent = player.wordsAt(shown.time, shown.track, shown.shift);
     $(".line i", screen).style.width = `${(shown.time / film.LENGTH) * 100}%`;
   };
+  let labelEnd = 0;
   const say = (text) => {
     label.textContent = text;
     label.hidden = !text;
+    clearTimeout(labelEnd);
+    labelEnd = setTimeout(() => {
+      label.hidden = true;
+    }, 1500);
   };
   const go = (time) => {
     shown.time = clamp(time, 0, film.LENGTH);
+  };
+  const seek = (time) => {
+    go(time);
+    say(player.clock(shown.time));
   };
   const jump = (by) => {
     go(shown.time + by);
@@ -568,12 +578,18 @@
     say(`Volume ${shown.volume} %`);
   };
 
+  const whole = (on) => {
+    screen.classList.toggle("whole", on);
+    say("");
+  };
+
   // What the small screen shows for a key. The others only say what they do.
   const ACTS = {
     " ": toggle, k: toggle,
     ArrowLeft: () => jump(-5), ArrowRight: () => jump(5), ArrowUp: () => setVolume(5), ArrowDown: () => setVolume(-5),
     ",": () => step(-1), ".": () => step(1), "[": () => faster(-1), "]": () => faster(1), Backspace: () => setSpeed(1),
-    g: () => shift(-0.1), h: () => shift(0.1), f: () => screen.classList.toggle("whole"),
+    g: () => shift(-0.1), h: () => shift(0.1), f: () => whole(),
+    p: () => seek(0),
     m: () => {
       shown.muted = !shown.muted;
       say(shown.muted ? "Muted" : `Volume ${shown.volume} %`);
@@ -590,8 +606,8 @@
       shown.repeat = (shown.repeat + 1) % player.REPEATS.length;
       say(player.REPEATS[shown.repeat]);
     },
-    Home: () => go(0), End: () => go(film.LENGTH - 5),
-    ...Object.fromEntries([..."0123456789"].map((digit) => [digit, () => go((film.LENGTH * digit) / 10)])),
+    Home: () => seek(0), End: () => seek(film.LENGTH - 5),
+    ...Object.fromEntries([..."0123456789"].map((digit) => [digit, () => seek((film.LENGTH * digit) / 10)])),
   };
   /** The key on the keyboard, and beside the tip that is about it. */
   const alike = (name) => all("[data-key]", trio).filter((cap) => cap.dataset.key === name);
@@ -599,12 +615,9 @@
   const up = (name) => alike(name).forEach((cap) => cap.classList.remove("down"));
   const act = (name) => {
     explain(name);
-
-    if (name in ACTS) {
-      ACTS[name]();
-      showScreen();
-      roll();
-    }
+    ACTS[name]?.();
+    showScreen();
+    roll();
   };
 
   // The keys that each tip presses.
@@ -616,7 +629,7 @@
     [".", ".", ".", ",", ","],
     ["ArrowRight", "ArrowRight", "ArrowRight", "ArrowLeft", "ArrowLeft"],
   ];
-  const keySteps = makeSteps(trio);
+  const keySteps = makeSteps(screen, trio);
   /** Marks the keys of a tip, or of none. */
   const mark = (index) => {
     pick(tips, index);
@@ -658,12 +671,20 @@
       pause(true, trio);
     }
 
+    // On a phone, the screen may be above what is seen.
+    screen.scrollIntoView({ block: "nearest" });
     show(index);
   }));
   const roll = animate(picture, (time) => {
     if (shown.playing) {
       go(shown.time + time * shown.speed);
-      shown.playing = shown.time < film.LENGTH;
+
+      if (shown.time >= film.LENGTH) {
+        // The folder has only this film, so both kinds of repeat start it again.
+        shown.playing = shown.repeat > 0;
+        go(shown.playing ? 0 : film.LENGTH);
+      }
+
       showScreen();
     }
 
@@ -672,18 +693,35 @@
   show(0);
   new ResizeObserver(showScreen).observe(trio);
 
-  /** The visitor presses a key, so the tips stop. */
-  const press = (name) => {
+  // The laptop is a picture, so this says to a screen reader what a visitor changed.
+  const heard = document.createElement("p");
+  heard.className = "unseen";
+  heard.setAttribute("role", "status");
+  trio.after(heard);
+
+  /** The visitor takes over, so the tips stop. */
+  const take = (change) => {
     keySteps.stop();
     mark(-1);
-    down(name);
 
-    if (wanted === trio) {
-      pause(true);
+    // On a page that stands still the film stands still too, until somebody plays it.
+    if (paused && wanted !== trio) {
+      shown.playing = false;
     }
 
-    act(name);
+    say("");
+    change();
+
+    if (paused) {
+      pause(true, shown.playing ? trio : null);
+    }
+
+    heard.textContent = label.textContent;
   };
+  const press = (name) => take(() => {
+    down(name);
+    act(name);
+  });
   board.addEventListener("pointerover", (event) => {
     if (event.pointerType === "mouse") {
       explain(event.target.dataset.key);
@@ -699,6 +737,10 @@
     }
   });
 
+  screen.addEventListener("dblclick", () => take(() => whole()));
+
+  // The other keys act once for each press, as in the program.
+  const HELD = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "g", "h", "[", "]", ",", "."];
   let near = false;
   new IntersectionObserver(([entry]) => {
     near = entry.isIntersecting;
@@ -707,13 +749,32 @@
     const name = event.key.length === 1 ? event.key.toLowerCase() : event.key;
 
     // The player at the top has taken its keys already.
-    if (!near || event.defaultPrevented || !caps.has(name)) {
+    if (!near || event.defaultPrevented) {
+      return;
+    }
+
+    if (name === "Escape" && screen.classList.contains("whole")) {
+      take(() => whole(false));
+      return;
+    }
+
+    const long = event.ctrlKey && { ArrowLeft: -60, ArrowRight: 60 }[name];
+
+    if (long) {
+      take(() => {
+        down(name);
+        jump(long);
+        showScreen();
+      });
       return;
     }
 
     if (event.ctrlKey || event.metaKey || event.altKey || !(name in DOES)) {
-      down(name);
-      explain(name);
+      if (caps.has(name)) {
+        down(name);
+        explain(name);
+      }
+
       return;
     }
 
@@ -722,7 +783,9 @@
       return;
     }
 
-    press(name);
+    if (!event.repeat || HELD.includes(name)) {
+      press(name);
+    }
 
     // The page would scroll the keyboard away, and the browser would open its help.
     if (name === "F1" || name === " ") {
