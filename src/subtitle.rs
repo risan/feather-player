@@ -688,11 +688,10 @@ impl Cues {
     fn make_room(&mut self, position: f64, bytes: usize) {
         while (self.list.len() > CUES || self.bytes > bytes) && self.list.len() > 1 {
             let last = self.list.len() - 1;
-            // One that still shows is not far, however long ago it began.
-            let over = self.list.iter().position(|cue| cue.end <= position);
-            let first = over.unwrap_or(0);
-            let first_is_further =
-                position - self.list[first].end > self.list[last].start - position;
+            // The one that ended first: a long one can still show, however long ago it began.
+            let ends = self.list.iter().map(|cue| cue.end).enumerate();
+            let (first, end) = ends.min_by(|one, other| one.1.total_cmp(&other.1)).unwrap();
+            let first_is_further = position - end > self.list[last].start - position;
             let gone = self
                 .list
                 .remove(if first_is_further { first } else { last });
@@ -1140,12 +1139,13 @@ mod tests {
         };
         let mut cues = Cues::default();
         let room = Cues::cost(&text("0")) * 10;
-        cues.add_streamed(0.0, 1000.0, text("sign"), 0.0, room);
+        cues.add_streamed(0.0, 50.1, text("sign"), 0.0, room);
 
         for second in 1..100 {
             let start = f64::from(second);
             cues.add_streamed(start, start + 0.5, text("line"), start - 0.5, room);
-            assert_eq!(cues.at(start).len(), 2, "at {second} s");
+            let shown = if second <= 50 { 2 } else { 1 };
+            assert_eq!(cues.at(start).len(), shown, "at {second} s");
         }
     }
 

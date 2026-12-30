@@ -6,8 +6,6 @@ pub const MOST: usize = 1000;
 const AT_START: f64 = 3.0;
 /// The clock can stand this little before a place that it was sent to.
 const TOLERANCE: f64 = 0.05;
-/// A jump stops this much before the end of the file.
-const BEFORE_END: f64 = 0.1;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chapter {
@@ -21,7 +19,7 @@ pub fn in_order(found: Vec<Chapter>, duration: Option<f64>) -> Vec<Chapter> {
     let end = duration.unwrap_or(f64::MAX);
     let mut chapters: Vec<Chapter> = found
         .into_iter()
-        .filter(|chapter| chapter.start.is_finite() && chapter.start <= end - BEFORE_END)
+        .filter(|chapter| chapter.start.is_finite() && chapter.start < end)
         .map(|chapter| Chapter {
             start: chapter.start.max(0.0),
             ..chapter
@@ -83,7 +81,7 @@ mod tests {
 
     #[test]
     fn chapters_that_cannot_be_gone_to_are_left_out() {
-        let mut found = chapters(&[60.0, -0.02, f64::NAN, 30.0, 30.01, 500.0, 99.95]);
+        let mut found = chapters(&[60.0, -0.02, f64::NAN, 30.0, 30.01, 500.0]);
         found[3].name = "The bridge".into();
         let list = in_order(found, Some(100.0));
 

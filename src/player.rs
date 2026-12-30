@@ -532,7 +532,12 @@ impl State {
 
     /// Throws away what is decoded, to go on at `target`.
     fn restart_at(&mut self, target: f64) {
-        self.subtitles.leave(self.clock.at(sys::now()), target);
+        // Before a jump has arrived, nobody knows how far the subtitles were read.
+        let from = match self.ready {
+            true => self.clock.at(sys::now()),
+            false => f64::NEG_INFINITY,
+        };
+        self.subtitles.leave(from, target);
         self.serial += 1;
         self.target = target;
         self.pictures.clear();
@@ -1698,10 +1703,10 @@ impl Decoder<'_> {
         match result {
             Next::Data(sound) => {
                 let frames = sound.samples.len() / self.channels;
+                let end = sound.time + state.sound.span(frames as u64);
+                state.end_time = state.end_time.max(end + state.delay);
+                state.read_to = state.read_to.max(end);
                 let time = sound.time + state.delay;
-                let end = time + state.sound.span(frames as u64);
-                state.end_time = state.end_time.max(end);
-                state.read_to = state.read_to.max(end - state.delay);
                 state.sound.push(time, sound.samples);
                 state.video_blocked = false;
             }
@@ -2337,6 +2342,10 @@ mod tests {
         assert!(!shows_a_picture(&state));
         state.hear(picture(), state.serial);
         assert!(shows_a_picture(&state));
+
+        // Another jump before this one arrived: what ends that picture may be read past.
+        state.seek_to(8.0);
+        assert!(!shows_a_picture(&state));
     }
 
     #[test]
