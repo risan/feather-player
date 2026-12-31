@@ -403,8 +403,10 @@ make pictures.mkv -f lavfi -i "gradients=size=1920x800:rate=24:c0=0x23507a:c1=0x
     -pix_fmt yuv420p -g 48 -c:a flac -c:s:0 copy -c:s:1 dvdsub -c:s:2 dvbsub -default_mode passthrough -disposition 0 \
     -metadata:s:s:0 language=eng -metadata:s:s:1 language=eng -metadata:s:s:2 language=eng
 # A DVD can have a film of half the size, and does not say which screen its subtitles are for.
-make half_size.vob -f lavfi -i "$(picture 352x288 25)" "${SILENCE[@]}" -fix_sub_duration -i boxes.sup \
-    -map 0 -map 1 -map 2 -t 10 -c:v mpeg2video -b:v 1M -c:a ac3 -c:s dvdsub
+for lines in 240 288; do
+    make half_size_$lines.vob -f lavfi -i "$(picture 352x$lines 25)" "${SILENCE[@]}" -fix_sub_duration -i boxes.sup \
+        -map 0 -map 1 -map 2 -t 10 -c:v mpeg2video -b:v 1M -c:a ac3 -c:s dvdsub
+done
 make hostile_cues.mkv -f lavfi -i "$(picture 320x180 10)" "${SILENCE[@]}" -i hostile.srt -t 20 \
     -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a flac -c:s copy
 # The subtitles that MP4 has.
