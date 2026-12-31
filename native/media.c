@@ -789,6 +789,12 @@ static void decode_pictures(FeatherMedia *m, FeatherSubtitle *out) {
         const AVCodecParameters *video = m->format->streams[m->stream[VIDEO]]->codecpar;
         out->width = video->width;
         out->height = video->height;
+
+        // Those of a DVD are for a whole television screen, also over a film of half that size.
+        if (decoder->codec_id == AV_CODEC_ID_DVD_SUBTITLE && video->width <= 720) {
+            out->width = 720;
+            out->height = video->height == 240 || video->height == 480 ? 480 : 576;
+        }
     }
 }
 

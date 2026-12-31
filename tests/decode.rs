@@ -813,6 +813,26 @@ fn the_picture_subtitles_of_a_film_are_read_when_one_is_chosen() {
 }
 
 #[test]
+fn the_subtitles_of_a_dvd_are_for_a_whole_screen() {
+    let (mut media, _) = Media::open(&common::media("half_size.vob"), &Stop::default()).unwrap();
+    media.read_subtitles();
+    assert!(media.open_audio(MONO));
+    let tracks = media.tracks();
+    let stream = tracks.last().unwrap().stream;
+    assert!(media.select_pictures(Some(stream)));
+
+    let mut screens = Vec::new();
+
+    while let Next::Data(_) = media.next_sound() {
+        while let Some(subtitle) = media.next_subtitle() {
+            screens.extend(subtitle.image.map(|image| image.screen));
+        }
+    }
+
+    assert_eq!(screens, [(720, 576); 3]);
+}
+
+#[test]
 fn the_chapters_of_a_film_are_listed() {
     let open = |name: &str| Media::open(&common::media(name), &Stop::default()).unwrap();
     let (media, _) = open("pictures.mkv");
