@@ -801,6 +801,7 @@ fn the_picture_subtitles_of_a_film_are_read_when_one_is_chosen() {
             .map(|one| one.0)
             .collect();
         assert_eq!(starts, [2.0, 6.0, 8.0, 21.0], "{shown:?}");
+        assert!(shown.iter().all(|one| one.2 == screen), "{shown:?}");
     }
 
     // From the middle of the file, and then none again.
@@ -810,6 +811,29 @@ fn the_picture_subtitles_of_a_film_are_read_when_one_is_chosen() {
     assert_eq!(media.seek(20.0), Sought::There);
     assert!(media.select_pictures(None));
     assert_eq!(shows(&mut media, -1), []);
+}
+
+#[test]
+fn the_subtitles_of_a_dvd_are_for_a_whole_screen() {
+    for (name, screen) in [
+        ("half_size_288.vob", (720, 576)),
+        ("half_size_240.vob", (720, 480)),
+    ] {
+        let (mut media, _) = Media::open(&common::media(name), &Stop::default()).unwrap();
+        media.read_subtitles();
+        assert!(media.open_audio(MONO));
+        let tracks = media.tracks();
+        assert!(media.select_pictures(Some(tracks.last().unwrap().stream)));
+        let mut screens = Vec::new();
+
+        while let Next::Data(_) = media.next_sound() {
+            while let Some(subtitle) = media.next_subtitle() {
+                screens.extend(subtitle.image.map(|image| image.screen));
+            }
+        }
+
+        assert_eq!(screens, [screen; 3], "{name}");
+    }
 }
 
 #[test]

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+Fixed:
+- On a DVD whose film has half the size of a television screen, the picture subtitles were twice too wide and cut off.
+
 ## 0.5.1
 
 Fixed:
